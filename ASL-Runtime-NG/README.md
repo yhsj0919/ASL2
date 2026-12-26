@@ -6,7 +6,8 @@
 
 ## 文档导航
 
-- **产品与架构**　[产品定位与总体规划](docs/产品定位与总体规划.md) · [核心架构设计](docs/核心架构设计.md) · [Runtime接口规范](docs/Runtime接口规范.md) · [驱动与组件规范](docs/驱动与组件规范.md) · [Linux空间管理](docs/Linux空间管理.md)
+- **产品与架构**　[产品定位与总体规划](docs/产品定位与总体规划.md) · [核心架构设计](docs/核心架构设计.md) · [Runtime接口规范](docs/Runtime接口规范.md) · [驱动与组件规范](docs/驱动与组件规范.md) · [Linux空间管理](docs/Linux空间管理.md) · [多空间首页](docs/ASL首页和多空间交互.md)
+- **玄戒实测**　[本机 Docker、Compose 和 JVM](docs/玄戒Docker兼容验收.md) · [Docker 组件材料](../ASL-Components/docker/README.md) · [浏览器播放与启动](docs/玄戒浏览器视频帧率.md) · [NPU 可行性](docs/玄戒NPU可行性.md)
 - **来源与迁移**　[上游依赖清单](docs/上游依赖清单.md) · [补丁迁移台账](docs/补丁迁移台账.md) · [可复用资产清单](docs/可复用资产清单.md) · [缺失的构建材料](docs/缺失的构建材料.md)
 - **设备与验收**　[硬件兼容矩阵](docs/硬件兼容矩阵.md) · [性能基准规范](docs/性能基准规范.md) · [应用兼容测试](docs/应用兼容测试.md) · [历史问题与回归](docs/历史问题与回归.md)
 - **交付与维护**　[构建与发布规范](docs/构建与发布规范.md) · [架构决策记录](docs/架构决策记录.md) · [开发进度](docs/开发进度.md)

@@ -36,6 +36,8 @@ Android 的[厂商库声明](https://developer.android.com/guide/topics/manifest
 
 已移除主动绑定代码及相关权限。复测的只读验收包 SHA-256 为 `da4dd4864757cbd2919c94bd501ce52eb0ab3918e52f25e295193de4e80db77e`。复测时该权限为未授予，未见新的服务崩溃。现有验收入口用一次性标记 `cache/allow-npu-discovery` 和布尔参数 `discovery=true` 只检查系统类、权限、已知包清单和可选库，不会启动厂商服务或创建 XNN 设备。原来的直接探测单独保留。
 
+收尾时只读查询 `pidof com.xiaomi.aiservice` 两次均返回 5323，服务进程已再次运行。未再次绑定，未调用业务接口，未验证全部功能是否恢复。已从后续验收包撤去临时申请及绑定操作。
+
 ## GitHub 项目与不同芯片的边界
 
 | 路线 | 可借鉴的部分 | 这台玄戒 O3 的判断 |

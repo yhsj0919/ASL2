@@ -71,15 +71,25 @@ def verify(folder, distro, tag, engine_tag):
                          ("ng-go", "NG-GO-OK"), ("ng-lua", "NG-LUA-OK\t42"),
                          ("python3.14", "NG-PYTHON-OK"), ("perl", "NG-PERL-OK")):
         check("--entrypoint /" + re.escape(program) + " ", msg)
+    for verb in ("create", "inspect", "rm"):
+        check("volume " + verb + " ng-qa-", "")
     print(distro, "client, engine, trusted jobs, language checks, HTTP, Compose, shutdown OK")
     require("JRE_BEGIN" in engine, "missing JRE sample")
-    if "JRE_BEGIN" in engine:
-        check(r"run .*--runtime=ng .*asl-ng-jre:21$", "NG-JAVA-OK aarch64")
-        lines = engine[engine.index("JVM_CPU_BEGIN"):engine.index("JVM_CPU_END")]
+    check(r"run .*--runtime=ng .*asl-ng-jre:21$", "NG-JAVA-OK aarch64")
+    lines = engine[engine.index("JVM_CPU_BEGIN"):engine.index("JVM_CPU_END")]
+    for key, val in (("UseSVE", 2), ("MaxVectorSize", 16)):
+        require(any(re.search(rf"\b{key}\s*=\s*{val}\b", line) for line in lines), key)
+    require("rc=0" in lines and not any("Disabling SVE" in s for s in engine), "JVM flags")
+    print(distro, "OpenJDK 21 NgCheck, UseSVE=2, MaxVectorSize=16 OK")
+    if distro == "ubuntu":
+        direct = evidence(folder, distro, engine_tag, "linux-languages")
+        require(not any(s.startswith("rc=") and s != "rc=0" for s in direct), "ordinary Linux command failed")
+        for value in ("NG-PYTHON-OK", "NG-PERL-OK", "NG-C-OK uid=1001 gid=1001", "NG-CPP-OK sum=29",
+                      "NG-LUA-OK\t42", "NG-GO-OK", "NG-JAVA-OK aarch64"):
+            require(value in direct, value)
         for key, val in (("UseSVE", 2), ("MaxVectorSize", 16)):
-            require(any(re.search(rf"\b{key}\s*=\s*{val}\b", line) for line in lines), key)
-        require("rc=0" in lines and not any("Disabling SVE" in s for s in engine), "JVM flags")
-        print(distro, "OpenJDK 21 NgCheck, UseSVE=2, MaxVectorSize=16 OK")
+            require(any(re.search(rf"\b{key}\s*=\s*{val}\b", line) for line in direct), "ordinary " + key)
+        print("Ubuntu ordinary user: 7 language checks and JVM flags OK")
 
 
 if __name__ == "__main__":

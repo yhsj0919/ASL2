@@ -1,4 +1,12 @@
-# ASL2 phase 1
+# ASL2
+
+首页使用 Kotlin、Miuix Compose，包含看板、终端、应用和 Docker。设置单独进入。普通入口跟随选中的 Linux 空间，后台服务的归属保持不变。见[多空间规则](../ASL-Runtime-NG/docs/ASL首页和多空间交互.md)及[Docker 组件安装和复验](../ASL-Components/docker/README.md)。
+
+## 组件与发布
+
+正式环境只装已通过验收的最新驱动和 NG。先按[构建说明](../ASL-Runtime-NG/runtime/inode/默认后端验收.md)将两种 ABI 放入 `ASL-Runtime-NG/runtime/inode/jniLibs/arm64-v8a`。G2 组件由 `stage_components.py` 校验并放入 `.stage/assets/asl-components`。仅使用已经验收的归档。候选通过独立包真机回归后，更新 `app/build.gradle` 的组件摘要。Release 构建执行 `verifyReleaseComponents`。镜像、离线构建材料和 APK 保存在本机，不随源码提交。
+
+## 初始构建
 
 Run `python ASL2/stage.py` from the workspace root to stage the fixed Ubuntu 26.04 ARM64 rootfs and archived ASL nativeguest binaries. Build from the ASL2 directory with `gradlew.bat --offline :app:assembleDebug` using the archived Gradle 9.9.4 setup or an existing compatible installation. See ../ASL-Runtime-NG/runtime/README.md for scope and benchmark data.
 

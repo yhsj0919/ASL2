@@ -1,0 +1,70 @@
+# 玄戒本机 Docker 兼容验收
+
+2026-12-27，玄戒 M367FC，Android 17 / SDK 37，ARM64。机上只使用独立包 `dev.asl.ng.acceptance` 的 Ubuntu 26.04 测试空间 51、Debian 13 与 Fedora 43 测试空间。未修改旧 ASL 或正式环境，不要求 Android root。三个系统复用同一套上游二进制和同一批离线镜像。
+
+## 结论
+
+原版 Docker CLI、dockerd 和 containerd 在本机提供服务。用 Docker [备用运行时接口](https://docs.docker.com/reference/cli/dockerd/)显式注册 NG，可以执行下列受信任的只读作业和本机 HTTP 示例。标准 runc 仍被内核拒绝。当前不能把不可信镜像交给该后端，不能按完整 Linux 容器隔离宣传。
+
+| 项目 | Ubuntu 26.04 | Debian 13 | Fedora 43 |
+| --- | --- | --- | --- |
+| Docker 客户端、Compose 和 Buildx | 10 轮通过 | 10 轮通过 | 10 轮通过 |
+| 本机服务 API，VFS 引擎，停止返回 0 | 通过 | 通过 | 通过 |
+| 本地镜像加载、保存、删除、重新导入核对 ID | 通过 | 通过 | 通过 |
+| Docker 启动、inspect、logs、退出码及清理 | 通过 | 通过 | 通过 |
+| Compose 解析、启动、HTTP 请求和移除 | 通过 | 通过 | 通过 |
+| C、C++、Lua、Go、Python 3.14、Perl、OpenJDK 21 | 全部执行并返回 0 | 同一镜像通过 | 同一镜像通过 |
+| 非 root 身份、拒绝出站新建套接字 | 通过 | 通过 | 通过 |
+| 原生 runc、RootlessKit、委派 cgroup | 受限 | 受限 | 受限 |
+| 普通用户直接执行七个样例、应用内 Docker 管理 | 通过 | 未复测该界面 | 未复测该界面 |
+
+### 如何区分启动、运行和管理
+
+- 客户端实测创建、选择、导出、重新导入和删除本地 context。无服务时 version 的服务端检查按预期失败。Compose config 和 Buildx bake --print 验证解析，不代表执行过 build。RootlessKit 3.3.0 创建子进程失败。远程引擎按要求暂缓。
+- 先导入已知 OCI 样例并逐一核对三个内容摘要。Docker 重新导入镜像后的 ID 与原值相同，为 `sha256:478f1304788d0309e8fdbecca76262b4482722e84607f8d782e0507ca13f97d9`。NG 启动后 stdout 和 docker logs 都得到 `ASL-NG-OCI-OK-1`，inspect 显示 exited 0。单独在 Linux 空间里执行同一 ELF 的结果不计入 Docker。
+- 取 [Debian BusyBox 1.37.0 静态包](https://packages.debian.org/trixie/arm64/busybox-static/download) 的原始可执行文件。镜像内用户及组为 1000，读样例文件得到 `NG-BUSYBOX-READ-OK`。Shell 执行 exit 37，Docker 同样返回 37。wget 创建出站套接字时得到 EPERM。
+- 三个系统分别通过 docker run 和 [Compose 文件](../../ASL-Components/docker/qa-assets/container/compose.yaml) 启动 BusyBox httpd。NG 只在 127.0.0.1:18761 监听，交给 httpd 的是已连接的标准输入和标准输出。Android 和客体 Bash 都拿到 HTTP 200 并核对正文。每个系统两轮停服后 Android 再连接均收到 ConnectException。监听仅限可信本机任务。端口由宿主共用，不能把回环地址当作单空间私有地址。
+- Ubuntu 另测 ASL2 服务组件。使用普通用户 ngfusionqa，经本空间 /run/docker.sock 管理客体 root 启动的服务，镜像流导入、项目预览、启动、停止、重新启动、重启、读回 HTTP 和移除项目通过。引擎独立使用 /var/lib/asl-docker/engine 与 /var/lib/asl-docker/ctr。用户的 [Docker 客户端配置目录](https://docs.docker.com/reference/cli/docker/#environment-variables) 与[引擎数据目录](https://docs.docker.com/engine/daemon/#daemon-data-directory) 各自独立。
+- Android 普通空间和托管 Docker 进程分开处理。服务经本地输入管道保活。托管者退出时停止服务，当前不承诺 Android 杀进程后自动恢复。查看已有服务不取得停止该服务的所有权。停止、重启项目按空间、用户、当前套接字和容器 ID 核对。
+
+### 从安卓文件选择器启动服务
+
+在独立包首页选 Ubuntu 51，点击 Docker，启动本机引擎。实测使用 ASL2 本机组件的输入流接口导入镜像。另从系统文件选择器在下载目录中选取实际的 YAML 文件，经预览确认后启动。页面出现容器 `asl-4a6033c1f0f16fdf-web-1`，Android 通过本机回环收到 HTTP 200 和准确正文。再次选择同一个 YAML，确认移除后列表归零。点停止引擎，页面回到未启动，dockerd 日志记录 Daemon shutdown complete。文件选择器手动覆盖了 YAML，镜像 tar 由同一个导入组件自动验收。
+
+清理时按标记释放三个空间的临时工作目录，按哈希逐一移除 54 个测试文件，移除设备上的编译暂存目录与下载目录样例。保留 Ubuntu 51 中的一套已验证组件和引擎内的 BusyBox 示例，方便终端复验。引擎已停止。独立验收 APK 的 SHA-256 为 `021538b02bc77ab7bf7ea6afb1c8373e0a27ed32afcf24a9106aff23c5176794`。正式包只构建和检查，未装到设备。
+
+### 普通 Ubuntu 与容器的语言对照
+
+| 实测 | 普通用户会话 | 受限镜像 |
+| --- | --- | --- |
+| C | uid 与 gid 都是 1001 | uid 与 gid 都是 1000 |
+| C++ | 求和 29 | 求和 29 |
+| Lua 5.4.8 | 执行 6 × 7 得 42 | 42 |
+| Go | NG-GO-OK | NG-GO-OK |
+| Python 3.14 | NG-PYTHON-OK | NG-PYTHON-OK |
+| Perl | NG-PERL-OK | NG-PERL-OK |
+| OpenJDK 21.0.13.1+2 | NG-JAVA-OK aarch64 | NG-JAVA-OK aarch64 |
+| JVM 最终参数 | UseSVE=2，MaxVectorSize=16 | 三发行版均为 2 和 16 |
+
+用 [Debian OpenJDK 21](https://packages.debian.org/trixie/arm64/openjdk-21-jre-headless/download) 执行相同的 NgCheck.class。原版 JVM、Go 和解释器未改。普通会话和 Docker 各自遇到了问题。
+
+1. 普通用户创建的程序可能由 NG inode 对象承载，原先加载器按原始文件名查找会报找不到文件。对托管动态 ELF 通过 NG 文件视图加载程序和库。小型托管静态 ELF 在核对客体执行权后交给加载器只读快照，Go 文件保持原字节。当前静态快照大小上限为 16 MiB。大型二进制另验。
+2. 容器原来只接受静态 ELF。现在核对镜像内 ARM64 glibc 加载器并从已固定的作业根目录加载依赖，拒绝跨根路径、链接及 setid 入口。样例镜像包含实际依赖和 Python 启动用的标准库。只支持当前已验的加载器布局，尚未覆盖任意发行版的符号链接布局。
+3. Go 创建系统线程时曾收到 EPERM。NG 只允许共享同一地址空间的指定线程标志组合。glibc 的线程接口也可工作。Perl 所需的 /dev/null 使用内核提供的真实描述符，保留只读根限制。没有开放任意设备节点。
+4. JVM 从缺少 libjli.so、尝试二次启动，到进入初始化后要求 getcpu。调整镜像库目录，NG 接通查询。SVE 最初产生长度不可用警告，原因是作业过滤器未放行 PR_SVE_GET_VL。按操作码允许查询当前线程，保留其他 prctl 限制。用 -XX:+PrintFlagsFinal 实测上表结果。未强制写入 JVM 参数，也未测 SVE 运算吞吐。
+5. VFS 复制时曾偶发 .dockerenv 或编码库文件已存在。对托管的 Go 服务采用协作调度进行对照，最终三发行版同批验收未复现。该现象与异步抢占是否有直接因果关系仍需压力测试确认。
+
+## 能力边界
+
+| 能力 | 真机证据及后续 |
+| --- | --- |
+| 系统命名空间与权限 | user namespace 返回 EINVAL，PID、网络、挂载等原生路径被拒绝。CLONE_FS 支持，seccomp 过滤可用。NG 用客体身份、固定根、受控 FD 和进程跟踪维持这一子集。没有取得宿主管理员权限。 |
+| runc 与资源控制 | 原版 runc 创建时读取 cgroup.freeze 得到权限拒绝。无可委派 cgroup。ctr 另有 /proc/进程号/ns/pid 不可访问的诊断。CPU、内存配额、冻结和通用 rootless 尚不成立。参照 [Docker rootless 条件](https://docs.docker.com/engine/security/rootless/)。 |
+| 网络 | 内核 netlink 路由 bind、协议 6 与 12 的 socket 返回 EACCES。NG 提供私有回环信息。Docker 关闭网桥和转发配置，显式使用 network_mode host 避免请求独立网络。NG 作业仍受套接字过滤。未支持任意 TCP 服务、出站路由、独立子网、端口映射或容器 DNS。 |
+| 存储 | VFS 能持久管理镜像，卷的创建、查询和删除已验。未验证容器挂卷读写、overlay、写入层、设备映射和数据迁移。卸载未挂载的 IPC 路径有权限警告，不把它计为挂载成功。 |
+| OCI | 同一空间的 Docker 引擎显式选用 ng 运行时。要求 ARM64、绝对入口、只读根、非 root UID 与 GID、丢弃全部能力、no-new-privileges、工作目录 /、不申请 TTY。当前未实现完整 OCI 语义、独立 cgroup 和对抗恶意任务的安全边界。 |
+| 上层应用 | 七项覆盖启动、简单计算、输出和退出，网络应用另测 BusyBox httpd。尚未用通用 JDK 镜像、Spring、完整 Node.js 发行版或数据库负载做生产验收。 |
+
+## 复验入口
+
+[组件材料与执行方式](../../ASL-Components/docker/README.md)提供构建及操作说明。上游 Docker CE 29.9.3，客户端 5457199，引擎 70efc0e，containerd 2.4.3，runc 1.5.3，Compose 5.8.1，Buildx 0.39.1。在三发行版使用同一批 ARM64 工具，来源为锁定的 Noble 包。ABI 与发布范围不能从包名推断。上游程序归档 SHA-256 为 `c50268ab84504a96fed114ec80c119ff94c22d3b1a6474ad19710c1bbc1d2b23`。本轮 ng-oci 为 `7897a99eeb7a37ab12b7025e9215b27f4f2a564d5517cb420e90b50568cd527f`。本机日志使用 final、sve33 两个批次标识，[核验脚本](../../ASL-Components/docker/verify.py)逐条核对内层命令。测试日志、APK、镜像、工具链和备份不提交到 Git。
