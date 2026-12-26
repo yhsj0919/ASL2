@@ -194,6 +194,29 @@ static int ng_child_base(pid_t pid,int dir,char *path) {
 }
 #include "go-sockets.c"
 #include "go-exec.c"
+#ifndef NG_SCOPED_ABI
+/* The IPv4 profile cannot reach link-local IPv6 resolvers. Keep the
+ * space's IPv4 nameservers in order, without changing its own file. */
+static int ng_job_dns(int source) {
+    char buf[8193],*save=NULL;
+    ssize_t n=read(source,buf,sizeof(buf)-1);
+    ng_finish(source,n);
+    if(n<0) return -1;
+    buf[n]=0;
+    int fd=ng_host_call(SYS_memfd_create,"ng-resolv",MFD_CLOEXEC|MFD_ALLOW_SEALING,0,0,0);
+    if(fd<0) return -1;
+    for(char *s=strtok_r(buf,"\n",&save);s;s=strtok_r(NULL,"\n",&save)) {
+        char ip[64];
+        unsigned a,b,c,d;
+        char tail;
+        if(sscanf(s," nameserver %63s",ip)==1 && sscanf(ip,"%3u.%3u.%3u.%3u%c",&a,&b,&c,&d,&tail)==4 &&
+           (a|b|c|d)<=255 && dprintf(fd,"nameserver %u.%u.%u.%u\n",a,b,c,d)<0) return ng_finish(fd,-1);
+    }
+    if(lseek(fd,0,SEEK_SET)<0 || fcntl(fd,F_ADD_SEALS,F_SEAL_SHRINK|F_SEAL_GROW|F_SEAL_WRITE|F_SEAL_SEAL)<0)
+        return ng_finish(fd,-1);
+    return fd;
+}
+#endif
 static long ng_static_request(int listener, struct seccomp_notif *q, unsigned *flags,const char *executable) {
     const int nr=q->data.nr;
     const __u64 *a=q->data.args;
@@ -218,6 +241,24 @@ static long ng_static_request(int listener, struct seccomp_notif *q, unsigned *f
         if(nr==SYS_openat) {
             char requested[PATH_MAX];
             if(ng_string(pid,a[1],requested,sizeof(requested))) return -1;
+            int dns=job->outbound && !strcmp(requested,"/etc/resolv.conf");
+            if(dns || (job->published_port && !strcmp(requested,"/run/ng-accept.so"))) {
+                if(a[2]&~(unsigned long)(O_CLOEXEC|O_LARGEFILE|O_NOFOLLOW|O_NONBLOCK)) {errno=EROFS;return -1;}
+                int fs=ng_store_open(AT_FDCWD,g_ddnatv_root,O_RDONLY|O_DIRECTORY|O_NOFOLLOW|O_CLOEXEC);
+                if(fs<0) return -1;
+                int dir=ng_dir_beneath(fs,dns?"etc":"usr/local/lib");
+                ng_finish(fs,dir);
+                if(dir<0) return -1;
+                int fd=ng_store_open(dir,dns?"resolv.conf":"ng-accept.so",O_RDONLY|O_NOFOLLOW|O_NONBLOCK|O_CLOEXEC);
+                ng_finish(dir,fd);
+                if(fd<0) return -1;
+                struct stat st;
+                if(fstat(fd,&st) || !S_ISREG(st.st_mode)) {close(fd);errno=EACCES;return -1;}
+                if(dns && (fd=ng_job_dns(fd))<0) return -1;
+                struct seccomp_notif_addfd add={.id=q->id,.srcfd=fd,.newfd_flags=a[2]&O_CLOEXEC,
+                    .flags=SECCOMP_ADDFD_FLAG_SEND};
+                return ng_finish(fd,ioctl(listener,SECCOMP_IOCTL_NOTIF_ADDFD,&add));
+            }
             /* A private, read-only job may discard output or read EOF.
              * Install a new descriptor to this one fixed device only. */
             if(!strcmp(requested,"/dev/null") &&
@@ -228,7 +269,6 @@ static long ng_static_request(int listener, struct seccomp_notif *q, unsigned *f
                     .flags=SECCOMP_ADDFD_FLAG_SEND};
                 return ng_finish(fd,ioctl(listener,SECCOMP_IOCTL_NOTIF_ADDFD,&add));
             }
-            if(a[2]&(O_CREAT|O_TRUNC|O_ACCMODE|O_APPEND)) {errno=EROFS;return -1;}
         }
     }
     if(nr==SYS_setns) return ng_domain_select(pid,a[0],a[1]);
@@ -414,12 +454,24 @@ static long ng_static_request(int listener, struct seccomp_notif *q, unsigned *f
         return r;
     }
     char path[PATH_MAX]="",dst[PATH_MAX];
+    int volume_fd=-1;
     if(nr!=SYS_fstat && ng_string(pid,a[1],path,sizeof(path))) return -1;
 #ifndef NG_SCOPED_ABI
     if(job && job->image && !strcmp(path,job->image)) {
         size_t n=strlen(job->job_root);
         if(strncmp(path,job->job_root,n) || path[n]!='/') {errno=EACCES;return -1;}
         memmove(path,path+n,strlen(path+n)+1);
+    }
+    if(job) {
+        if(job->mounts.volume && (!strcmp(path,"/data") || !strncmp(path,"/data/",6))) {
+            volume_fd=job->mounts.volume-1;
+            memmove(path,path+5,strlen(path+5)+1);
+            if(!*path) strcpy(path,"/");
+        }
+        if((nr==SYS_openat && (a[2]&(O_CREAT|O_TRUNC|O_ACCMODE|O_APPEND))) ||
+           nr==SYS_renameat || nr==SYS_renameat2 || nr==SYS_unlinkat || nr==SYS_mkdirat) {
+            if(volume_fd<0 || !strcmp(path,"/")) {errno=EROFS;return -1;}
+        }
     }
     const char *image=rooted?NULL:ng_go_exe_of(pid,path);
     if(image && nr==SYS_readlinkat) {
@@ -477,7 +529,18 @@ static long ng_static_request(int listener, struct seccomp_notif *q, unsigned *f
         *flags=SECCOMP_USER_NOTIF_FLAG_CONTINUE;
         return 0;
     }
-    int base=ng_child_base(pid,a[0],path);
+    int base;
+#ifndef NG_SCOPED_ABI
+    if(job && job->outbound && !strcmp(path,"/etc/resolv.conf") &&
+       (nr==SYS_newfstatat || nr==SYS_statx || nr==SYS_faccessat || nr==SYS_faccessat2)) {
+        int fs=ng_store_open(AT_FDCWD,g_ddnatv_root,O_RDONLY|O_DIRECTORY|O_NOFOLLOW|O_CLOEXEC);
+        if(fs<0) return -1;
+        base=ng_mount_child(fs,pid,a[0],path);
+        ng_finish(fs,base);
+    } else if(volume_fd>=0) base=ng_mount_child(volume_fd,pid,a[0],path);
+    else
+#endif
+    base=ng_child_base(pid,a[0],path);
     if(base==-1) {
 #ifndef NG_SCOPED_ABI
         if(ng_pipes && (nr==SYS_fstat ||
@@ -530,7 +593,7 @@ static long ng_static_request(int listener, struct seccomp_notif *q, unsigned *f
         if(job) {
             struct stat st;
             if(fstat(data,&st) || (!S_ISREG(st.st_mode) && !S_ISDIR(st.st_mode)) ||
-               !(st.st_mode & (st.st_uid==job->euid ? S_IRUSR : st.st_gid==job->egid ? S_IRGRP : S_IROTH))) {
+               (volume_fd<0 && !(st.st_mode & (st.st_uid==job->euid ? S_IRUSR : st.st_gid==job->egid ? S_IRGRP : S_IROTH)))) {
                 close(data);errno=EACCES;break;
             }
         }
@@ -558,7 +621,15 @@ static long ng_static_request(int listener, struct seccomp_notif *q, unsigned *f
     case SYS_renameat:
     case SYS_renameat2: {
         if(ng_string(pid,a[3],dst,sizeof(dst))) break;
-        int other=ng_child_base(pid,a[2],dst);
+        int other;
+#ifndef NG_SCOPED_ABI
+        if(volume_fd>=0) {
+            if(strncmp(dst,"/data/",6) || !dst[6]) {errno=EXDEV;break;}
+            memmove(dst,dst+5,strlen(dst+5)+1);
+            other=ng_mount_child(volume_fd,pid,a[2],dst);
+        } else
+#endif
+        other=ng_child_base(pid,a[2],dst);
         if(other==-1) break;
         r=nr==SYS_linkat ? linkat(base,path,other,dst,a[4])
                          : renameat2(base,path,other,dst,nr==SYS_renameat2?a[4]:0);

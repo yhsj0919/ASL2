@@ -11,11 +11,13 @@ struct ng_guest_mount {
     int changing;
     int no_propagation;
     int rooted;
+    int volume; /* pinned Docker volume, fd+1 */
 };
 static int ng_mount_enabled;
 
 static void ng_mount_release(struct ng_guest_mount *view) {
     if(view->anchor) close(view->anchor-1);
+    if(view->volume) close(view->volume-1);
     if(view->root_bind) close(view->root_bind-1);
     memset(view,0,sizeof(*view));
 }
@@ -26,10 +28,16 @@ static int ng_mount_inherit(struct ng_guest_mount *to,const struct ng_guest_moun
     *to=*from;
     to->changing=0;
     to->anchor=anchor+1;
+    to->volume=0;
     if(from->root_bind) {
         int bind_fd=fcntl(from->root_bind-1,F_DUPFD_CLOEXEC,3);
         if(bind_fd<0) {close(anchor);memset(to,0,sizeof(*to));return -1;}
         to->root_bind=bind_fd+1;
+    }
+    if(from->volume) {
+        int fd=fcntl(from->volume-1,F_DUPFD_CLOEXEC,3);
+        if(fd<0) {ng_mount_release(to);return -1;}
+        to->volume=fd+1;
     }
     return 0;
 }

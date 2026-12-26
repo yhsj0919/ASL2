@@ -2,7 +2,27 @@
 
 2026-12-27，玄戒 M367FC，Android 17 / SDK 37，ARM64。机上只使用独立包 `dev.asl.ng.acceptance` 的 Ubuntu 26.04 测试空间 51、Debian 13 与 Fedora 43 测试空间。未修改旧 ASL 或正式环境，不要求 Android root。三个系统复用同一套上游二进制和同一批离线镜像。
 
-## 结论
+## 第二轮 · Java Web、命名卷和资源监控
+
+独立包运行 [Compose 配置](../../ASL-Components/docker/qa-assets/container/web.yaml)，以 UID/GID 1000 在只读根上启动 OpenJDK 21 内置 HttpServer。安卓端通过 127.0.0.1:18763 写入随机 UUID，客体请求监听 18080。服务在 /data 创建临时文件并原子替换记录。先 down 保留卷，再 up 验证新容器 ID、新 JVM 启动标识和原始记录。Java 主动连回安卓随机端口读回另一组随机值。最后 down -v，仅清理该随机项目。
+
+| 空间 | 容器 ID 前缀变化 | RSS（KiB） | 线程 | 累计 CPU（ms） |
+| --- | --- | ---: | ---: | ---: |
+| Ubuntu 26.04 | 2d5c2710 → bdff041b | 53976 | 22 | 9190 |
+| Debian 13 | a80b04cb → ebc0e063 | 53724 | 22 | 9150 |
+| Fedora 43 | 31efd380 → 08f21815 | 54016 | 22 | 9270 |
+
+三套空间本机双向 TCP、持久卷、项目清理和主进程采样均通过。数据为各自一次采样，不能推断性能差异。Docker 页可按空间选择监控关闭或 5、15、60 秒刷新，移除项目时可等待 5、15、30 秒。设置控件已编译，尚未逐项点按验证。
+
+第一次收连接时，ARM64 accept（202）触发 SIGSYS，退出码 159。NG 为动态发布端口的作业配套加载 ng-accept.so，调用 accept4 并传零标志。JDK 本身未改。仅支持一个回环映射和一个 /data 命名卷。网络需要显式授权 IPv4，局域网和本机都在可达范围内。仍不支持 Docker 网桥、任意 bind mount、完整 cgroup 或不可信镜像隔离。
+
+休眠时系统对验收包标记 APP_BACKGROUND，直接向 DNS 发送 UDP 报文返回 EPERM，Java 报 UnknownHostException。不能用本机请求替代公网验收。执行 `python verify.py 日志目录 web-local` 检查本机部分，`web` 还要求外部 HTTP 响应和整轮退出成功。
+
+最终用独立包的 shortService 覆盖本次导入、重建和清理。Ubuntu 运行期间系统记录 FGS、effective=NONE。三套空间内 Java 均通过空间 IPv4 DNS 解析 example.com，向 80 端口发出 HEAD 请求，收到 HTTP/1.1 200。三轮 web code=0，完整 web 日志校验通过。没有调整设备锁或省电策略。该服务只在独立包存在，正式环境长期后台联网仍需单独设计。
+
+镜像归档 SHA-256 为 `93a2517e5abd9a4013fc14629765bb748bc9e980f40cc8f4d311d2b64c81d2b9`，ng-oci 为 `484ddd86a943b78c9dd728c148b0081387d6285ee4838fb8f0d5bdf6460553c6`。以下为第一轮的离线验收记录。
+
+## 第一轮结论
 
 原版 Docker CLI、dockerd 和 containerd 在本机提供服务。用 Docker [备用运行时接口](https://docs.docker.com/reference/cli/dockerd/)显式注册 NG，可以执行下列受信任的只读作业和本机 HTTP 示例。标准 runc 仍被内核拒绝。当前不能把不可信镜像交给该后端，不能按完整 Linux 容器隔离宣传。
 

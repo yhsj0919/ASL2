@@ -23,7 +23,7 @@ def put(out, name, data, mode=0o644):
     out.addfile(entry, io.BytesIO(data))
 
 
-def layer(path, package, system):
+def layer(path, package, system, web=False):
     if checksum(package) != SHA:
         raise ValueError("unexpected JRE")
     with tarfile.open(path, "w", format=tarfile.GNU_FORMAT) as out:
@@ -31,7 +31,11 @@ def layer(path, package, system):
             for item in pkg:
                 name = item.name.removeprefix("./")
                 if item.isfile() and name.startswith(("usr/lib/jvm/java-21-openjdk-arm64/", "etc/java-21-openjdk/")):
-                    put(out, name, pkg.extractfile(item).read(), item.mode & 0o777)
+                    data = pkg.extractfile(item).read()
+                    put(out, name, data, item.mode & 0o777)
+                    if web and name.startswith("etc/java-21-openjdk/"):
+                        dest = name.replace("etc/java-21-openjdk/", "usr/lib/jvm/java-21-openjdk-arm64/conf/", 1)
+                        put(out, dest, data, item.mode & 0o777)
         with tarfile.open(system) as src:
             for lib in ("libc.so.6", "libgcc_s.so.1", "libm.so.6", "libstdc++.so.6",
                         "libz.so.1", "libdl.so.2", "libpthread.so.0", "librt.so.1", "ld-linux-aarch64.so.1"):
@@ -41,6 +45,13 @@ def layer(path, package, system):
                 dest = "lib/" if lib.startswith("ld-linux") else "lib/aarch64-linux-gnu/"
                 put(out, dest + lib, src.extractfile(info).read(), 0o755)
         with tempfile.TemporaryDirectory(dir=path.parent) as tmp:
+            if web:
+                source = Path(__file__).with_name("qa") / "VolumeWeb.java"
+                subprocess.run(["javac", "-g:none", "--release", "17", "-d", tmp, source], check=True)
+                put(out, "sample/VolumeWeb.class", (Path(tmp) / "VolumeWeb.class").read_bytes())
+                put(out, "data/.keep", b"")
+                put(out, "etc/nsswitch.conf", b"hosts: files dns\n")
+                return
             source = Path(tmp) / "NgCheck.java"
             source.write_text('public class NgCheck { public static void main(String[] a) { '
                               'System.out.println("NG-JAVA-OK " + System.getProperty("os.arch")); }}',
@@ -49,10 +60,10 @@ def layer(path, package, system):
             put(out, "sample/NgCheck.class", source.with_suffix(".class").read_bytes())
 
 
-def build(deb, rootfs, output):
+def build(deb, rootfs, output, *, web=False):
     with tempfile.TemporaryDirectory(dir=output.parent) as tmp:
         payload = Path(tmp) / "layer.tar"
-        layer(payload, deb, rootfs)
+        layer(payload, deb, rootfs, web)
         metadata = {
             "architecture": "arm64", "os": "linux",
             "config": {"Entrypoint": ["/usr/lib/jvm/java-21-openjdk-arm64/bin/java"],
@@ -60,7 +71,11 @@ def build(deb, rootfs, output):
                        "Cmd": ["-cp", "/sample", "NgCheck"], "User": "1000:1000"},
             "rootfs": {"type": "layers", "diff_ids": ["sha256:" + checksum(payload)]},
         }
-        manifest = [{"Config": "config.json", "RepoTags": [TAG], "Layers": ["layer.tar"]}]
+        if web:
+            metadata["config"]["Cmd"] = ["-Djava.net.preferIPv4Stack=true", "-cp", "/sample",
+                                         "VolumeWeb", "/data", "18080"]
+        tag = "localhost/asl-ng-web:1" if web else TAG
+        manifest = [{"Config": "config.json", "RepoTags": [tag], "Layers": ["layer.tar"]}]
         with tarfile.open(output, "x") as outer:
             put(outer, "manifest.json", json.dumps(manifest).encode())
             put(outer, "config.json", json.dumps(metadata).encode())
@@ -72,4 +87,5 @@ def build(deb, rootfs, output):
 
 
 if __name__ == "__main__":
-    build(*(Path(p) for p in sys.argv[1:]))
+    web = sys.argv[1:2] == ["--web"]
+    build(*(Path(p) for p in sys.argv[2 if web else 1:]), web=web)

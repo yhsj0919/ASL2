@@ -1,0 +1,24 @@
+services:
+  web:
+    image: localhost/asl-ng-web:1
+    pull_policy: never
+    runtime: ng
+    network_mode: host
+    ipc: none
+    read_only: true
+    user: "1000:1000"
+    environment:
+      QA_CALLBACK_PORT: "0"
+    cap_drop: [ALL]
+    security_opt: ["no-new-privileges:true"]
+    annotations:
+      dev.asl.ng.publish: "18763:18080"
+      dev.asl.ng.outbound: ipv4
+    volumes:
+      - type: volume
+        source: records
+        target: /data
+        volume:
+          nocopy: true
+volumes:
+  records: {}

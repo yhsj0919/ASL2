@@ -6,6 +6,7 @@
 #include <sys/signalfd.h>
 #ifndef NG_SCOPED_ABI
 #include <sys/ptrace.h>
+#include <ctype.h>
 #include <asm/ptrace.h>
 
 /* The kernel sees ddexec. Go's os.Executable has to name the guest ELF,
@@ -21,6 +22,8 @@ struct ng_go_task {
     int early_stop;
     char *job_root;
     unsigned short loopback_port;
+    unsigned short published_port;
+    int outbound;
     struct ng_nl_call netlink;
     struct ng_guest_mount mounts;
     struct ng_name_call socket_name;
@@ -88,7 +91,8 @@ static int ng_job_prepare(pid_t tid,const __u64 *args) {
     struct ng_go_task *t=ng_go_task_of(tid);
     if(!t || !ng_mount_enabled || !ng_peer_view || t->mounts.anchor || t->euid ||
        !args[2] || !args[3] || args[2]>=UINT_MAX || args[3]>=UINT_MAX ||
-       (args[4] && (args[4]<1024 || args[4]>65535))) {
+       (args[4]>>33) || ((unsigned)args[4] &&
+        ((unsigned short)args[4]<1024 || (unsigned short)(args[4]>>16)<1024))) {
         errno=EPERM;return -1;
     }
     char root[PATH_MAX];
@@ -97,12 +101,29 @@ static int ng_job_prepare(pid_t tid,const __u64 *args) {
     int fs=ng_store_open(AT_FDCWD,g_ddnatv_root,O_RDONLY|O_DIRECTORY|O_NOFOLLOW|O_CLOEXEC);
     if(fs<0) return -1;
     int anchor=ng_dir_beneath(fs,root);
+    if(anchor>=0 && args[5]) {
+        char volume[PATH_MAX];
+        const char *split=strstr(root,"/vfs/dir/");
+        int fd=-1;
+        if(split && !ng_string(tid,args[5],volume,sizeof(volume)) &&
+           !strncmp(root,volume,split-root) &&
+           !strncmp(volume+(split-root),"/volumes/",9)) {
+            const char *name=volume+(split-root)+9;
+            size_t len=strspn(name,"abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789_.-");
+            if(len && len<=255 && isalnum((unsigned char)*name) && !strcmp(name+len,"/_data"))
+                fd=ng_dir_beneath(fs,volume);
+        }
+        if(fd<0) {close(anchor);close(fs);errno=EACCES;return -1;}
+        t->mounts.volume=fd+1;
+    }
     ng_finish(fs,anchor);
     if(anchor<0) return -1;
     t->job_root=strdup(root);
-    if(!t->job_root) return ng_finish(anchor,-1);
+    if(!t->job_root) {ng_mount_release(&t->mounts);return ng_finish(anchor,-1);}
     t->euid=args[2]; t->egid=args[3];
     t->loopback_port=args[4];
+    t->published_port=args[4]>>16;
+    t->outbound=args[4]>>32;
     t->mounts.anchor=anchor+1;
     return 0;
 }
@@ -323,6 +344,8 @@ static int ng_go_events(pid_t root,int *status,int *done,int draining) {
                     ng_go_tasks->job_root=strdup(t->job_root);
                     if(!ng_go_tasks->job_root) return -1;
                     ng_go_tasks->loopback_port=t->loopback_port;
+                    ng_go_tasks->published_port=t->published_port;
+                    ng_go_tasks->outbound=t->outbound;
                 }
                 if(stopped && ptrace(PTRACE_CONT,(pid_t)other,NULL,NULL)<0 && errno!=ESRCH) return -1;
             }
@@ -430,13 +453,22 @@ static int ng_go_events(pid_t root,int *status,int *done,int draining) {
             case SYS_connect: case SYS_bind:
                 if(current->job_root && current->mounts.rooted) {
                     struct sockaddr_in dest={0};
-                    if(regs.regs[8]!=SYS_bind || !current->loopback_port ||
-                        regs.regs[2]!=sizeof(dest) ||
-                        ng_guest_copy(tid,&dest,regs.regs[1],sizeof(dest),0)!=sizeof(dest) ||
-                        dest.sin_family!=AF_INET || dest.sin_addr.s_addr!=htonl(INADDR_LOOPBACK) ||
-                        ntohs(dest.sin_port)!=current->loopback_port) {
-                        regs.regs[1]=0;current->path_errno=EACCES;changed=1;
+                    if(regs.regs[2]==sizeof(dest) &&
+                       ng_guest_copy(tid,&dest,regs.regs[1],sizeof(dest),0)==sizeof(dest) &&
+                       dest.sin_family==AF_INET) {
+                        if(regs.regs[8]==SYS_connect && current->outbound) break;
+                        if(regs.regs[8]==SYS_bind && current->published_port &&
+                           ntohs(dest.sin_port)==current->loopback_port &&
+                           (dest.sin_addr.s_addr==htonl(INADDR_LOOPBACK) || !dest.sin_addr.s_addr)) {
+                            uintptr_t addr=(regs.sp-256)&~(uintptr_t)15;
+                            dest.sin_addr.s_addr=htonl(INADDR_LOOPBACK);
+                            dest.sin_port=htons(current->published_port);
+                            if(regs.sp>256 && ng_guest_copy(tid,&dest,addr,sizeof(dest),1)==sizeof(dest)) {
+                                regs.regs[1]=addr;changed=1;break;
+                            }
+                        }
                     }
+                    regs.regs[1]=0;current->path_errno=EACCES;changed=1;
                     break;
                 }
                 if(regs.regs[8]==SYS_bind && (changed=ng_nl_input(tid,&regs,&current->netlink,&current->path_errno))) break;

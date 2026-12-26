@@ -13,6 +13,21 @@ import org.json.JSONObject
 /** Always resolve the account and Unix socket in the selected space. */
 class LocalDocker(private val space: LinuxSpace) {
     enum class Action(val command: String) { START("start"), STOP("stop"), RESTART("restart") }
+    data class Usage(val rssKiB: Long, val threads: Int, val cpuMillis: Long)
+    suspend fun usage(snapshot: Snapshot): Map<String, Usage> {
+        val ids = snapshot.containers.filter { it.state == "running" && ID.matches(it.id) }.map { it.id }
+        if (ids.isEmpty()) return emptyMap()
+        val ticks = android.system.Os.sysconf(android.system.OsConstants._SC_CLK_TCK)
+        if (ticks <= 0) return emptyMap()
+        return execute("usage", requireNotNull(snapshot.socket), "-", snapshot.user, *ids.toTypedArray())
+            .mapNotNull { line ->
+                val v = line.split('|')
+                if (v.size != 4 || v[0] !in ids) return@mapNotNull null
+                v[0] to Usage(v[1].toLongOrNull() ?: return@mapNotNull null,
+                    v[2].toIntOrNull() ?: return@mapNotNull null,
+                    (v[3].toLongOrNull() ?: return@mapNotNull null) * 1000 / ticks)
+            }.toMap()
+    }
     data class Container(val id: String, val name: String, val image: String, val state: String)
     data class Snapshot(
         val user: String, val client: String?, val compose: String?, val buildx: String?,
@@ -44,7 +59,7 @@ class LocalDocker(private val space: LinuxSpace) {
 
     data class Project internal constructor(
         val name: String, val services: List<String>, val images: List<String>,
-        val missing: List<String>, internal val yaml: ByteArray
+        val missing: List<String>, internal val yaml: ByteArray, val access: List<String>
     )
 
     suspend fun loadImage(snapshot: Snapshot, open: () -> InputStream) {
@@ -64,16 +79,35 @@ class LocalDocker(private val space: LinuxSpace) {
         val lines = execute("config", requireNotNull(snapshot.socket), name, snapshot.user,
             input = { yaml.inputStream() })
         val json = lines.dropWhile { it.trim() != "{" }.joinToString("\n")
-        val services = runCatching { JSONObject(json).getJSONObject("services") }.getOrNull()
+        val config = JSONObject(json)
+        val services = config.optJSONObject("services")
             ?: throw IOException("无法读取 Compose 的服务配置")
         val keys = services.keys().asSequence().sorted().toList()
         if (keys.isEmpty()) throw IOException("没有可启动的服务")
+        val access = mutableListOf<String>()
         val images = keys.map { key ->
             val service = services.getJSONObject(key)
             if (service.has("build") || service.optBoolean("privileged") || service.has("devices") ||
-                service.has("cap_add") || service.has("volumes") || service.has("volumes_from") ||
+                service.has("cap_add") || service.has("volumes_from") ||
                 service.has("secrets") || service.has("configs") || service.has("ports"))
-                throw IOException("当前离线入口不支持构建、提权、挂载和端口映射")
+                throw IOException("仅支持本地镜像和 NG 本机端口注解，不支持构建、提权或宿主挂载")
+            service.optJSONArray("volumes")?.let { mounts ->
+                val mount = mounts.optJSONObject(0)
+                val src = mount?.optString("source").orEmpty()
+                val spec = config.optJSONObject("volumes")?.optJSONObject(src)
+                if (mounts.length() != 1 || mount == null || spec == null ||
+                    mount.optString("type") != "volume" || mount.optString("target") != "/data" ||
+                    mount.optBoolean("read_only") || mount.optJSONObject("volume")?.optBoolean("nocopy") != true ||
+                    spec.optBoolean("external") || spec.has("driver_opts") || spec.optString("driver", "local") != "local" ||
+                    spec.optString("name") != "${name}_$src" || service.optString("runtime") != "ng")
+                    throw IOException("只支持项目自有的本地读写卷，挂到 /data 并开启 nocopy")
+                access.add("$key  ·  $src → /data（持久读写）")
+            }
+            val annotations = service.optJSONObject("annotations")
+            annotations?.optString("dev.asl.ng.publish")?.takeIf { it.isNotEmpty() }?.let {
+                access.add("$key  ·  127.0.0.1:$it")
+            }
+            if (annotations?.optString("dev.asl.ng.outbound") == "ipv4") access.add("$key  ·  允许 IPv4 出站")
             service.optString("image").takeIf { it.isNotBlank() }
                 ?: throw IOException("请为每个服务指定本地镜像")
         }.distinct()
@@ -81,14 +115,15 @@ class LocalDocker(private val space: LinuxSpace) {
             val normalized = if (':' !in ref.substringAfterLast('/')) ref + ":latest" else ref
             normalized !in snapshot.images && ref !in snapshot.images
         }
-        return Project(name, keys, images, missing, yaml)
+        return Project(name, keys, images, missing, yaml, access)
     }
 
-    suspend fun apply(snapshot: Snapshot, project: Project, down: Boolean) {
+    suspend fun apply(snapshot: Snapshot, project: Project, down: Boolean, graceSeconds: Int = 5) {
+        require(graceSeconds in 1..30)
         require(project.name.matches(Regex("asl-[a-f0-9]{16}")))
         if (!down && project.missing.isNotEmpty()) throw IOException("请先导入配置引用的镜像")
         execute(if (down) "down" else "up", requireNotNull(snapshot.socket), project.name,
-            snapshot.user, input = { project.yaml.inputStream() })
+            snapshot.user, graceSeconds.toString(), input = { project.yaml.inputStream() })
     }
 
     private suspend fun execute(vararg args: String, input: (() -> InputStream)? = null): List<String> = runInterruptible(Dispatchers.IO) {
@@ -156,6 +191,24 @@ class LocalDocker(private val space: LinuxSpace) {
                 local_docker() { timeout -k 2 120 docker -H "unix://${'$'}endpoint" "${'$'}@"; }
                 export COMPOSE_DISABLE_ENV_FILE=1 COMPOSE_ANSI=never COMPOSE_PROGRESS=plain
                 case "${'$'}1" in
+                    usage)
+                        shift 4
+                        rows=${'$'}(timeout 5 docker -H "unix://${'$'}endpoint" inspect --type container --format '{{.Id}} {{.State.Pid}}' "${'$'}@")
+                        while read -r id pid; do
+                            [[ ${'$'}pid =~ ^[1-9][0-9]*$ ]] || continue
+                            base=/proc/${'$'}pid
+                            read -r first < "${'$'}base/stat" || continue
+                            read -ra stat <<< "${'$'}{first##*) }"
+                            rss=
+                            while read -r field value rest; do
+                                if [[ ${'$'}field == VmRSS: ]]; then rss=${'$'}value; break; fi
+                            done < "${'$'}base/status" || continue
+                            read -r last < "${'$'}base/stat" || continue
+                            read -ra end <<< "${'$'}{last##*) }"
+                            [[ -n ${'$'}rss && ${'$'}{stat[19]:-} == "${'$'}{end[19]:-}" && -n ${'$'}{stat[19]:-} ]] || continue
+                            echo "${'$'}id|${'$'}rss|${'$'}{stat[17]}|${'$'}((stat[11]+stat[12]))"
+                        done <<< "${'$'}rows"
+                        exit 0 ;;
                     load) local_docker image load; exit 0 ;;
                     config|up|down)
                         case "${'$'}3" in asl-*) ;; *) exit 74 ;; esac
@@ -164,7 +217,7 @@ class LocalDocker(private val space: LinuxSpace) {
                         case "${'$'}1" in
                             config) project config --format json ;;
                             up) project up --pull never --no-build -d ;;
-                            down) project down --timeout 5 ;;
+                            down) project down --timeout "${'$'}5" ;;
                         esac
                         exit 0 ;;
                     start|stop|restart) timeout -k 1 18 docker -H "unix://${'$'}endpoint" "${'$'}1" "${'$'}3" >/dev/null ;;

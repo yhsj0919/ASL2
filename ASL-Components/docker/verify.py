@@ -92,6 +92,24 @@ def verify(folder, distro, tag, engine_tag):
         print("Ubuntu ordinary user: 7 language checks and JVM flags OK")
 
 
+def verify_web(folder, distro, local_only):
+    raw = (folder / f"web-{distro}.log").read_bytes()
+    text = raw.decode("utf-16" if raw.startswith(b"\xff\xfe") else "utf-8-sig")
+    ids = re.findall(r"NGDockerQA: ps -q web ([0-9a-f]{64})\b", text)
+    require(len(ids) == 2 and ids[0] != ids[1], distro + " container replacement")
+    require(re.search(r"WEB_USAGE Usage\(rssKiB=[1-9]\d*, threads=[1-9]\d*, cpuMillis=[1-9]\d*\)", text),
+            distro + " process usage")
+    for marker in ("WEB_RECREATE_OK", "WEB_CALLBACK_OK"):
+        require("NGDockerQA: " + marker in text, distro + " " + marker)
+    volumes = re.findall(r"Volume (qa[a-f0-9]{32}_records) Created", text)
+    require(len(volumes) == 1 and f"Volume {volumes[0]} Removed" in text, distro + " volume lifecycle")
+    print(distro, "local HTTP, callback, volume and metrics OK")
+    if not local_only:
+        require(re.search(r"WEB_OUTBOUND HTTP/1\.[01] [23]\d\d", text) and
+                f"END {distro} web code=0" in text and "TRIAL_ERROR" not in text, distro + " outbound")
+        print(distro, "outbound HTTP OK")
+
+
 if __name__ == "__main__":
     cli = argparse.ArgumentParser()
     cli.add_argument("logs", type=Path)
@@ -100,4 +118,7 @@ if __name__ == "__main__":
     cli.add_argument("--distro", choices=["ubuntu", "debian", "fedora"])
     args = cli.parse_args()
     for distro in ([args.distro] if args.distro else ["ubuntu", "debian", "fedora"]):
-        verify(args.logs, distro, args.tag, args.engine_tag or args.tag)
+        if args.tag in ("web", "web-local"):
+            verify_web(args.logs, distro, args.tag == "web-local")
+        else:
+            verify(args.logs, distro, args.tag, args.engine_tag or args.tag)

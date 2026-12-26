@@ -18,12 +18,19 @@ class ContainerTrialActivity : Activity() {
         val test = intent.getStringExtra("test")
         if (packageName != "dev.asl.ng.acceptance" || distribution == null || test == null ||
             distribution !in setOf("ubuntu", "debian", "fedora") ||
-            test !in setOf("client", "linux-languages", "rootless", "engine", "native-uid", "setup-uid", "reset-uid", "caps", "repeat",
+            test !in setOf("web", "client", "linux-languages", "rootless", "engine", "native-uid", "setup-uid", "reset-uid", "caps", "repeat",
                 "cleanup", "cleanup-engine", "cleanup-uid", "ui-install", "ui-config", "ui-seed", "ui-clean", "ui-check") ||
             !File(cacheDir, "allow-container-$distribution-$test").delete()
         ) {
             finish()
             return
+        }
+        if (test == "web") {
+            try {
+                startForegroundService(android.content.Intent(this, WebTrialService::class.java))
+            } catch (e: IllegalStateException) {
+                Log.w("NGDockerQA", "Foreground service unavailable", e)
+            }
         }
         Thread({
             val tag = "NGDockerQA"
@@ -32,6 +39,23 @@ class ContainerTrialActivity : Activity() {
                     else LinuxSpace.distribution(this, distribution)
                 val account = checkNotNull(SpaceAccounts(space).selected())
                 check(account.name() == if (distribution == "ubuntu") "ngfusionqa" else "nguserqa")
+                if (test == "web") {
+                    kotlinx.coroutines.runBlocking {
+                        SpaceEngine.start(space, account.name())
+                        try {
+                            val api = LocalDocker(space)
+                            val state = api.inspect()
+                            val root = if (distribution == "ubuntu") "ubuntu-root-51" else "ng-$distribution"
+                            api.loadImage(state) { File(filesDir, "$root/tmp/web.tar").inputStream() }
+                            val yaml = assets.open("container/web.yaml").bufferedReader().use { it.readText() }
+                            val project = api.preview(api.inspect(), "qa-web") { yaml.byteInputStream() }
+                            check(project.missing.isEmpty() && project.access.size == 3) { project.access.joinToString() }
+                            WebTrial.run(space, yaml)
+                        } finally { SpaceEngine.stop(space.id()) }
+                    }
+                    Log.i(tag, "END $distribution web code=0")
+                    return@Thread
+                }
                 if (test == "caps") {
                     for (row in IsolationProbe.host(this)) Log.i(tag, "HOST $row")
                     for (row in IsolationProbe.guest(this, space)) Log.i(tag, "GUEST $row")
@@ -135,6 +159,7 @@ class ContainerTrialActivity : Activity() {
             } catch (e: Exception) {
                 Log.e(tag, "TRIAL_ERROR $distribution $test", e)
             } finally {
+                if (test == "web") stopService(android.content.Intent(this, WebTrialService::class.java))
                 runOnUiThread { finish() }
             }
         }, "ng-container-qa").start()

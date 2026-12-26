@@ -56,6 +56,21 @@ internal fun DockerPage(current: HomeSpace, enabled: Boolean, modifier: Modifier
     confirm?.let { SpaceDialog(it) { confirm = null } }
     val state = data
     val connected = state?.engine != null
+    val prefs = LocalContext.current.getSharedPreferences("docker-monitor", 0)
+    val spaceKey = "${current.id.distribution()}-${current.id.number()}"
+    val key = "interval-$spaceKey"
+    val graceKey = "grace-$spaceKey"
+    var grace by remember(graceKey) { mutableIntStateOf(prefs.getInt(graceKey, 5)) }
+    var interval by remember(key) { mutableIntStateOf(prefs.getInt(key, 5)) }
+    var usage by remember(api, state, interval) { mutableStateOf(emptyMap<String, LocalDocker.Usage>()) }
+    LaunchedEffect(api, state, interval, busy, enabled) {
+        if (!enabled || busy || state?.engine == null || interval == 0) return@LaunchedEffect
+        while (true) {
+            usage = try { api.usage(state) } catch (e: CancellationException) { throw e }
+                catch (_: Exception) { emptyMap() }
+            kotlinx.coroutines.delay(interval * 1000L)
+        }
+    }
     val summary = message ?: when {
         busy -> "正在检查本机 Docker…"
         state?.failure == "client" -> "客户端运行失败"
@@ -88,17 +103,18 @@ internal fun DockerPage(current: HomeSpace, enabled: Boolean, modifier: Modifier
                             val text = buildString {
                                 appendLine(current.title + "  ·  " + project.services.joinToString())
                                 appendLine(project.images.joinToString())
+                                project.access.forEach { appendLine(it) }
                                 if (project.missing.isEmpty()) append("使用本地镜像启动或更新项目，不在线拉取。")
                                 else append("请先导入缺少的镜像 " + project.missing.joinToString())
                             }
                             fun applyProject(down: Boolean) = Runnable {
-                                scope.launch { load { api.apply(state, project, down) } }
+                                scope.launch { load { api.apply(state, project, down, grace) } }
                             }
                             confirm = SpaceDialog("Compose 项目", text, buildList {
                                 if (project.missing.isEmpty()) add(HomeAction("启动或更新", applyProject(false)))
                                 if (state.containers.any { it.name.startsWith(project.name + "-") }) {
                                     add(HomeAction("停止并移除项目", Runnable {
-                                        confirm = SpaceDialog("停止并移除项目？", "删除此项目的容器，保留镜像和卷。",
+                                        confirm = SpaceDialog("停止并移除项目？", "等待容器正常退出最多 $grace 秒，超时后强制结束。保留镜像和卷。",
                                             listOf(HomeAction("移除", applyProject(true))), dismissLabel = "取消")
                                     }))
                                 }
@@ -176,6 +192,31 @@ internal fun DockerPage(current: HomeSpace, enabled: Boolean, modifier: Modifier
                     }
                 }
             }
+            item {
+                Card(Modifier.fillMaxWidth()) {
+                    Column(Modifier.padding(16.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                        Text("资源监控 · 容器主进程")
+                        Text("本空间采样间隔，CPU 显示累计用时", style = caption, color = muted)
+                        FlowRow(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                            listOf(0, 5, 15, 60).forEach { seconds ->
+                                Button(enabled = interval != seconds, onClick = {
+                                    interval = seconds
+                                    prefs.edit().putInt(key, seconds).apply()
+                                }) { Text(if (seconds == 0) "关闭" else "$seconds 秒") }
+                            }
+                        }
+                        Text("Compose 移除项目时的退出等待时间", style = caption, color = muted)
+                        FlowRow(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                            listOf(5, 15, 30).forEach { seconds ->
+                                Button(enabled = grace != seconds, onClick = {
+                                    grace = seconds
+                                    prefs.edit().putInt(graceKey, seconds).apply()
+                                }) { Text("$seconds 秒") }
+                            }
+                        }
+                    }
+                }
+            }
             item { Text("容器（${state.containers.size}）", Modifier.padding(start = 14.dp, top = 6.dp), color = muted, style = caption) }
             if (state.containers.isEmpty()) item {
                 Card(Modifier.fillMaxWidth()) { Text("本空间还没有容器", Modifier.padding(18.dp), color = muted) }
@@ -197,6 +238,12 @@ internal fun DockerPage(current: HomeSpace, enabled: Boolean, modifier: Modifier
                             else -> container.state
                         })
                         Text(container.image, style = caption, color = muted)
+                        if (active && interval > 0) {
+                            val sample = usage[container.id]
+                            Text(if (sample == null) "暂无进程采样" else
+                                "RSS ${sample.rssKiB} KiB  ·  ${sample.threads} 线程  ·  CPU ${sample.cpuMillis} ms",
+                                style = caption, color = muted)
+                        }
                         Row(horizontalArrangement = Arrangement.spacedBy(10.dp)) {
                             actions.forEach { (label, op) ->
                                 Button(onClick = {

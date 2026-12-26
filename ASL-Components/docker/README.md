@@ -44,3 +44,23 @@ docker compose -p ng-local-demo -f compose.yaml down --timeout 5
 ```
 
 预期响应正文为 `NG-BUSYBOX-READ-OK`。端口仅监听本机回环。由 NG 接收连接并把已连接的流交给 BusyBox httpd，受限任务仍然不能自行联网。该模式不具备独立的容器网络或对不可信代码的强隔离。
+
+## Compose 运行 Java Web
+
+[示例配置](qa-assets/container/web.yaml)使用原版 OpenJDK 21 和 [HTTP 服务](qa/VolumeWeb.java)。在仓库根目录重建 ng-oci 后，用 ARM64 Linux 编译器构建 NG 的动态链接适配库。镜像构建机需要 JDK 17 以上的 javac。
+
+```sh
+gcc -shared -fPIC -O2 -nostdlib -Wl,-z,max-page-size=16384 ASL-Runtime-NG/runtime/oci/compat/accept.c -o "$D/ng-accept.so"
+python3 ASL-Components/docker/java-smoke.py --web "$D/openjdk21-arm64.deb" "$D/ubuntu.tar.gz" "$D/web.tar"
+```
+
+仅在独立测试空间部署。将 ng-accept.so 与对应的 ng-oci 配套放在 /usr/local/lib 和 /usr/local/bin。将 web.tar 放在客体 /tmp 下。独立包的 ContainerTrialActivity 用例名为 web，每次需要 cache/allow-container-发行版-web 一次性授权标记。它会更新本地测试镜像标签，创建随机项目，测试完成后移除这个项目及其测试卷。
+
+- `dev.asl.ng.publish` 指定宿主端口和客体端口，两端均为 1024 至 65535。只接收单个 IPv4 回环映射。服务内部查询实际监听端口会看到宿主端口。标准 Docker 网桥和 ports 发布未接入。
+- `dev.asl.ng.outbound: ipv4` 允许访问宿主可达的 IPv4 网络，包含局域网和本机地址。只对可信镜像启用。没有独立子网、服务发现或防火墙。
+- 本机 VFS 卷限定一个项目命名卷，以 nocopy 挂到 /data。使用绝对路径。普通 down 保留卷，down -v 会删除数据。不能用该入口绑定安卓路径。
+- 主进程 RSS、线程数和累计 CPU 用时取自 Docker 返回的 PID。没有进行 cgroup 计费或限额。页面采样间隔按空间保存，离开页面后停止采样。
+
+验收专用短时前台服务仅在用户发起的本轮导入和重建期间运行。安卓可能限制休眠中普通后台进程的出站访问。不要把一次前台验收推断为永久后台联网。锁屏策略不做修改。服务和对应权限只在独立验收包中声明。
+
+每个发行版单独保存当次 NGDockerQA 日志为 web-ubuntu.log、web-debian.log、web-fedora.log。在本目录执行 `python verify.py 日志目录 web`，分别核对两个容器 ID、主进程采样、卷生命周期、HTTP 读写、回连、公网响应和最终状态。`web-local` 仅用于本机诊断。回连随机端口由验收入口注入。

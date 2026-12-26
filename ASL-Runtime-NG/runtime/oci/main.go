@@ -81,14 +81,20 @@ type config struct {
 		Readonly bool
 	}
 	Process process
-	Hooks   map[string]json.RawMessage
-	Linux   struct {
+	Mounts  []struct {
+		Source, Destination, Type string
+		Options                   []string
+	}
+	Hooks map[string]json.RawMessage
+	Linux struct {
 		CgroupsPath string
 		Resources   map[string]json.RawMessage
 		Namespaces  []struct{ Type, Path string }
 	}
 }
 type job struct {
+	Network                      uint64
+	Volume                       string
 	Port                         uint16
 	Dir, Bundle, ID, Root, Entry string
 	Process                      process
@@ -176,6 +182,7 @@ func (o options) inspect() (*job, error) {
 	}
 	// Resolve PT_INTERP strictly in the image. NG activates its pinned
 	// view before this loader opens the executable or any dependencies.
+	dynamic := false
 	for _, part := range f.Progs {
 		if part.Type != elf.PT_INTERP {
 			continue
@@ -208,6 +215,7 @@ func (o options) inspect() (*job, error) {
 		}
 		p.Args = append([]string{glibc, "--inhibit-cache", "--argv0", p.Args[0]}, p.Args...)
 		name = loader
+		dynamic = true
 		break
 	}
 	port := 0
@@ -217,7 +225,44 @@ func (o options) inspect() (*job, error) {
 			return nil, errors.New("invalid loopback port")
 		}
 	}
-	return &job{Port: uint16(port), Dir: o.path(), Bundle: o.bundle, ID: o.id, Root: root, Entry: name, Process: p}, nil
+	var network uint64
+	if mapping, ok := s.Annotations["dev.asl.ng.publish"]; ok {
+		host, guest, found := strings.Cut(mapping, ":")
+		h, e1 := strconv.ParseUint(host, 10, 16)
+		g, e2 := strconv.ParseUint(guest, 10, 16)
+		if !found || e1 != nil || e2 != nil || h < 1024 || g < 1024 || port != 0 {
+			return nil, errors.New("expected host:guest loopback ports in range 1024-65535")
+		}
+		network = h<<16 | g
+		if dynamic {
+			p.Args = append([]string{p.Args[0], "--preload", "/run/ng-accept.so"}, p.Args[1:]...)
+		}
+	}
+	if mode, ok := s.Annotations["dev.asl.ng.outbound"]; ok {
+		if mode != "ipv4" || port != 0 {
+			return nil, errors.New("unsupported network mode")
+		}
+		network |= 1 << 32
+	}
+	var volume string
+	engine, _, _ := strings.Cut(root, "/vfs/dir/")
+	for _, m := range s.Mounts {
+		if m.Destination != "/data" {
+			continue
+		}
+		if volume != "" || m.Type != "bind" || filepath.Clean(m.Source) != m.Source ||
+			filepath.Dir(filepath.Dir(m.Source)) != filepath.Join(engine, "volumes") ||
+			filepath.Base(m.Source) != "_data" {
+			return nil, errors.New("expected a local Docker volume at /data")
+		}
+		for _, flag := range m.Options {
+			if flag == "ro" || flag == "rro" {
+				return nil, errors.New("read-only volume unsupported")
+			}
+		}
+		volume = m.Source
+	}
+	return &job{Network: network, Volume: volume, Port: uint16(port), Dir: o.path(), Bundle: o.bundle, ID: o.id, Root: root, Entry: name, Process: p}, nil
 }
 
 func born(pid int) string {
@@ -308,7 +353,7 @@ func (o options) create() error {
 // profile adds a real, inherited kernel filter on the exec thread. There
 // are no socket, IPC, mount, namespace, fork, ptrace or signal-send calls.
 // The caller has only the shim's stdin, stdout and stderr after exec.
-func profile(port uint16) error {
+func profile(port uint16, volume bool, network uint64) error {
 	runtime.LockOSThread()
 	const (
 		load   = 0x20
@@ -345,6 +390,43 @@ func profile(port uint16) error {
 		291, 293, // statx, rseq
 	} {
 		filters = append(filters, syscall.SockFilter{Code: equal, K: nr, Jf: 1}, syscall.SockFilter{Code: ret, K: permit})
+	}
+	if network != 0 {
+		calls := []uint32{syscall.SYS_GETSOCKNAME, syscall.SYS_GETPEERNAME, syscall.SYS_GETSOCKOPT, syscall.SYS_SETSOCKOPT,
+			syscall.SYS_SHUTDOWN, syscall.SYS_RECVFROM, syscall.SYS_RECVMSG, syscall.SYS_DUP, syscall.SYS_DUP3}
+		if uint32(network) != 0 {
+			calls = append(calls, syscall.SYS_BIND, syscall.SYS_LISTEN, syscall.SYS_ACCEPT4)
+		}
+		if network>>32 != 0 {
+			calls = append(calls, syscall.SYS_CONNECT, syscall.SYS_SENDTO, syscall.SYS_SENDMSG, syscall.SYS_SENDMMSG)
+		}
+		for _, nr := range calls {
+			filters = append(filters, syscall.SockFilter{Code: equal, K: nr, Jf: 1}, syscall.SockFilter{Code: ret, K: permit})
+		}
+		filters = append(filters,
+			// Limit socket IO controls to bytes available and nonblocking mode.
+			syscall.SockFilter{Code: equal, K: syscall.SYS_IOCTL, Jf: 5},
+			syscall.SockFilter{Code: load, K: 24},
+			syscall.SockFilter{Code: equal, K: syscall.TIOCINQ, Jt: 2},
+			syscall.SockFilter{Code: equal, K: 0x5421 /* FIONBIO */, Jt: 1},
+			syscall.SockFilter{Code: ret, K: deny},
+			syscall.SockFilter{Code: ret, K: permit},
+			// NIO uses a private Unix socket pair for asynchronous close.
+			syscall.SockFilter{Code: equal, K: syscall.SYS_SOCKETPAIR, Jf: 4},
+			syscall.SockFilter{Code: load, K: 16},
+			syscall.SockFilter{Code: equal, K: syscall.AF_UNIX, Jt: 1},
+			syscall.SockFilter{Code: ret, K: deny},
+			syscall.SockFilter{Code: ret, K: permit},
+			syscall.SockFilter{Code: equal, K: syscall.SYS_SOCKET, Jf: 4},
+			syscall.SockFilter{Code: load, K: 16},
+			syscall.SockFilter{Code: equal, K: syscall.AF_INET, Jt: 1},
+			syscall.SockFilter{Code: ret, K: deny},
+			syscall.SockFilter{Code: ret, K: permit})
+	}
+	if volume {
+		for _, nr := range []uint32{syscall.SYS_UNLINKAT, syscall.SYS_MKDIRAT, syscall.SYS_RENAMEAT, 276, syscall.SYS_FSYNC, syscall.SYS_FDATASYNC} {
+			filters = append(filters, syscall.SockFilter{Code: equal, K: nr, Jf: 1}, syscall.SockFilter{Code: ret, K: permit})
+		}
 	}
 	if port != 0 {
 		for _, nr := range []uint32{syscall.SYS_GETSOCKNAME, syscall.SYS_GETPEERNAME, syscall.SYS_GETSOCKOPT, syscall.SYS_SETSOCKOPT,
@@ -408,8 +490,16 @@ func (j *job) bindGuest() error {
 	if err != nil {
 		return err
 	}
+	var volume *byte
+	if j.Volume != "" {
+		volume, err = syscall.BytePtrFromString(j.Volume)
+		if err != nil {
+			return err
+		}
+	}
 	_, _, e := syscall.RawSyscall6(syscall.SYS_PRCTL, 0x4e474556, uintptr(unsafe.Pointer(ptr)),
-		uintptr(j.Process.User.UID), uintptr(j.Process.User.GID), 0, 0)
+		uintptr(j.Process.User.UID), uintptr(j.Process.User.GID), uintptr(j.Network), uintptr(unsafe.Pointer(volume)))
+	runtime.KeepAlive(volume)
 	runtime.KeepAlive(ptr)
 	if e != 0 {
 		return fmt.Errorf("guest execution view: %w", e)
@@ -494,7 +584,7 @@ func serve(dir string) error {
 	if e := j.bindGuest(); e != nil {
 		return e
 	}
-	if e := profile(j.Port); e != nil {
+	if e := profile(j.Port, j.Volume != "", j.Network); e != nil {
 		return e
 	}
 	return syscall.Exec(j.Entry, j.Process.Args, j.Process.Env)
@@ -540,7 +630,7 @@ func initJob(dir string) error {
 	if e = write(filepath.Join(dir, "started"), []byte("1")); e != nil {
 		return e
 	}
-	if e = profile(j.Port); e != nil {
+	if e = profile(j.Port, j.Volume != "", j.Network); e != nil {
 		return fmt.Errorf("install offline profile: %w", e)
 	}
 	e = syscall.Exec(j.Entry, j.Process.Args, j.Process.Env)
