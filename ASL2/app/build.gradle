@@ -25,6 +25,9 @@ android {
  sourceSets.main.assets.srcDir('../../ASL-Drivers/g2/assets')
  sourceSets.main.kotlin.srcDir('../../ASL-Drivers/video/android')
  if (providers.gradleProperty('ngApplicationId').orNull == 'dev.asl.ng.acceptance') {
+  sourceSets.debug.manifest.srcFile 'src/acceptance/AndroidManifest.xml'
+  sourceSets.debug.kotlin.srcDir('src/acceptance/kotlin')
+  sourceSets.debug.assets.srcDir('../../ASL-Components/docker/qa-assets')
   sourceSets.main.assets.srcDir('../../ASL-Runtime-NG/runtime/inode/qa-assets')
   sourceSets.main.assets.srcDir('../../ASL-Drivers/video/assets')
   sourceSets.main.jniLibs.srcDir('../../ASL-Drivers/video/jniLibs')
