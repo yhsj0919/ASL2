@@ -1,0 +1,477 @@
+/* Linux/arm64: a Go program invokes execve without going through libc.
+ * Only attach to the child we forked, before the first guest instruction.
+ * Translate executable arguments just as the dynamic launcher does. The
+ * kernel still performs the exec and every namespace, SELinux and seccomp
+ * check. No program text is changed. */
+#include <sys/signalfd.h>
+#ifndef NG_SCOPED_ABI
+#include <sys/ptrace.h>
+#include <asm/ptrace.h>
+
+/* The kernel sees ddexec. Go's os.Executable has to name the guest ELF,
+ * including when a newly launched helper starts another copy of itself.
+ * Only publish an exec change after PTRACE_EVENT_EXEC confirms success. */
+struct ng_go_task {
+    struct ng_go_task *next;
+    pid_t tid;
+    uid_t euid;
+    gid_t egid;
+    char *image, *pending;
+    int path_errno;
+    int early_stop;
+    char *job_root;
+    unsigned short loopback_port;
+    struct ng_nl_call netlink;
+    struct ng_guest_mount mounts;
+    struct ng_name_call socket_name;
+};
+static struct ng_go_task *ng_go_tasks;
+
+static struct ng_go_task *ng_go_task_of(pid_t tid) {
+    for(struct ng_go_task *t=ng_go_tasks;t;t=t->next) if(t->tid==tid) return t;
+    return NULL;
+}
+static struct ng_guest_mount *ng_go_mount(pid_t tid) {
+    if(!ng_mount_enabled) return NULL;
+    struct ng_go_task *t=ng_go_task_of(tid);
+    return t?&t->mounts:NULL;
+}
+static void ng_go_forget(pid_t tid) {
+    ng_pipe_release(tid);
+    for(struct ng_go_task **at=&ng_go_tasks;*at;at=&(*at)->next) {
+        struct ng_go_task *t=*at;
+        if(t->tid!=tid) continue;
+        *at=t->next;
+        ng_mount_release(&t->mounts);
+        free(t->image);
+        free(t->pending);
+        free(t->job_root);
+        free(t);
+        return;
+    }
+}
+static int ng_go_record(pid_t tid,const char *image) {
+    struct ng_go_task *t=calloc(1,sizeof(*t));
+    if(!t) return -1;
+    t->tid=tid;
+    t->euid=geteuid();
+    t->egid=getegid();
+    if(image && !(t->image=strdup(image))) {free(t);return -1;}
+    ng_go_forget(tid);
+    t->next=ng_go_tasks;
+    ng_go_tasks=t;
+    return 0;
+}
+
+/* SO_PEERCRED is read by the tracee itself. Map only a live peer in
+ * this supervised process tree, matched by kernel PID and both Android
+ * credentials. An unrelated socket, including another NG invocation
+ * with the same Android uid, must not acquire the tree's identity. */
+static void ng_go_peer(pid_t tid,struct ng_name_call *call,long result) {
+    call->op=0;
+    socklen_t size=0;
+    struct ucred cred;
+    if(result || ng_guest_copy(tid,&size,call->len,sizeof(size),0)!=sizeof(size) ||
+       size!=sizeof(cred) || ng_guest_copy(tid,&cred,call->addr,size,0)!=size ||
+       cred.pid<=0 || cred.uid!=ng_host_call(SYS_geteuid,0,0,0,0,0) ||
+       cred.gid!=ng_host_call(SYS_getegid,0,0,0,0,0)) return;
+    struct ng_go_task *peer=ng_go_task_of(cred.pid);
+    if(!peer) return;
+    cred.uid=peer->euid;
+    cred.gid=peer->egid;
+    ng_guest_copy(tid,&cred,call->addr,sizeof(cred),1);
+}
+
+/* NG's voluntary, one-way restriction for a new guest executable.
+ * Pin the root before exec. Publish it only on PTRACE_EVENT_EXEC. */
+static int ng_job_prepare(pid_t tid,const __u64 *args) {
+    struct ng_go_task *t=ng_go_task_of(tid);
+    if(!t || !ng_mount_enabled || !ng_peer_view || t->mounts.anchor || t->euid ||
+       !args[2] || !args[3] || args[2]>=UINT_MAX || args[3]>=UINT_MAX ||
+       (args[4] && (args[4]<1024 || args[4]>65535))) {
+        errno=EPERM;return -1;
+    }
+    char root[PATH_MAX];
+    if(ng_string(tid,args[1],root,sizeof(root))) return -1;
+    if(root[0]!='/' || !root[1] || root[strlen(root)-1]=='/') {errno=EINVAL;return -1;}
+    int fs=ng_store_open(AT_FDCWD,g_ddnatv_root,O_RDONLY|O_DIRECTORY|O_NOFOLLOW|O_CLOEXEC);
+    if(fs<0) return -1;
+    int anchor=ng_dir_beneath(fs,root);
+    ng_finish(fs,anchor);
+    if(anchor<0) return -1;
+    t->job_root=strdup(root);
+    if(!t->job_root) return ng_finish(anchor,-1);
+    t->euid=args[2]; t->egid=args[3];
+    t->loopback_port=args[4];
+    t->mounts.anchor=anchor+1;
+    return 0;
+}
+static const char *ng_go_exe_of(pid_t tid,const char *path) {
+    if(!ng_go_tasks || strncmp(path,"/proc/",6)) return NULL;
+    char self[48];
+    snprintf(self,sizeof(self),"/proc/%d/exe",tid);
+    if(strcmp(path,"/proc/self/exe") && strcmp(path,"/proc/thread-self/exe") &&
+       strcmp(path,self)) return NULL;
+    struct ng_go_task *t=ng_go_task_of(tid);
+    return t?t->image:NULL;
+}
+
+/* The listener survives exec, unlike the process that originally called it.
+ * Do not hold a second copy of the caller's CLOEXEC handshake socket or pipe.
+ * In particular, an exec parent must observe EOF before it starts its timer. */
+static void ng_close_launch_channels(int channel) {
+    int base=ng_store_open(AT_FDCWD,"/proc/self/fd",O_CLOEXEC|O_RDONLY|O_DIRECTORY);
+    if(base<0) return;
+    DIR *dir=fdopendir(base);
+    if(!dir) {close(base);return;}
+    struct dirent *entry;
+    while((entry=readdir(dir))) {
+        char *end=NULL;
+        long number=strtol(entry->d_name,&end,10);
+        if(*end || number<3 || number>INT_MAX || number==channel || number==base) continue;
+        int fd=(int)number, flags=fcntl(fd,F_GETFD);
+        struct stat st;
+        if(flags>=0 && (flags&FD_CLOEXEC) && !ng_host_call(SYS_fstat,fd,&st,0,0,0)
+                && (S_ISFIFO(st.st_mode) || S_ISSOCK(st.st_mode))) close(fd);
+    }
+    closedir(dir);
+}
+
+static int ng_go_attach(pid_t child) {
+    const long opts=PTRACE_O_EXITKILL|PTRACE_O_TRACESYSGOOD|PTRACE_O_TRACEFORK|PTRACE_O_TRACEVFORK|
+                    PTRACE_O_TRACECLONE|PTRACE_O_TRACEEXEC|PTRACE_O_TRACESECCOMP;
+    return ptrace(PTRACE_SEIZE,child,NULL,(void*)opts);
+}
+
+/* Keep the original fd, flags and open-file description. In particular, an
+ * O_PATH FIFO must not be turned into an O_RDONLY FIFO in the supervisor. */
+static int ng_go_path(pid_t tid, struct user_pt_regs *regs, int *path_errno) {
+    char path[PATH_MAX], resolved[PATH_MAX];
+    int cd=regs->regs[8]==SYS_chdir, index=cd?0:1;
+    if ((!cd && !(regs->regs[2]&O_PATH)) || ng_string(tid,regs->regs[index],path,sizeof(path))) return 0;
+    if (!path[0]) return 0;
+    struct ng_guest_mount *view=ng_go_mount(tid);
+    if(view && view->rooted) {
+        /* Use the actual private cwd. Never translate a rooted O_PATH
+         * lookup via the top-level workspace or outside bind mounts. */
+        int root=view->anchor-1;
+        if(!cd || path[0]!='/') {
+            *path_errno=EOPNOTSUPP;regs->regs[index]=0;return 1;
+        }
+        int fd=ng_dir_beneath(root,path);
+        if(fd<0 || ng_mount_location(fd,resolved)) {
+            *path_errno=errno;regs->regs[index]=0;
+            if(fd>=0) close(fd);
+            return 1;
+        }
+        close(fd);
+        size_t n=strlen(resolved)+1;
+        if(regs->sp<n+128) return -1;
+        uintptr_t at=(regs->sp-n-128)&~(uintptr_t)15;
+        if(ng_guest_copy(tid,resolved,at,n,1)!=(ssize_t)n) return -1;
+        regs->regs[index]=at;
+        return 1;
+    }
+    int dir=ng_child_base(tid,cd?AT_FDCWD:(int)regs->regs[0],path);
+    int denied=dir==-1 || ng_search(dir,path,0) || (cd && ng_native_access(dir,path,X_OK));
+    int saved=errno;
+    if(dir>=0) close(dir);
+    if (denied) {
+        /* Never retry a denied guest path as a host path. Return the real
+         * lookup errno instead of reporting an artificial EFAULT. */
+        *path_errno=saved?saved:EACCES;
+        regs->regs[index]=0;
+        return 1;
+    }
+    if (path[0]!='/') return 0;
+    const char *host=rewrite_path(path,resolved,sizeof(resolved));
+    if (!host || !strcmp(path,host)) return 0; /* /proc, /dev and other host mappings */
+    size_t size=strlen(host)+1;
+    if(regs->sp<size+128) return -1;
+    uintptr_t at=(regs->sp-size-128)&~(uintptr_t)15;
+    if(ng_guest_copy(tid,(void*)host,at,size,1)!=(ssize_t)size) return -1;
+    regs->regs[index]=at;
+    return 1;
+}
+
+/* Direct exec supports guest ELF files. Leave scripts, non-guest files,
+ * malformed argv and non-ARM64 targets to the normal kernel error path. */
+static int ng_translate_go_exec(pid_t pid,struct user_pt_regs *regs) {
+    char program[PATH_MAX];
+    struct ng_go_task *task=ng_go_task_of(pid);
+    if(!task) return -1;
+    if(task->mounts.rooted) {
+        regs->regs[0]=0;task->path_errno=EACCES;return 1;
+    }
+    free(task->pending);
+    task->pending=NULL;
+    if(!g_exec_loader[0] || ng_string(pid,regs->regs[0],program,sizeof(program))) return 0;
+    const char *self=ng_go_exe_of(pid,program);
+    if(self) ddnatv_copy_cstr(program,sizeof(program),self);
+    if(task->job_root) {
+        size_t n=strlen(task->job_root);
+        if(strncmp(program,task->job_root,n) || program[n]!='/' || strstr(program,"/../")) {
+            regs->regs[0]=0;task->path_errno=EACCES;return 1;
+        }
+    }
+    if(program[0]!='/' || !strcmp(program,g_exec_loader) || !strncmp(program,"/proc/",6)) return 0;
+    struct stat st;
+    if(ng_search(AT_FDCWD,program,0) || stat(program,&st) || !S_ISREG(st.st_mode)
+       || (st.st_mode&(S_ISUID|S_ISGID)) || !(st.st_mode&0111)
+       || faccessat(AT_FDCWD,program,X_OK,AT_EACCESS)) return 0;
+    int file=open(program,O_RDONLY|O_CLOEXEC);
+    if(file<0) return 0;
+    struct ddnatv_phdr segments[64];
+    uint16_t arch=0;
+    int count=read_elf_phdrs(file,&arch,segments,64);
+    close(file);
+    if(count<=0 || arch!=EM_AARCH64) return 0;
+    int dynamic=0;
+    for(int i=0;i<count;i++) if(segments[i].type==PT_INTERP) dynamic=1;
+    char interpreter[PATH_MAX], ld_guest[PATH_MAX];
+    if(dynamic && (!find_dynamic_linker_for_machine(g_ddnatv_root,arch,interpreter,sizeof(interpreter))
+       || !guest_path_of_host_dir(interpreter,ld_guest,sizeof(ld_guest)))) return 0;
+
+    /* Reuse the guest's strings, including argv[0]. Only a small aligned
+     * argument vector and the launcher names need space below the AAPCS64 SP. */
+    uintptr_t argv[512];
+    if(!regs->regs[1]) return 0;
+    ssize_t bytes=ng_guest_copy(pid,argv,regs->regs[1],sizeof(argv),0);
+    if(bytes<8) return 0;
+    size_t n=0;
+    while(n<(size_t)bytes/sizeof(*argv) && argv[n]) n++;
+    if(!n || n==(size_t)bytes/sizeof(*argv)) return 0;
+    const size_t prefix=dynamic?5:2;
+    size_t size=(n+prefix+1)*sizeof(uintptr_t);
+    size_t launcher_len=strlen(g_exec_loader)+1;
+    size_t ld_len=dynamic?strlen(ld_guest)+1:0;
+    size_t name_len=strlen(program)+1;
+    size_t total=size+launcher_len+ld_len+sizeof("--argv0")+name_len;
+    if(total>8192 || regs->sp<total+128) return 0;
+    uintptr_t bottom=(regs->sp-total-128)&~(uintptr_t)15;
+    uintptr_t vectors[520];
+    vectors[0]=bottom+size;
+    uintptr_t guest_name=bottom+total-name_len;
+    if(dynamic) {
+        vectors[1]=vectors[2]=vectors[0]+launcher_len;
+        vectors[3]=vectors[1]+ld_len;
+        vectors[4]=argv[0];
+        vectors[5]=guest_name;
+        memcpy(&vectors[6],&argv[1],n*sizeof(*argv));
+    } else {
+        vectors[1]=guest_name;
+        memcpy(&vectors[2],argv,(n+1)*sizeof(*argv));
+    }
+    if(ng_guest_copy(pid,program,guest_name,name_len,1)!=(ssize_t)name_len ||
+       ng_guest_copy(pid,vectors,bottom,size,1)!=(ssize_t)size ||
+       ng_guest_copy(pid,g_exec_loader,vectors[0],launcher_len,1)!=(ssize_t)launcher_len ||
+       (dynamic && (ng_guest_copy(pid,ld_guest,vectors[1],ld_len,1)!=(ssize_t)ld_len ||
+       ng_guest_copy(pid,"--argv0",vectors[3],sizeof("--argv0"),1)!=sizeof("--argv0")))) return 0;
+    task->pending=strdup(program);
+    if(!task->pending) return -1;
+    regs->regs[0]=vectors[0];
+    regs->regs[1]=bottom;
+    return 1;
+}
+
+static int ng_go_events(pid_t root,int *status,int *done,int draining) {
+    for(;;) {
+        int event;
+        pid_t tid=waitpid(-1,&event,__WALL|__WNOTHREAD|(draining?0:WNOHANG));
+        if(tid==0) return 0;
+        if(tid<0) {
+            if(errno==EINTR) continue;
+            return errno==ECHILD && *done ? 0 : -1;
+        }
+        if(!WIFSTOPPED(event)) {
+            if(tid==root) {*status=event;*done=1;}
+            ng_go_forget(tid);
+            continue;
+        }
+        unsigned reason=(unsigned)event>>16;
+        int signal=reason?0:WSTOPSIG(event);
+        /* waitpid(-1) can report a newborn's initial stop before the
+         * corresponding parent clone event. Do not run that child (or
+         * lose its first syscall) before its parent view is installed. */
+        if(reason==PTRACE_EVENT_STOP && !ng_go_task_of(tid)) {
+            if(ng_go_record(tid,NULL)) return -1;
+            ng_go_tasks->early_stop=1;
+            continue;
+        }
+        if(reason==PTRACE_EVENT_FORK || reason==PTRACE_EVENT_CLONE || reason==PTRACE_EVENT_VFORK ||
+           reason==PTRACE_EVENT_EXEC) {
+            unsigned long other=0;
+            if(ptrace(PTRACE_GETEVENTMSG,tid,NULL,&other)<0) {
+                if(errno==ESRCH) continue;
+                return -1;
+            }
+            if(reason==PTRACE_EVENT_EXEC) {
+                struct ng_go_task *t=ng_go_task_of(other?other:tid);
+                if(!t) return -1;
+                if(t->tid!=tid) {ng_go_forget(tid);t->tid=tid;}
+                if(t->pending) {free(t->image);t->image=t->pending;t->pending=NULL;}
+                if(t->job_root) t->mounts.rooted=1;
+            } else {
+                struct ng_go_task *t=ng_go_task_of(tid);
+                struct ng_go_task *born=ng_go_task_of((pid_t)other);
+                int stopped=born && born->early_stop;
+                if(!t || ng_go_record((pid_t)other,t->image)) return -1;
+                if(ng_mount_inherit(&ng_go_tasks->mounts,&t->mounts)) return -1;
+                ng_go_tasks->euid=t->euid;
+                ng_go_tasks->egid=t->egid;
+                if(t->job_root) {
+                    ng_go_tasks->job_root=strdup(t->job_root);
+                    if(!ng_go_tasks->job_root) return -1;
+                    ng_go_tasks->loopback_port=t->loopback_port;
+                }
+                if(stopped && ptrace(PTRACE_CONT,(pid_t)other,NULL,NULL)<0 && errno!=ESRCH) return -1;
+            }
+        }
+        struct ng_go_task *current=ng_go_task_of(tid);
+        /* On Android the app sandbox traps mount and umount2 before either
+         * reaches the VFS. A Linux caller without CAP_SYS_ADMIN expects a
+         * failed syscall. Keep the denial, never retry it in the supervisor.
+         * All unrelated SIGSYS (including user signals) are delivered. */
+        if(current && signal==SIGSYS) {
+            siginfo_t info={0};
+            /* Already dropped the guest's real, effective and saved IDs
+             * together. A subsequent set*id may only select the same ID.
+             * Never apply a credential change to the Android process. */
+            if(current->job_root && current->mounts.rooted &&
+               !ptrace(PTRACE_GETSIGINFO,tid,NULL,&info) && info.si_code==1 &&
+               (info.si_syscall==SYS_setuid || info.si_syscall==SYS_setgid ||
+                info.si_syscall==SYS_setresuid || info.si_syscall==SYS_setresgid ||
+                info.si_syscall==SYS_setreuid || info.si_syscall==SYS_setregid ||
+                info.si_syscall==SYS_setgroups)) {
+                struct user_pt_regs regs;
+                struct iovec iov={&regs,sizeof(regs)};
+                if(!ptrace(PTRACE_GETREGSET,tid,(void*)NT_PRSTATUS,&iov) &&
+                   iov.iov_len==sizeof(regs) && regs.regs[8]==(unsigned)info.si_syscall) {
+                    int nr=info.si_syscall;
+                    unsigned id=(nr==SYS_setuid || nr==SYS_setreuid || nr==SYS_setresuid)
+                        ? current->euid : current->egid;
+                    int count=(nr==SYS_setuid || nr==SYS_setgid)?1:
+                        (nr==SYS_setreuid || nr==SYS_setregid)?2:3;
+                    int valid=nr!=SYS_setgroups;
+                    for(int i=0;i<count;i++)
+                        if((unsigned)regs.regs[i]!=id && (count==1 || (unsigned)regs.regs[i]!=UINT_MAX)) valid=0;
+                    regs.regs[0]=valid?0:-(long)EPERM;
+                    if(!ptrace(PTRACE_SETREGSET,tid,(void*)NT_PRSTATUS,&iov)) signal=0;
+                }
+            }
+            /* Static glibc probes robust lists at TLS startup. Preserve
+             * Android's refusal and report the unsupported ABI to libc. */
+            if(!ptrace(PTRACE_GETSIGINFO,tid,NULL,&info) &&
+               info.si_code==1 && (info.si_syscall==SYS_set_robust_list || info.si_syscall==SYS_rseq)) {
+                struct user_pt_regs regs;
+                struct iovec iov={&regs,sizeof(regs)};
+                if(!ptrace(PTRACE_GETREGSET,tid,(void*)NT_PRSTATUS,&iov) &&
+                   iov.iov_len==sizeof(regs) && regs.regs[8]==(unsigned)info.si_syscall) {
+                    regs.regs[0]=-(long)ENOSYS;
+                    if(!ptrace(PTRACE_SETREGSET,tid,(void*)NT_PRSTATUS,&iov)) signal=0;
+                }
+            }
+            if(!ptrace(PTRACE_GETSIGINFO,tid,NULL,&info) && info.si_code==1 /* SYS_SECCOMP */
+               && (info.si_syscall==SYS_umount2 || info.si_syscall==SYS_mount ||
+                   (info.si_syscall==SYS_setns && ng_nl_enabled && ng_peer_view) ||
+                   (info.si_syscall==SYS_chroot && ng_mount_enabled))) {
+                struct user_pt_regs regs;
+                struct iovec view={&regs,sizeof(regs)};
+                if(!ptrace(PTRACE_GETREGSET,tid,(void*)NT_PRSTATUS,&view) &&
+                   view.iov_len==sizeof(regs) && regs.regs[8]==(unsigned)info.si_syscall) {
+                    int result=info.si_syscall==SYS_setns?ng_domain_select(tid,regs.regs[0],regs.regs[1]):
+                        ng_mount_op(&current->mounts,tid,info.si_syscall,
+                                           regs.regs[0],regs.regs[1],regs.regs[3]);
+                    regs.regs[0]=result<0?-(long)errno:result;
+                    if(!ptrace(PTRACE_SETREGSET,tid,(void*)NT_PRSTATUS,&view)) signal=0;
+                }
+            }
+        }
+        int returning=signal==(SIGTRAP|0x80);
+        if(reason==PTRACE_EVENT_SECCOMP || returning) {
+            if(!current) return -1;
+            struct user_pt_regs regs;
+            struct iovec view={&regs,sizeof(regs)};
+            if(ptrace(PTRACE_GETREGSET,tid,(void*)NT_PRSTATUS,&view)<0) {
+                if(errno==ESRCH) continue;
+                return -1;
+            }
+            if(view.iov_len!=sizeof(regs)) return -1;
+            int changed=0;
+            if(returning) {
+                signal=0;
+                if(current->mounts.changing) ng_mount_started(&current->mounts,(long)regs.regs[0]);
+                if(current->path_errno) {
+                    regs.regs[0]=-(long)current->path_errno;
+                    current->path_errno=0;
+                    changed=1;
+                }
+                if(current->socket_name.op==SYS_getsockopt)
+                    ng_go_peer(tid,&current->socket_name,regs.regs[0]);
+                else if(current->socket_name.op) ng_socket_return(tid,&current->socket_name,regs.regs[0]);
+                if(current->netlink.op) ng_nl_output(tid,&current->netlink,regs.regs[0]);
+            } else switch(regs.regs[8]) {
+            case SYS_unshare:
+                ng_mount_start(&current->mounts,&regs);
+                changed=current->mounts.changing;
+                break;
+            case SYS_execve: changed=ng_translate_go_exec(tid,&regs);break;
+            case SYS_getsockopt:
+                if(ng_peer_view && regs.regs[1]==SOL_SOCKET && regs.regs[2]==SO_PEERCRED) {
+                    current->socket_name.addr=regs.regs[3];
+                    current->socket_name.len=regs.regs[4];
+                    current->socket_name.op=SYS_getsockopt;
+                }
+                break;
+            case SYS_openat: case SYS_chdir: changed=ng_go_path(tid,&regs,&current->path_errno);break;
+            case SYS_sendto: case SYS_recvfrom:
+                changed=ng_nl_input(tid,&regs,&current->netlink,&current->path_errno);
+                break;
+            case SYS_connect: case SYS_bind:
+                if(current->job_root && current->mounts.rooted) {
+                    struct sockaddr_in dest={0};
+                    if(regs.regs[8]!=SYS_bind || !current->loopback_port ||
+                        regs.regs[2]!=sizeof(dest) ||
+                        ng_guest_copy(tid,&dest,regs.regs[1],sizeof(dest),0)!=sizeof(dest) ||
+                        dest.sin_family!=AF_INET || dest.sin_addr.s_addr!=htonl(INADDR_LOOPBACK) ||
+                        ntohs(dest.sin_port)!=current->loopback_port) {
+                        regs.regs[1]=0;current->path_errno=EACCES;changed=1;
+                    }
+                    break;
+                }
+                if(regs.regs[8]==SYS_bind && (changed=ng_nl_input(tid,&regs,&current->netlink,&current->path_errno))) break;
+                changed=ng_socket_input(tid,&regs,&current->socket_name);
+                break;
+            case SYS_getsockname: case SYS_getpeername:
+                if(regs.regs[8]==SYS_getsockname && (changed=ng_nl_input(tid,&regs,&current->netlink,&current->path_errno))) break;
+                ng_socket_output(tid,&regs,&current->socket_name);
+                break;
+            }
+            if(changed<0) return -1;
+            if(changed && ptrace(PTRACE_SETREGSET,tid,(void*)NT_PRSTATUS,&view)<0) {
+                if(errno==ESRCH) continue;
+                return -1;
+            }
+        }
+        int request=(reason==PTRACE_EVENT_STOP && WSTOPSIG(event)!=SIGTRAP)?PTRACE_LISTEN:PTRACE_CONT;
+        if(current && (current->socket_name.op || current->path_errno || current->netlink.op ||
+                       current->mounts.changing) &&
+           request==PTRACE_CONT) request=PTRACE_SYSCALL;
+        if(ptrace(request,tid,NULL,(void*)(uintptr_t)signal)<0 && errno!=ESRCH) return -1;
+    }
+}
+#endif
+
+static int ng_go_signals(void) {
+    sigset_t mask;
+    sigemptyset(&mask);
+    sigaddset(&mask,SIGCHLD);
+    sigaddset(&mask,SIGTERM);
+    sigaddset(&mask,SIGINT);
+    sigaddset(&mask,SIGHUP);
+    if(sigprocmask(SIG_BLOCK,&mask,NULL)) return -1;
+    struct sigaction action={.sa_handler=SIG_DFL};
+    sigemptyset(&action.sa_mask);
+    if(sigaction(SIGCHLD,&action,NULL)) return -1;
+    return signalfd(-1,&mask,SFD_CLOEXEC|SFD_NONBLOCK);
+}

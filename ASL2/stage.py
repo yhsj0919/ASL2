@@ -3,8 +3,7 @@ import shutil
 import subprocess
 import sys
 import os
-import gzip
-import hashlib
+from stage_components import stage_components
 
 app = Path(__file__).resolve().parent
 ng = app.parent / 'ASL-Runtime-NG'
@@ -23,26 +22,7 @@ shutil.copy2(archive / 'ASL/app/src/main/assets/runtime/libasl-terminal-compat.s
 shutil.copy2(archive / 'ASL/app/src/main/jniLibs/arm64-v8a/libddexec.so', jni)
 subprocess.run([sys.executable, str(ng / 'runtime/x11/stage.py'), str(assets)], check=True)
 
-components = assets / 'asl-components'
-components.mkdir(exist_ok=True)
-g2 = Path(os.environ.get('ASL_G2_ARCHIVE', str(stage / 'g2-mesa-component.tar.gz')))
-if not g2.is_file():
-    raise FileNotFoundError('Build the G2/Mesa component and set ASL_G2_ARCHIVE to its .tar or .tar.gz')
-g2_bundle = components / 'g2-mesa.bundle'
-pending = g2_bundle.with_suffix('.tmp')
-with g2.open('rb') as source:
-    if source.peek(2)[:2] == b'\x1f\x8b':
-        with pending.open('wb') as output:
-            shutil.copyfileobj(source, output)
-    else:
-        with pending.open('wb') as output, gzip.GzipFile(filename='', fileobj=output, mode='wb', mtime=0) as zipped:
-            shutil.copyfileobj(source, zipped)
-pending.replace(g2_bundle)
-for name, component in (('g2', g2_bundle), ('xwayland', assets / 'xwayland-24.1.15.bundle')):
-    with component.open('rb') as source:
-        digest = hashlib.file_digest(source, 'sha256').hexdigest()
-    (components / (name + '.sha256')).write_text(digest + '\n', encoding='ascii')
-
+stage_components(assets)
 
 distribution_assets = stage / 'distribution-assets'
 distribution_assets.mkdir(exist_ok=True)

@@ -40,11 +40,33 @@ internal enum class MainDestination(val label: String, val icon: ImageVector) {
         moveTo(7f, 8f); lineTo(11f, 12f); lineTo(7f, 16f)
         moveTo(13f, 16f); lineTo(17f, 16f)
     }),
-    APPLICATIONS("融合应用", navigationIcon("Applications") {
+    APPLICATIONS("应用", navigationIcon("Applications") {
         moveTo(3f, 3f); lineTo(21f, 3f); lineTo(21f, 16f); lineTo(3f, 16f); close()
         moveTo(12f, 16f); lineTo(12f, 21f)
         moveTo(7f, 21f); lineTo(17f, 21f)
     }),
+    DOCKER("Docker", navigationIcon("Containers") {
+        moveTo(12f, 2f); lineTo(21f, 7f); lineTo(21f, 17f)
+        lineTo(12f, 22f); lineTo(3f, 17f); lineTo(3f, 7f); close()
+        moveTo(3f, 7f); lineTo(12f, 12f); lineTo(21f, 7f)
+        moveTo(12f, 12f); lineTo(12f, 22f)
+        moveTo(7.5f, 4.5f); lineTo(16.5f, 9.5f)
+    }),
+}
+
+internal val AddIcon = navigationIcon("Add") {
+    moveTo(12f, 4f); lineTo(12f, 20f)
+    moveTo(4f, 12f); lineTo(20f, 12f)
+}
+
+internal val MoreIcon = navigationIcon("More") {
+    for (x in listOf(5f, 12f, 19f)) {
+        moveTo(x - .65f, 12f); lineTo(x + .65f, 12f)
+    }
+}
+
+internal val SwitchIcon = navigationIcon("Switch space") {
+    moveTo(6f, 9f); lineTo(12f, 15f); lineTo(18f, 9f)
 }
 
 private fun navigationIcon(name: String, draw: PathBuilder.() -> Unit): ImageVector =

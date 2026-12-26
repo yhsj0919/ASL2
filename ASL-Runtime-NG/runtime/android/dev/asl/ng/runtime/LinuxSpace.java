@@ -258,23 +258,46 @@ public final class LinuxSpace {
     }
 
     File objectHook() {
-        return new File(context.getFilesDir(), "libng-hook-" + context.getApplicationInfo().sourceDir.hashCode() + ".so");
+        return new File(context.getApplicationInfo().nativeLibraryDir, "libng-hook.so");
+    }
+
+    private static boolean hooksMigrated;
+
+    private static synchronized void retireExtractedHooks(Context context) {
+        if (hooksMigrated) return;
+        // These exact names were generated in the app's private files root
+        // from sourceDir.hashCode(). Never scan a space, backup or subfolder.
+        var pattern = java.util.regex.Pattern.compile("libng-(?:hook|scoped)(?:--?[0-9]{1,10})?\\.so");
+        int count = 0;
+        long bytes = 0;
+        try (var entries = Files.newDirectoryStream(context.getFilesDir().toPath(), "libng-*.so")) {
+            for (Path entry : entries) {
+                if (!pattern.matcher(entry.getFileName().toString()).matches()
+                        || !Files.isRegularFile(entry, java.nio.file.LinkOption.NOFOLLOW_LINKS)) continue;
+                try (InputStream input = Files.newInputStream(entry, java.nio.file.LinkOption.NOFOLLOW_LINKS)) {
+                    byte[] elf = input.readNBytes(20);
+                    if (elf.length != 20 || elf[0] != 127 || elf[1] != 'E' || elf[2] != 'L' || elf[3] != 'F'
+                            || elf[4] != 2 || elf[5] != 1 || elf[16] != 3 || elf[17] != 0 ||
+                            (elf[18] & 255) != 183 || elf[19] != 0) continue;
+                }
+                long length = Files.size(entry);
+                if (Files.deleteIfExists(entry)) { count++; bytes += length; }
+            }
+            hooksMigrated = true;
+            if (count > 0) android.util.Log.i("NGComponents", "retired hooks=" + count + " bytes=" + bytes);
+        } catch (IOException | java.nio.file.DirectoryIteratorException failure) {
+            android.util.Log.w("NGComponents", "旧运行库回收将在下次启动重试", failure);
+        }
     }
 
     File prepareHook(boolean scoped) throws IOException {
-        var name = scoped ? "libng-scoped" : "libng-hook";
-        var target = scoped ? new File(context.getFilesDir(),
-                name + "-" + context.getApplicationInfo().sourceDir.hashCode() + ".so") : objectHook();
-        if (!target.isFile()) {
-            Path pending = Files.createTempFile(context.getFilesDir().toPath(), name, ".tmp");
-            try (var stream = context.getAssets().open(name + ".so")) {
-                Files.copy(stream, pending, StandardCopyOption.REPLACE_EXISTING);
-                Files.move(pending, target.toPath(), StandardCopyOption.ATOMIC_MOVE);
-            } finally {
-                Files.deleteIfExists(pending);
-            }
-        }
-        return target;
+        // Both ABI entry points are installed by Android with this APK. No
+        // per-space copy or writable, path-hash-named version is needed.
+        File library = scoped
+                ? new File(context.getApplicationInfo().nativeLibraryDir, "libng-scoped.so") : objectHook();
+        if (!library.isFile() || library.length() == 0) throw new IOException("缺少 NG 运行库 " + library.getName());
+        retireExtractedHooks(context);
+        return library;
     }
 
     private static int availableNumber(Context context, String distro) {

@@ -1,0 +1,93 @@
+"""Check nested command results. An Activity exit of zero alone proves nothing."""
+from pathlib import Path
+import argparse
+import re
+
+HELLO = "478f1304788d0309e8fdbecca76262b4482722e84607f8d782e0507ca13f97d9"
+
+
+def require(condition, label):
+    if not condition:
+        raise ValueError(label)
+
+
+def evidence(folder, distro, tag, case):
+    text = (folder / f"{distro}-{tag}-{case}.log").read_text(encoding="utf-8-sig")
+    lines = [line.split("NGDockerQA: ", 1)[1].rstrip() for line in text.splitlines()
+             if "NGDockerQA: " in line]
+    require(f"END {distro} {case} Outcome[kind=EXITED, code=0]" in lines, case)
+    return lines
+
+
+def verify(folder, distro, tag, engine_tag):
+    client = evidence(folder, distro, tag, "client")
+    for version in ("29.9.3", "v2.4.3", "1.5.3", "v5.8.1", "v0.39.1"):
+        require(any(version in line for line in client), version)
+    require([s for s in client if s.startswith("rc=") and s != "rc=0"] == ["rc=1"], "client errors")
+    require(any("context import ng-copy" in s for s in client), "context")
+    require("plugin-round=10" in evidence(folder, distro, tag, "repeat"), "plugin repeat")
+    caps = evidence(folder, distro, tag, "caps")
+    for test in ("kernel-unshare-fs errno=0", "netlink 0 bind errno=13", "netlink 6 socket errno=13",
+                 "netlink 12 socket errno=13"):
+        require(test in caps, test)
+    rootless = evidence(folder, distro, tag, "rootless")
+    require(any("failed to start the child" in line for line in rootless), "rootless result changed")
+    engine = evidence(folder, distro, engine_tag, "engine")
+    for item in ("daemon-exit=0", "reloaded=sha256:" + HELLO, "verified=" + HELLO,
+                 "NG-BUSYBOX-OK", "29.9.3 vfs 0", "wget: socket: Operation not permitted"):
+        require(item in engine, item)
+    require(len({s for s in engine if s.startswith("verified=")}) == 3, "OCI blobs")
+    require(any("cgroup.freeze: permission denied" in s for s in engine), "runc result changed")
+    require(engine.count("1000") >= 2, "guest identity")
+    for item in ("ANDROID_NG_HTTP_READY 200 body=verified", "HTTP/1.1 200 OK",
+                 "ANDROID_NG_HTTP_STOPPED ConnectException"):
+        require(engine.count(item) == 2, item)
+    require(engine.count("NG-BUSYBOX-READ-OK") == 3, "HTTP body")
+    compose = engine[engine.index("COMPOSE_BEGIN"):engine.index("COMPOSE_END")]
+    for state in ("Started", "Removed"):
+        require(any(line.endswith(" " + state) for line in compose), "Compose " + state)
+    require("ANDROID_NG_HTTP_READY 200 body=verified" in compose, "Compose HTTP")
+    # Check each result against the matching command, never the echoed argv.
+    def check(start, output, code=0):
+        for i, line in enumerate(engine):
+            if not line.startswith("+ ") or not re.search(start, line):
+                continue
+            body = []
+            for row in engine[i + 1:]:
+                if row.startswith("rc="):
+                    require(row == f"rc={code}" and (not output or output in body),
+                            f"{start}: {row} {body[:2]}")
+                    return
+                if row.startswith("+ "):
+                    break
+                body.append(row)
+        raise ValueError("no result for " + start)
+
+    check(r"run .*--runtime=ng .*asl-ng-hello:1$", "ASL-NG-OCI-OK-1")
+    check(r"logs ng-oci-", "ASL-NG-OCI-OK-1")
+    check(r"inspect .*ng-oci-", "exited 0")
+    check(r"sh -c exit 37$", "", 37)
+    for program, msg in (("ng-c", "NG-C-OK uid=1000 gid=1000"), ("ng-cpp", "NG-CPP-OK sum=29"),
+                         ("ng-go", "NG-GO-OK"), ("ng-lua", "NG-LUA-OK\t42"),
+                         ("python3.14", "NG-PYTHON-OK"), ("perl", "NG-PERL-OK")):
+        check("--entrypoint /" + re.escape(program) + " ", msg)
+    print(distro, "client, engine, trusted jobs, language checks, HTTP, Compose, shutdown OK")
+    require("JRE_BEGIN" in engine, "missing JRE sample")
+    if "JRE_BEGIN" in engine:
+        check(r"run .*--runtime=ng .*asl-ng-jre:21$", "NG-JAVA-OK aarch64")
+        lines = engine[engine.index("JVM_CPU_BEGIN"):engine.index("JVM_CPU_END")]
+        for key, val in (("UseSVE", 2), ("MaxVectorSize", 16)):
+            require(any(re.search(rf"\b{key}\s*=\s*{val}\b", line) for line in lines), key)
+        require("rc=0" in lines and not any("Disabling SVE" in s for s in engine), "JVM flags")
+        print(distro, "OpenJDK 21 NgCheck, UseSVE=2, MaxVectorSize=16 OK")
+
+
+if __name__ == "__main__":
+    cli = argparse.ArgumentParser()
+    cli.add_argument("logs", type=Path)
+    cli.add_argument("tag")
+    cli.add_argument("engine_tag", nargs="?")
+    cli.add_argument("--distro", choices=["ubuntu", "debian", "fedora"])
+    args = cli.parse_args()
+    for distro in ([args.distro] if args.distro else ["ubuntu", "debian", "fedora"]):
+        verify(args.logs, distro, args.tag, args.engine_tag or args.tag)

@@ -1,0 +1,75 @@
+#!/usr/bin/env python3
+"""Dynamic-runtime boundary check. Build a disposable, offline JRE 21 Docker image."""
+import hashlib
+import io
+import json
+from pathlib import Path, PurePosixPath
+import subprocess
+import sys
+import tarfile
+import tempfile
+from prepare import data_archive, checksum
+
+DEB = ("https://security.debian.org/debian-security/pool/updates/main/o/openjdk-21/"
+       "openjdk-21-jre-headless_21.0.13.1+2-1~deb13u1_arm64.deb")
+SHA = "b79d25b759d3b15f588089439f7dd29b4e3cbd244aba567c35aed645218a7d83"
+TAG = "localhost/asl-ng-jre:21"
+
+
+def put(out, name, data, mode=0o644):
+    entry = tarfile.TarInfo(name)
+    entry.mode = mode
+    entry.size = len(data)
+    out.addfile(entry, io.BytesIO(data))
+
+
+def layer(path, package, system):
+    if checksum(package) != SHA:
+        raise ValueError("unexpected JRE")
+    with tarfile.open(path, "w", format=tarfile.GNU_FORMAT) as out:
+        with tarfile.open(fileobj=data_archive(package), mode="r|xz") as pkg:
+            for item in pkg:
+                name = item.name.removeprefix("./")
+                if item.isfile() and name.startswith(("usr/lib/jvm/java-21-openjdk-arm64/", "etc/java-21-openjdk/")):
+                    put(out, name, pkg.extractfile(item).read(), item.mode & 0o777)
+        with tarfile.open(system) as src:
+            for lib in ("libc.so.6", "libgcc_s.so.1", "libm.so.6", "libstdc++.so.6",
+                        "libz.so.1", "libdl.so.2", "libpthread.so.0", "librt.so.1", "ld-linux-aarch64.so.1"):
+                info = src.getmember("usr/lib/aarch64-linux-gnu/" + lib)
+                while info.issym():
+                    info = src.getmember(str(PurePosixPath(info.name).parent / info.linkname))
+                dest = "lib/" if lib.startswith("ld-linux") else "lib/aarch64-linux-gnu/"
+                put(out, dest + lib, src.extractfile(info).read(), 0o755)
+        with tempfile.TemporaryDirectory(dir=path.parent) as tmp:
+            source = Path(tmp) / "NgCheck.java"
+            source.write_text('public class NgCheck { public static void main(String[] a) { '
+                              'System.out.println("NG-JAVA-OK " + System.getProperty("os.arch")); }}',
+                              encoding="ascii")
+            subprocess.run(["javac", "-g:none", "--release", "17", str(source)], check=True)
+            put(out, "sample/NgCheck.class", source.with_suffix(".class").read_bytes())
+
+
+def build(deb, rootfs, output):
+    with tempfile.TemporaryDirectory(dir=output.parent) as tmp:
+        payload = Path(tmp) / "layer.tar"
+        layer(payload, deb, rootfs)
+        metadata = {
+            "architecture": "arm64", "os": "linux",
+            "config": {"Entrypoint": ["/usr/lib/jvm/java-21-openjdk-arm64/bin/java"],
+                       "Env": ["LD_LIBRARY_PATH=/usr/lib/jvm/java-21-openjdk-arm64/lib"],
+                       "Cmd": ["-cp", "/sample", "NgCheck"], "User": "1000:1000"},
+            "rootfs": {"type": "layers", "diff_ids": ["sha256:" + checksum(payload)]},
+        }
+        manifest = [{"Config": "config.json", "RepoTags": [TAG], "Layers": ["layer.tar"]}]
+        with tarfile.open(output, "x") as outer:
+            put(outer, "manifest.json", json.dumps(manifest).encode())
+            put(outer, "config.json", json.dumps(metadata).encode())
+            entry = tarfile.TarInfo("layer.tar")
+            entry.size = payload.stat().st_size
+            with payload.open("rb") as source:
+                outer.addfile(entry, source)
+    print(checksum(output), output.stat().st_size)
+
+
+if __name__ == "__main__":
+    build(*(Path(p) for p in sys.argv[1:]))

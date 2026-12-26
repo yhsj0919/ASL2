@@ -25,9 +25,15 @@ public final class Fusion {
     }
     private final LinuxSpace space;
     private final File root;
+    private final ComponentVersions.DriverPolicy driverPolicy;
 
     public Fusion(LinuxSpace space) {
+        this(space, ComponentVersions.DriverPolicy.FOLLOW_BUNDLED);
+    }
+
+    public Fusion(LinuxSpace space, ComponentVersions.DriverPolicy driverPolicy) {
         this.space = space;
+        this.driverPolicy = driverPolicy;
         root = space.guestRoot();
     }
 
@@ -332,7 +338,7 @@ public final class Fusion {
         long launchStarted = android.os.SystemClock.elapsedRealtimeNanos();
         space.prepare();
         long spaceReady = android.os.SystemClock.elapsedRealtimeNanos();
-        var resources = new RenderResources(ComponentVersions.acquireDriver(space.context(), space.id()));
+        var resources = new RenderResources(ComponentVersions.acquireDriver(space.context(), space.id(), driverPolicy));
         try {
             return start(args, session, trace, x11, inputSocket, dpi, expectedUid,
                     clientEnvironment, launchStarted, spaceReady, resources);

@@ -1,0 +1,647 @@
+//go:build linux && arm64
+
+// Command ng-oci is NG's opt-in Docker runtime for trusted,
+// non-interactive Linux/arm64 jobs on a local NG space.
+package main
+
+import (
+	"debug/elf"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"io"
+	"net"
+	"os"
+	"os/signal"
+	"path/filepath"
+	"runtime"
+	"strconv"
+	"strings"
+	"sync"
+	"syscall"
+	"time"
+	"unsafe"
+)
+
+type options struct {
+	cmd, id, root, bundle, pidfile, log string
+	args                                []string
+}
+
+func parse(args []string) (o options) {
+	o.bundle, _ = os.Getwd()
+	for i := 0; i < len(args); i++ {
+		arg, value, eq := strings.Cut(args[i], "=")
+		switch arg {
+		case "--root", "--log", "--log-format", "--bundle", "-b", "--pid-file", "--console-socket", "--preserve-fds", "--criu":
+			if !eq && i+1 < len(args) {
+				i++
+				value = args[i]
+			}
+			switch arg {
+			case "--root":
+				o.root = value
+			case "--log":
+				o.log = value
+			case "--bundle", "-b":
+				o.bundle = value
+			case "--pid-file":
+				o.pidfile = value
+			}
+		default:
+			if strings.HasPrefix(arg, "-") {
+				continue
+			}
+			if o.cmd == "" {
+				o.cmd = arg
+			} else if o.id == "" {
+				o.id = arg
+			} else {
+				o.args = append(o.args, arg)
+			}
+		}
+	}
+	return
+}
+
+type process struct {
+	User struct {
+		UID, GID       uint32
+		AdditionalGids []uint32
+	}
+	Args, Env                 []string
+	Terminal, NoNewPrivileges bool
+	Cwd                       string
+	Capabilities              map[string][]string
+}
+type config struct {
+	Annotations map[string]string
+	Root        struct {
+		Path     string
+		Readonly bool
+	}
+	Process process
+	Hooks   map[string]json.RawMessage
+	Linux   struct {
+		CgroupsPath string
+		Resources   map[string]json.RawMessage
+		Namespaces  []struct{ Type, Path string }
+	}
+}
+type job struct {
+	Port                         uint16
+	Dir, Bundle, ID, Root, Entry string
+	Process                      process
+	PID                          int
+	Born                         string
+}
+
+func (o options) path() string { return filepath.Join(o.root, "ng-tasks", o.id) }
+func load(path string, value any) error {
+	f, err := os.Open(path)
+	if err != nil {
+		return err
+	}
+	defer f.Close()
+	d := json.NewDecoder(io.LimitReader(f, 1<<20))
+	if err = d.Decode(value); err != nil {
+		return err
+	}
+	if d.Decode(new(any)) != io.EOF {
+		return errors.New("trailing JSON")
+	}
+	return nil
+}
+func write(path string, b []byte) error {
+	f, err := os.OpenFile(path, os.O_CREATE|os.O_EXCL|os.O_WRONLY, 0600)
+	if err != nil {
+		return err
+	}
+	_, err = f.Write(b)
+	if e := f.Close(); err == nil {
+		err = e
+	}
+	return err
+}
+func (o options) inspect() (*job, error) {
+	var s config
+	if err := load(filepath.Join(o.bundle, "config.json"), &s); err != nil {
+		return nil, err
+	}
+	p := s.Process
+	if len(p.Args) == 0 || p.Terminal || p.Cwd != "/" || !p.NoNewPrivileges || !s.Root.Readonly || len(s.Hooks) > 0 {
+		return nil, errors.New("only read-only non-interactive no-new-privileges jobs at / are supported")
+	}
+	for _, caps := range p.Capabilities {
+		if len(caps) > 0 {
+			return nil, errors.New("requires --cap-drop ALL")
+		}
+	}
+	if p.User.UID == 0 || p.User.GID == 0 {
+		return nil, errors.New("a non-root UID and GID are required")
+	}
+	root := s.Root.Path
+	if !filepath.IsAbs(root) || filepath.Clean(root) != root || !strings.Contains(root, "/vfs/dir/") {
+		return nil, errors.New("a local VFS root is required")
+	}
+	for _, ns := range s.Linux.Namespaces {
+		if ns.Path != "" && ns.Type != "network" {
+			return nil, errors.New("joining an existing namespace is unsupported")
+		}
+	}
+	if !filepath.IsAbs(p.Args[0]) || filepath.Clean(p.Args[0]) != p.Args[0] {
+		return nil, errors.New("absolute executable path required")
+	}
+	name := root
+	for _, part := range strings.Split(strings.TrimPrefix(p.Args[0], "/"), "/") {
+		name = filepath.Join(name, part)
+		info, err := os.Lstat(name)
+		if err != nil {
+			return nil, err
+		}
+		if info.Mode()&os.ModeSymlink != 0 || info.Mode()&(os.ModeSetuid|os.ModeSetgid) != 0 {
+			return nil, errors.New("links and setid programs unsupported")
+		}
+		if !info.IsDir() && (!info.Mode().IsRegular() || info.Mode().Perm()&1 == 0) {
+			return nil, errors.New("not an executable regular file")
+		}
+	}
+	f, err := elf.Open(name)
+	if err != nil {
+		return nil, err
+	}
+	defer f.Close()
+	if f.Machine != elf.EM_AARCH64 || f.Class != elf.ELFCLASS64 {
+		return nil, errors.New("expected arm64")
+	}
+	// Resolve PT_INTERP strictly in the image. NG activates its pinned
+	// view before this loader opens the executable or any dependencies.
+	for _, part := range f.Progs {
+		if part.Type != elf.PT_INTERP {
+			continue
+		}
+		const glibc = "/lib/ld-linux-aarch64.so.1"
+		raw, err := io.ReadAll(io.LimitReader(part.Open(), 256))
+		if err != nil || string(raw) != glibc+"\x00" {
+			return nil, errors.New("unsupported ARM64 image interpreter")
+		}
+		loader := filepath.Join(root, glibc)
+		if d, err := os.Lstat(filepath.Dir(loader)); err != nil || !d.IsDir() {
+			return nil, errors.New("missing image interpreter directory or unsupported link")
+		}
+		st, err := os.Lstat(loader)
+		if err != nil || !st.Mode().IsRegular() || st.Mode()&(os.ModeSetuid|os.ModeSetgid) != 0 || st.Mode().Perm()&1 == 0 {
+			return nil, errors.New("missing or invalid image interpreter")
+		}
+		ld, err := elf.Open(loader)
+		if err != nil {
+			return nil, err
+		}
+		defer ld.Close()
+		if ld.Machine != elf.EM_AARCH64 || ld.Class != elf.ELFCLASS64 || ld.Type != elf.ET_DYN {
+			return nil, errors.New("incompatible image interpreter")
+		}
+		for _, hdr := range ld.Progs {
+			if hdr.Type == elf.PT_INTERP {
+				return nil, errors.New("nested image interpreter")
+			}
+		}
+		p.Args = append([]string{glibc, "--inhibit-cache", "--argv0", p.Args[0]}, p.Args...)
+		name = loader
+		break
+	}
+	port := 0
+	if field, ok := s.Annotations["dev.asl.ng.inetd"]; ok {
+		port, err = strconv.Atoi(field)
+		if err != nil || port < 1024 || port > 65535 {
+			return nil, errors.New("invalid loopback port")
+		}
+	}
+	return &job{Port: uint16(port), Dir: o.path(), Bundle: o.bundle, ID: o.id, Root: root, Entry: name, Process: p}, nil
+}
+
+func born(pid int) string {
+	raw, e := os.ReadFile("/proc/" + strconv.Itoa(pid) + "/stat")
+	if e != nil {
+		return ""
+	}
+	i := strings.LastIndex(string(raw), ") ")
+	if i < 0 {
+		return ""
+	}
+	fields := strings.Fields(string(raw[i+2:]))
+	if len(fields) < 20 || fields[0] == "Z" {
+		return ""
+	}
+	return fields[19]
+}
+func (j *job) alive() bool { return j.PID > 1 && j.Born != "" && born(j.PID) == j.Born }
+func (j *job) cleanup() {
+	for _, p := range []string{"job.json", "start", "started", "failed"} {
+		os.Remove(filepath.Join(j.Dir, p))
+	}
+	os.Remove(j.Dir)
+}
+func (o options) create() error {
+	j, e := o.inspect()
+	if e != nil {
+		return e
+	}
+	if !filepath.IsAbs(o.pidfile) || filepath.Dir(o.pidfile) != o.bundle {
+		return errors.New("invalid pid path")
+	}
+	if e = os.MkdirAll(filepath.Dir(j.Dir), 0700); e != nil {
+		return e
+	}
+	if e = os.Mkdir(j.Dir, 0700); e != nil {
+		return e
+	}
+	done := false
+	var child *os.Process
+	defer func() {
+		if !done {
+			if child != nil {
+				child.Kill()
+				child.Wait()
+			}
+			j.cleanup()
+		}
+	}()
+	r, w, e := os.Pipe()
+	if e != nil {
+		return e
+	}
+	defer r.Close()
+	defer w.Close()
+	self, e := os.Executable()
+	if e != nil {
+		return e
+	}
+	child, e = os.StartProcess(self, []string{self, "__init", j.Dir}, &os.ProcAttr{
+		Files: []*os.File{os.Stdin, os.Stdout, os.Stderr, r}, Env: []string{"GOMAXPROCS=1"}, Sys: &syscall.SysProcAttr{Setsid: true}})
+	if e != nil {
+		return e
+	}
+	r.Close()
+	j.PID = child.Pid
+	j.Born = born(j.PID)
+	if j.Born == "" {
+		return errors.New("cannot identify child")
+	}
+	data, e := json.Marshal(j)
+	if e != nil {
+		return e
+	}
+	if e = write(filepath.Join(j.Dir, "job.json"), data); e != nil {
+		return e
+	}
+	if e = write(o.pidfile, []byte(strconv.Itoa(j.PID))); e != nil {
+		return e
+	}
+	if _, e = w.Write([]byte{1}); e != nil {
+		return e
+	}
+	done = true
+	return child.Release()
+}
+
+// profile adds a real, inherited kernel filter on the exec thread. There
+// are no socket, IPC, mount, namespace, fork, ptrace or signal-send calls.
+// The caller has only the shim's stdin, stdout and stderr after exec.
+func profile(port uint16) error {
+	runtime.LockOSThread()
+	const (
+		load   = 0x20
+		equal  = 0x15
+		ret    = 0x06
+		arch   = 0xc00000b7
+		permit = 0x7fff0000
+		deny   = 0x00050001
+	)
+	filters := []syscall.SockFilter{{Code: load, K: 4}, {Code: equal, K: arch, Jt: 1},
+		{Code: ret, K: deny}, {Code: load, K: 0}}
+	for _, nr := range []uint32{
+		syscall.SYS_READ, syscall.SYS_WRITE, syscall.SYS_READV, syscall.SYS_WRITEV,
+		syscall.SYS_PREAD64, syscall.SYS_LSEEK, syscall.SYS_CLOSE,
+		syscall.SYS_OPENAT, syscall.SYS_FSTAT, syscall.SYS_FSTATAT, syscall.SYS_READLINKAT,
+		syscall.SYS_FCNTL, syscall.SYS_GETCWD, syscall.SYS_FACCESSAT,
+		syscall.SYS_MMAP, syscall.SYS_MUNMAP, syscall.SYS_MPROTECT, syscall.SYS_MADVISE,
+		syscall.SYS_MREMAP, syscall.SYS_BRK, syscall.SYS_FUTEX, syscall.SYS_SET_TID_ADDRESS,
+		syscall.SYS_SET_ROBUST_LIST, syscall.SYS_RT_SIGACTION, syscall.SYS_RT_SIGPROCMASK,
+		syscall.SYS_RT_SIGRETURN, syscall.SYS_SIGALTSTACK, syscall.SYS_CLOCK_GETTIME,
+		syscall.SYS_GETTIMEOFDAY, syscall.SYS_CLOCK_NANOSLEEP, syscall.SYS_NANOSLEEP,
+		syscall.SYS_SCHED_GETAFFINITY, syscall.SYS_SCHED_YIELD, syscall.SYS_GETRLIMIT,
+		syscall.SYS_GETPID, syscall.SYS_GETTID, syscall.SYS_GETPPID,
+		syscall.SYS_GETUID, syscall.SYS_GETGID, syscall.SYS_GETEUID, syscall.SYS_GETEGID,
+		syscall.SYS_GETRESUID, syscall.SYS_GETRESGID, syscall.SYS_GETGROUPS,
+		syscall.SYS_EXIT, syscall.SYS_EXIT_GROUP, syscall.SYS_EXECVE,
+		syscall.SYS_UNAME, syscall.SYS_GETRANDOM, syscall.SYS_PRLIMIT64,
+		syscall.SYS_GETCPU, syscall.SYS_SCHED_GETPARAM, syscall.SYS_SCHED_GETSCHEDULER,
+		syscall.SYS_GETPRIORITY, syscall.SYS_GETITIMER,
+		syscall.SYS_PIPE2, syscall.SYS_EVENTFD2, syscall.SYS_EPOLL_CREATE1, syscall.SYS_EPOLL_CTL,
+		syscall.SYS_EPOLL_PWAIT, syscall.SYS_PPOLL, syscall.SYS_PSELECT6, syscall.SYS_FADVISE64,
+		syscall.SYS_SYSINFO, syscall.SYS_GETDENTS64, syscall.SYS_CLOCK_GETRES, syscall.SYS_TIMES,
+		syscall.SYS_GETRUSAGE, syscall.SYS_FSTATFS, syscall.SYS_STATFS,
+		291, 293, // statx, rseq
+	} {
+		filters = append(filters, syscall.SockFilter{Code: equal, K: nr, Jf: 1}, syscall.SockFilter{Code: ret, K: permit})
+	}
+	if port != 0 {
+		for _, nr := range []uint32{syscall.SYS_GETSOCKNAME, syscall.SYS_GETPEERNAME, syscall.SYS_GETSOCKOPT, syscall.SYS_SETSOCKOPT,
+			syscall.SYS_SENDFILE, syscall.SYS_SHUTDOWN,
+			syscall.SYS_SETITIMER, syscall.SYS_CHDIR, syscall.SYS_DUP, syscall.SYS_DUP3, syscall.SYS_WAIT4,
+			syscall.SYS_SETSID, syscall.SYS_GETPGID, syscall.SYS_GETSID,
+		} {
+			filters = append(filters, syscall.SockFilter{Code: equal, K: nr, Jf: 1}, syscall.SockFilter{Code: ret, K: permit})
+		}
+	}
+	// The Java VM and SIMD libraries query the current thread's vector
+	// length. Do not permit arbitrary prctl operations. Other system calls
+	// skip the entire block without disturbing the accumulator.
+	const prSVEGetVL = 51 // Linux arm64 PR_SVE_GET_VL
+	filters = append(filters,
+		syscall.SockFilter{Code: equal, K: syscall.SYS_PRCTL, Jf: 6},
+		syscall.SockFilter{Code: load, K: 20},
+		syscall.SockFilter{Code: equal, K: 0, Jf: 2},
+		syscall.SockFilter{Code: load, K: 16},
+		syscall.SockFilter{Code: equal, K: prSVEGetVL, Jt: 1},
+		syscall.SockFilter{Code: ret, K: deny},
+		syscall.SockFilter{Code: ret, K: permit},
+	)
+	if port == 0 {
+		// Allow a thread that shares the process address space, descriptors,
+		// filesystem state, signal table and semaphore state. Check both words
+		// of args[0]. Never accept process creation or namespace flags.
+		const threads = syscall.CLONE_VM | syscall.CLONE_FS | syscall.CLONE_FILES |
+			syscall.CLONE_SIGHAND | syscall.CLONE_SYSVSEM | syscall.CLONE_THREAD
+		filters = append(filters,
+			// Let libc fall back to the inspectable, flags-by-value ABI.
+			syscall.SockFilter{Code: equal, K: 435, Jf: 1}, // clone3
+			syscall.SockFilter{Code: ret, K: 0x00050000 | uint32(syscall.ENOSYS)},
+			syscall.SockFilter{Code: equal, K: syscall.SYS_CLONE, Jf: 6},
+			syscall.SockFilter{Code: load, K: 20},
+			syscall.SockFilter{Code: equal, K: 0, Jf: 4},
+			syscall.SockFilter{Code: load, K: 16},
+			syscall.SockFilter{Code: equal, K: threads, Jt: 1},
+			syscall.SockFilter{Code: equal, K: threads | syscall.CLONE_SETTLS | syscall.CLONE_PARENT_SETTID | syscall.CLONE_CHILD_CLEARTID, Jf: 1},
+			syscall.SockFilter{Code: ret, K: permit},
+		)
+	}
+	filters = append(filters, syscall.SockFilter{Code: ret, K: deny})
+	prog := syscall.SockFprog{Len: uint16(len(filters)), Filter: &filters[0]}
+	if _, _, e := syscall.RawSyscall6(syscall.SYS_PRCTL, 38, 1, 0, 0, 0, 0); e != 0 {
+		return e
+	}
+	_, _, e := syscall.RawSyscall(syscall.SYS_SECCOMP, 1, 0, uintptr(unsafe.Pointer(&prog)))
+	runtime.KeepAlive(filters)
+	if e != 0 {
+		return e
+	}
+	return nil
+}
+
+// Match NG_GUEST_EXEC_VIEW in NG. The process stays blocked unless
+// the supervisor pins this exact root and accepts the requested drop.
+func (j *job) bindGuest() error {
+	runtime.LockOSThread()
+	ptr, err := syscall.BytePtrFromString(j.Root)
+	if err != nil {
+		return err
+	}
+	_, _, e := syscall.RawSyscall6(syscall.SYS_PRCTL, 0x4e474556, uintptr(unsafe.Pointer(ptr)),
+		uintptr(j.Process.User.UID), uintptr(j.Process.User.GID), 0, 0)
+	runtime.KeepAlive(ptr)
+	if e != 0 {
+		return fmt.Errorf("guest execution view: %w", e)
+	}
+	return nil
+}
+
+// inetd owns the only listening socket. The image sees an ordinary
+// connected stream on stdin/stdout and cannot open any other socket.
+func (j *job) inetd() error {
+	l, e := net.ListenTCP("tcp4", &net.TCPAddr{IP: net.IPv4(127, 0, 0, 1), Port: int(j.Port)})
+	if e != nil {
+		return e
+	}
+	defer l.Close()
+	self, e := os.Executable()
+	if e != nil {
+		return e
+	}
+	if e = write(filepath.Join(j.Dir, "started"), []byte("1")); e != nil {
+		return e
+	}
+	stop := make(chan os.Signal, 1)
+	signal.Notify(stop, syscall.SIGTERM, syscall.SIGINT)
+	defer signal.Stop(stop)
+	go func() { <-stop; l.Close() }()
+	slots := make(chan struct{}, 8)
+	var wg sync.WaitGroup
+	defer wg.Wait()
+	for {
+		c, err := l.AcceptTCP()
+		if errors.Is(err, net.ErrClosed) {
+			return nil
+		}
+		if err != nil {
+			return err
+		}
+		select {
+		case slots <- struct{}{}:
+		default:
+			c.Close()
+			continue
+		}
+		f, err := c.File()
+		c.Close()
+		if err != nil {
+			<-slots
+			return err
+		}
+		child, err := os.StartProcess(self, []string{self, "__serve", j.Dir}, &os.ProcAttr{
+			Files: []*os.File{f, f, os.Stderr}, Env: []string{"GOMAXPROCS=1"}})
+		f.Close()
+		if err != nil {
+			<-slots
+			return err
+		}
+		wg.Add(1)
+		go func(p *os.Process) {
+			defer wg.Done()
+			defer func() { <-slots }()
+			timer := time.AfterFunc(8*time.Second, func() { p.Kill() })
+			state, err := p.Wait()
+			timer.Stop()
+			if err != nil || !state.Success() {
+				fmt.Fprintln(os.Stderr, "service worker:", state, err)
+			}
+		}(child)
+	}
+}
+
+func serve(dir string) error {
+	var j job
+	if e := load(filepath.Join(dir, "job.json"), &j); e != nil {
+		return e
+	}
+	if j.Dir != dir || j.Port == 0 || j.PID != os.Getppid() || !j.alive() {
+		return errors.New("invalid service job")
+	}
+	if e := os.Chdir(j.Root); e != nil {
+		return e
+	}
+	if e := j.bindGuest(); e != nil {
+		return e
+	}
+	if e := profile(j.Port); e != nil {
+		return e
+	}
+	return syscall.Exec(j.Entry, j.Process.Args, j.Process.Env)
+}
+
+func initJob(dir string) error {
+	gate := os.NewFile(3, "activation")
+	if gate == nil {
+		return errors.New("missing activation pipe")
+	}
+	var token [1]byte
+	_, e := io.ReadFull(gate, token[:])
+	gate.Close()
+	if e != nil || token[0] != 1 {
+		return errors.New("process creation cancelled")
+	}
+	var j job
+	if e = load(filepath.Join(dir, "job.json"), &j); e != nil {
+		return e
+	}
+	if j.PID != os.Getpid() || j.Dir != dir {
+		return errors.New("invalid process record")
+	}
+	deadline := time.Now().Add(30 * time.Second)
+	for {
+		if b, e := os.ReadFile(filepath.Join(dir, "start")); e == nil && string(b) == j.Born {
+			break
+		}
+		if time.Now().After(deadline) {
+			return errors.New("start timeout")
+		}
+		time.Sleep(5 * time.Millisecond)
+	}
+	if j.Port != 0 {
+		return j.inetd()
+	}
+	if e = os.Chdir(j.Root); e != nil {
+		return e
+	}
+	if e = j.bindGuest(); e != nil {
+		return e
+	}
+	if e = write(filepath.Join(dir, "started"), []byte("1")); e != nil {
+		return e
+	}
+	if e = profile(j.Port); e != nil {
+		return fmt.Errorf("install offline profile: %w", e)
+	}
+	e = syscall.Exec(j.Entry, j.Process.Args, j.Process.Env)
+	_ = write(filepath.Join(dir, "failed"), []byte(e.Error()))
+	return e
+}
+func (o options) run() error {
+	switch o.cmd {
+	case "features":
+		fmt.Println("{\"ociVersionMin\":\"1.0.0\",\"ociVersionMax\":\"1.2.1\",\"annotations\":{\"dev.asl.ng.mode\":\"trusted-batch\"}}")
+		return nil
+	case "version":
+		fmt.Println("ng-oci 0.1")
+		return nil
+	}
+	if len(o.id) != 64 || strings.Trim(o.id, "0123456789abcdef") != "" || !filepath.IsAbs(o.root) {
+		return errors.New("invalid Docker job ID or runtime directory")
+	}
+	if o.cmd == "create" {
+		return o.create()
+	}
+	var j job
+	if err := load(filepath.Join(o.path(), "job.json"), &j); err != nil {
+		if o.cmd == "delete" && os.IsNotExist(err) {
+			return nil
+		}
+		return err
+	}
+	if j.Dir != o.path() || j.ID != o.id {
+		return errors.New("job record mismatch")
+	}
+	switch o.cmd {
+	case "start":
+		if !j.alive() {
+			return errors.New("process exited before start")
+		}
+		if e := write(filepath.Join(j.Dir, "start"), []byte(j.Born)); e != nil {
+			return e
+		}
+		for i := 0; i < 250; i++ {
+			if _, e := os.Stat(filepath.Join(j.Dir, "started")); e == nil {
+				return nil
+			}
+			time.Sleep(5 * time.Millisecond)
+		}
+		return errors.New("activation failed")
+	case "state":
+		status := "stopped"
+		if j.alive() {
+			status = "created"
+			if _, e := os.Stat(filepath.Join(j.Dir, "started")); e == nil {
+				status = "running"
+			}
+		}
+		return json.NewEncoder(os.Stdout).Encode(map[string]any{"ociVersion": "1.1.0", "id": j.ID, "status": status, "pid": j.PID, "bundle": j.Bundle})
+	case "delete":
+		if j.alive() {
+			return errors.New("process still alive")
+		}
+		j.cleanup()
+		return nil
+	case "kill":
+		signal := syscall.SIGTERM
+		if len(o.args) > 0 {
+			n, err := strconv.Atoi(o.args[0])
+			if err != nil || n < 0 || n > 64 {
+				return errors.New("numeric signal required")
+			}
+			signal = syscall.Signal(n)
+		}
+		if !j.alive() {
+			return syscall.ESRCH
+		}
+		return syscall.Kill(j.PID, signal)
+	}
+	return errors.New("unsupported action: " + o.cmd)
+}
+func main() {
+	if len(os.Args) == 3 && os.Args[1] == "__serve" {
+		if err := serve(os.Args[2]); err != nil {
+			fmt.Fprintln(os.Stderr, "service:", err)
+			os.Exit(126)
+		}
+		return
+	}
+	if len(os.Args) == 3 && os.Args[1] == "__init" {
+		if err := initJob(os.Args[2]); err != nil {
+			fmt.Fprintln(os.Stderr, err)
+			os.Exit(126)
+		}
+		return
+	}
+	o := parse(os.Args[1:])
+	if e := o.run(); e != nil {
+		if filepath.IsAbs(o.log) {
+			if f, err := os.OpenFile(o.log, os.O_CREATE|os.O_APPEND|os.O_WRONLY, 0600); err == nil {
+				json.NewEncoder(f).Encode(map[string]string{"level": "error", "time": time.Now().Format(time.RFC3339Nano), "msg": e.Error()})
+				f.Close()
+			}
+		}
+		fmt.Fprintln(os.Stderr, "ng-oci:", e)
+		os.Exit(1)
+	}
+}

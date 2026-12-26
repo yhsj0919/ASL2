@@ -9,12 +9,14 @@ import java.time.ZoneId
 import java.util.function.Consumer
 
 internal object SpaceInitialization {
+    val driverPolicy = ComponentVersions.DriverPolicy.FOLLOW_BUNDLED
+
     private const val MARKER = "/var/lib/asl-space/baseline-v2"
     private val packages = listOf("locales", "language-pack-zh-hans", "fonts-wqy-zenhei", "fonts-dejavu-mono",
         "tzdata", "shared-mime-info")
 
     fun apply(context: Context, space: LinuxSpace, progress: Consumer<String>) {
-        ComponentVersions.prepare(context)
+        ComponentVersions.prepare(context, driverPolicy)
         UbuntuPackages.transact(context, space, progress) {
             val marker = space.guestPath(MARKER).toPath()
             if (Files.isRegularFile(marker)) return@transact

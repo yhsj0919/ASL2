@@ -746,13 +746,30 @@ source = exec_file.read_text().replace("const char *static_elf = NULL;", "const 
     "if (probe.is_elf && !probe.is_dynamic) static_elf = elf_target;",
     "if (probe.is_elf && !probe.is_dynamic) { static_elf = elf_target; ng_arm64=probe.e_machine==EM_AARCH64; }")
 anchor = "    if (static_elf) prepare_static_program(static_elf);"
+# Use a private listener for Linux Go ELFs. Keep the upstream Android
+# interpreter handling separate and never instrument Linux Go files in place.
+go_exec = "static int ddnatv_execve(const char *filename, char *const argv[], char *const envp[], int depth) {"
+assert source.count(go_exec) == 1
+source = source.replace(go_exec, '#include "../go-guest.c"\n' + go_exec)
+go_prepare = "if (probe.is_dynamic) prepare_static_program_ex(elf_target, 1);"
+assert source.count(go_prepare) == 1
+source = source.replace(go_prepare, "if (probe.is_dynamic && probe.android_interp) prepare_static_program_ex(elf_target, 1);")
+go_launch = "                char **new_argv = build_ldso_argv(ld_so, hook_so, ld_lib_path, elf_target, exec_prog_name(target), argv);"
+assert source.count(go_launch)==1
+source=source.replace(go_launch, """                if (!probe.android_interp && probe.e_machine==EM_AARCH64 && (ng_dynamic_go(elf_target) || ng_managed_elf(elf_target)))
+                    return ng_go_exec(orig_execve, ld_so, elf_target, ld_lib_path, argv, envp);
+""" + go_launch)
+source = source.replace("        prepare_static_program_ex(elf_target, 1); // a Go program",
+                        "        if (probe.android_interp) prepare_static_program_ex(elf_target, 1); // a Go program")
 index = source.index("    return pid;", source.index("pid_t pid = orig_fork();"))
 source = source[:index] + "#ifdef NG_SCOPED_ABI\n    return ng_child_result(pid);\n#endif\n" + source[index:]
 assert source.count(anchor)==1
 exec_file.write_text('#include "../static-ng.c"\n'+source.replace(anchor, """    if (static_elf && !ng_arm64) prepare_static_program(static_elf);
     if (static_elf && ng_arm64 && !in_exec_rehearsal() && !is_ld_linux(static_elf)) {
         int error;
-        int copy=ng_static_glibc_copy(static_elf);
+        int managed=ng_managed_elf(static_elf);
+        int copy=ng_static_loader_copy(static_elf,managed);
+        if(managed && copy<0) { if(!errno) errno=EACCES;return -1; }
         char copy_path[64];
         const char *executable=target;
         if (copy>=0) {
@@ -762,7 +779,7 @@ exec_file.write_text('#include "../static-ng.c"\n'+source.replace(anchor, """   
         char **via=loader_argv(executable,argv,&error);
         if (error) { if(copy>=0) close(copy); errno=error; return -1; }
         char **env=prepare_ddnatv_env(envp,target,NULL);
-        if (ng_static_start(executable,copy)) {
+        if (ng_static_start(executable,copy,ng_dynamic_go(static_elf)?static_elf:NULL)) {
             int saved=errno;
             if(copy>=0) close(copy);
             free(via);

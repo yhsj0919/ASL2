@@ -18,12 +18,16 @@ android {
   targetCompatibility JavaVersion.VERSION_17
  }
  buildFeatures { compose true }
- packaging { jniLibs { useLegacyPackaging = true } }
+ packaging { jniLibs {
+  useLegacyPackaging = true
+  keepDebugSymbols += ['**/libng-hook.so', '**/libng-scoped.so']
+ } }
  sourceSets.main.java.srcDir('../../ASL-Runtime-NG/runtime/android')
  sourceSets.main.kotlin.srcDir('../../ASL-Runtime-NG/runtime/android')
  sourceSets.main.java.srcDir('../../ASL-Drivers/audio/android')
  sourceSets.main.assets.srcDir('../../ASL-Drivers/g2/assets')
  sourceSets.main.kotlin.srcDir('../../ASL-Drivers/video/android')
+ sourceSets.main.kotlin.srcDir('../../ASL-Components/docker/android')
  if (providers.gradleProperty('ngApplicationId').orNull == 'dev.asl.ng.acceptance') {
   sourceSets.debug.manifest.srcFile 'src/acceptance/AndroidManifest.xml'
   sourceSets.debug.kotlin.srcDir('src/acceptance/kotlin')
@@ -34,7 +38,7 @@ android {
   sourceSets.main.jniLibs.srcDir('../../ASL-Drivers/video/jniLibs')
  }
  sourceSets.main.assets.srcDir('../.stage/assets')
- sourceSets.main.assets.srcDir('../../ASL-Runtime-NG/runtime/inode/assets')
+ sourceSets.main.jniLibs.srcDir('../../ASL-Runtime-NG/runtime/inode/jniLibs')
  sourceSets.main.assets.srcDir('../../ASL-Runtime-NG/runtime/input/assets')
  sourceSets.main.assets.srcDir('../fusion-appearance/assets')
  sourceSets.main.assets.srcDir('../../ASL-Drivers/desktop/assets')
@@ -44,6 +48,26 @@ android {
  sourceSets.main.assets.srcDir('../.stage/distribution-assets')
  sourceSets.main.jniLibs.srcDir('../.stage/wayland-qa-jni')
 }
+// Promote an exact set of device-tested artifacts together. Independent debug
+// packages can test candidates, but a release must never bundle a candidate.
+def approved = [
+ '../.stage/assets/asl-components/g2-mesa.bundle': 'c2ab70358c788c08297b4f5e16981aa953f9aa89da62f598308a4d085b49fb1f',
+ '../../ASL-Runtime-NG/runtime/inode/jniLibs/arm64-v8a/libng-hook.so': '7d4c4e4b9b57f065f51df9e913e24543788e3d4d2e9735c636bee052cdd99407',
+ '../../ASL-Runtime-NG/runtime/inode/jniLibs/arm64-v8a/libng-scoped.so': '5895d809a01cc63b026f965bfd6f157f4a1aa479d09b488a02f24034223cb520',
+].collectEntries { path, digest -> [(file(path)):digest] }
+def verifyComponents = tasks.register("verifyReleaseComponents") {
+ inputs.files(approved.keySet())
+ doLast {
+  approved.each { artifact, expected ->
+   def hash = java.security.MessageDigest.getInstance("SHA-256")
+   artifact.withInputStream { stream -> stream.eachByte(65536) { bytes, n -> hash.update(bytes, 0, n) } }
+   if (hash.digest().encodeHex().toString() != expected) {
+    throw new GradleException("未经真机验收的组件 ${artifact.name}，请先在独立验收包完成回归")
+   }
+  }
+ }
+}
+tasks.matching { it.name == "preReleaseBuild" }.configureEach { dependsOn verifyComponents }
 dependencies {
  implementation platform('androidx.compose:compose-bom:2026.12.00')
  implementation 'androidx.activity:activity-compose:1.13.0'

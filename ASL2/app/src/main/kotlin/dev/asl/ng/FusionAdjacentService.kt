@@ -200,7 +200,7 @@ class FusionAdjacentService : Service(), Choreographer.VsyncCallback {
                 try {
                     val guest = LinuxSpace(this, selected)
                     SpaceAudio(this, guest, false).use { audio ->
-                        Fusion(guest).start(command, directory, false, useX11, inputSocket, density) {
+                        Fusion(guest, SpaceInitialization.driverPolicy).start(command, directory, false, useX11, inputSocket, density) {
                             FusionAppearance.environment(this, guest, directory).toMutableMap().apply {
                                 try { put("PULSE_SERVER", audio.start()) }
                                 catch (failure: IOException) { Log.w("NGMic", "Adjacent session audio unavailable", failure) }

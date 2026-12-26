@@ -347,7 +347,8 @@ open class FusionActivity : WaylandActivity() {
     }
 
     override fun installView(view: SurfaceView) {
-        val slot = FusionWindowRegistry.slots.indexOf(javaClass)
+        val slot = if (this is KdeDesktopActivity) FusionWindowRegistry.DESKTOP_SLOT
+            else FusionWindowRegistry.slots.indexOf(javaClass)
         val args = intent.getStringArrayExtra("args")
         if (slot >= 0 && args != null && windowLease == null) {
             try {
@@ -877,7 +878,10 @@ open class FusionActivity : WaylandActivity() {
                     val distro = clipboardQaDistro
                     val space = if (distro == null || x11) LinuxSpace(this, intent.getIntExtra("space", -1))
                         else LinuxSpace.distribution(this, distro)
-                    Fusion(space).start(command, dir, acceptance, x11, inputSocket, sessionDpi(),
+                    val runtime = if (acceptance && intent.getBooleanExtra("qaUseSpaceDriver", false))
+                        Fusion(space, dev.asl.ng.runtime.ComponentVersions.DriverPolicy.SPACE_SELECTION)
+                    else Fusion(space, SpaceInitialization.driverPolicy)
+                    runtime.start(command, dir, acceptance, x11, inputSocket, sessionDpi(),
                         intent.getLongExtra("accountUid", -1)) {
                         sessionEnvironment(space, dir, it)
                     }.use { child ->

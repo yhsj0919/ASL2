@@ -1,0 +1,15 @@
+name: ng-local-demo
+services:
+  web:
+    image: localhost/asl-ng-busybox:1
+    pull_policy: never
+    runtime: ng
+    network_mode: host
+    ipc: none
+    read_only: true
+    user: "1000:1000"
+    cap_drop: [ALL]
+    security_opt: ["no-new-privileges:true"]
+    annotations:
+      dev.asl.ng.inetd: "18761"
+    command: ["httpd", "-i", "-h", "/"]

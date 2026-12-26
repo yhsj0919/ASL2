@@ -3,6 +3,9 @@ package dev.asl.ng
 import android.app.Activity
 import android.os.Bundle
 import android.util.Log
+import dev.asl.components.docker.LocalDocker
+import dev.asl.components.docker.SpaceEngine
+import dev.asl.ng.runtime.IsolationProbe
 import dev.asl.ng.runtime.LinuxSpace
 import dev.asl.ng.runtime.SpaceAccounts
 import java.io.File
@@ -15,7 +18,8 @@ class ContainerTrialActivity : Activity() {
         val test = intent.getStringExtra("test")
         if (packageName != "dev.asl.ng.acceptance" || distribution == null || test == null ||
             distribution !in setOf("ubuntu", "debian", "fedora") ||
-            test !in setOf("client", "rootless", "engine", "cleanup") ||
+            test !in setOf("client", "linux-languages", "rootless", "engine", "native-uid", "setup-uid", "reset-uid", "caps", "repeat",
+                "cleanup", "cleanup-engine", "cleanup-uid", "ui-install", "ui-config", "ui-seed", "ui-clean", "ui-check") ||
             !File(cacheDir, "allow-container-$distribution-$test").delete()
         ) {
             finish()
@@ -28,17 +32,103 @@ class ContainerTrialActivity : Activity() {
                     else LinuxSpace.distribution(this, distribution)
                 val account = checkNotNull(SpaceAccounts(space).selected())
                 check(account.name() == if (distribution == "ubuntu") "ngfusionqa" else "nguserqa")
+                if (test == "caps") {
+                    for (row in IsolationProbe.host(this)) Log.i(tag, "HOST $row")
+                    for (row in IsolationProbe.guest(this, space)) Log.i(tag, "GUEST $row")
+                }
+                val sample = assets.open("container/compose.yaml").bufferedReader().use { it.readText() }
+                if (test == "ui-config") {
+                    check(distribution == "ubuntu")
+                    kotlinx.coroutines.runBlocking {
+                        check(space.id() !in SpaceEngine.spaces.value)
+                        SpaceEngine.start(space, account.name())
+                        try {
+                            val api = LocalDocker(space)
+                            val image = "localhost/asl-ng-busybox:1"
+                            val initial = api.inspect()
+                            check(initial.engine != null && initial.user == account.name())
+                            check(initial.containers.isEmpty())
+                            if (image !in initial.images) {
+                                api.loadImage(initial) {
+                                    File(filesDir, "ubuntu-root-51/tmp/ng-container16/busybox.tar").inputStream()
+                                }
+                            }
+                            val snapshot = api.inspect()
+                            check(image in snapshot.images)
+                            Log.i(tag, "COMPONENT_LOAD $image")
+                            val project = api.preview(snapshot, "acceptance-compose-51") { sample.byteInputStream() }
+                            check(project.missing.isEmpty() && project.services == listOf("web"))
+                            check(project.images == listOf(image))
+                            Log.i(tag, "COMPONENT_CONFIG ${project.name}")
+                            try {
+                                api.apply(snapshot, project, down = false)
+                                for (action in listOf(LocalDocker.Action.STOP, LocalDocker.Action.START, LocalDocker.Action.RESTART)) {
+                                    val view = api.inspect()
+                                    val task = view.containers.single { it.name == "${project.name}-web-1" }
+                                    check(task.state == if (action == LocalDocker.Action.START) "exited" else "running")
+                                    api.change(view, task, action)
+                                    Log.i(tag, "COMPONENT_ACTION $action")
+                                }
+                                java.net.Socket("127.0.0.1", 18761).use { socket ->
+                                    socket.soTimeout = 2000
+                                    socket.getOutputStream().write("GET /sample.txt HTTP/1.0\r\nHost: localhost\r\n\r\n".toByteArray())
+                                    val response = socket.getInputStream().readNBytes(4096).decodeToString()
+                                    check(response.contains(" 200 ") && response.substringAfter("\r\n\r\n").trim() == "NG-BUSYBOX-READ-OK")
+                                    Log.i(tag, "COMPONENT_HTTP 200")
+                                }
+                            } finally {
+                                api.apply(snapshot, project, down = true)
+                            }
+                            check(api.inspect().containers.isEmpty())
+                            Log.i(tag, "COMPONENT_DOWN")
+                        } finally {
+                            SpaceEngine.stop(space.id())
+                        }
+                    }
+                    Log.i(tag, "END ubuntu ui-config code=0")
+                    return@Thread
+                }
                 val code = assets.open("container/trial.sh").bufferedReader().use { it.readText() }
+                    .replace("#NG_COMPOSE_FIXTURE", sample.trimEnd())
                 val argv = listOf("/usr/bin/bash", "--noprofile", "--norc", "-c",
-                    code, "container-test", test, account.name())
-                val env = mapOf("LC_ALL" to "C")
-                val trial = if (test == "engine") space.startCommand(argv, env)
-                    else space.startCommandAs(
+                    code, "container-test", test, account.name(), android.system.Os.geteuid().toString(),
+                    android.system.Os.getegid().toString())
+                if (test in setOf("setup-uid", "reset-uid", "native-uid", "cleanup-uid")) check(distribution == "ubuntu")
+                if (test.startsWith("ui-") || test == "linux-languages") check(distribution == "ubuntu")
+                val env = if (test in setOf("engine", "native-uid") && distribution == "ubuntu")
+                    mapOf("LC_ALL" to "C", "NG_TRIAL_START_TASK" to "1")
+                    else mapOf("LC_ALL" to "C")
+                val trial = when (test) {
+                    "engine", "cleanup-engine", "setup-uid", "reset-uid", "ui-install" -> space.startCommand(argv, env)
+                    // Compare the exact same app identity at both ends of an
+                    // AF_UNIX connection. Keep the kernel credentials intact.
+                    "native-uid", "cleanup-uid" -> space.startCommandAs(
+                        LinuxSpace.Identity(android.system.Os.geteuid().toLong(),
+                            android.system.Os.getegid().toLong()), argv, env)
+                    else -> space.startCommandAs(
                         LinuxSpace.Identity(account.uid(), account.gid(), account.groups()), argv, env)
+                }
                 trial.use {
                     it.input().close()
                     it.output().bufferedReader().useLines { lines ->
-                        lines.forEach { line -> Log.i(tag, line.take(1600)) }
+                        lines.forEach { line ->
+                            Log.i(tag, line.take(1600))
+                            if (test == "engine" && line in setOf("NG_HTTP_READY", "NG_HTTP_STOPPED")) {
+                                val check = runCatching {
+                                    java.net.Socket().use { socket ->
+                                        socket.connect(java.net.InetSocketAddress("127.0.0.1", 18761), 550)
+                                        socket.soTimeout = 850
+                                        socket.getOutputStream().write(
+                                            "GET /sample.txt HTTP/1.0\r\nHost: localhost\r\n\r\n".toByteArray())
+                                        val response = socket.getInputStream().readNBytes(4096).decodeToString()
+                                        if (response.startsWith("HTTP/1.") && response.contains(" 200 ") &&
+                                            response.substringAfter("\r\n\r\n").trim() == "NG-BUSYBOX-READ-OK")
+                                            "200 body=verified" else "unexpected"
+                                    }
+                                }.getOrElse { it.javaClass.simpleName }
+                                Log.i(tag, "ANDROID_$line $check")
+                            }
+                        }
                     }
                     Log.i(tag, "END $distribution $test ${it.await()}")
                 }

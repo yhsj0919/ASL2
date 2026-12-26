@@ -1,0 +1,46 @@
+# ASL 的本机 Docker 组件
+
+[玄戒验收结果与能力边界](../../ASL-Runtime-NG/docs/玄戒Docker兼容验收.md) · [NG OCI 接口](../../ASL-Runtime-NG/runtime/oci/main.go) · [可运行的 Compose 配置](qa-assets/container/compose.yaml)
+
+## 分工
+
+- Docker CE、containerd、Compose 和 Buildx 是独立组件。安装在选定的 Linux 空间里。ASL2 APK 不包含 Docker 的大文件。ASL 的 Docker 页检测本空间的安装状态，识别普通用户及已有的 Unix 套接字，托管自己启动的服务。切换空间时不会连接另一空间或远端。
+- 普通用户需要能够访问引擎套接字。服务进程的客体 root 和 Android 应用 UID 分开。能操作 Docker 套接字的用户具备管理该引擎的能力。只向可信用户开放。
+- NG 承担文件和进程兼容、客体回环接口以及 OCI 生命周期，保持上游程序原样。NG 运行时仅用于本机受信任的测试镜像。Docker 产品入口不自动开启该后端，镜像或配置必须明确选择 `ng`。
+
+## 准备 ARM64 材料
+
+以下命令在仓库根目录运行。示例使用 POSIX shell，输入和输出都放在工作目录以外的临时构建目录。Windows 下可按同一参数调用 Python 和 Go 工具链。缓存缺包时给 prepare.py 加 `--download`，下载后逐个核对 [ARM64 锁文件](arm64.lock.json) 的长度和 SHA-256。Docker 源和密钥说明见[官方 Ubuntu 安装文档](https://docs.docker.com/engine/install/ubuntu/)。
+
+```sh
+D=/path/to/disposable-build
+python3 ASL-Components/docker/prepare.py "$D" "$D/bin.tar"
+export GOOS=linux GOARCH=arm64 CGO_ENABLED=0 GOPROXY=off
+go build -trimpath -buildvcs=false -ldflags='-s -w -buildid=' -o "$D/ng-oci" ASL-Runtime-NG/runtime/oci/main.go
+go build -trimpath -buildvcs=false -ldflags='-s -w -buildid=' -o "$D/netcheck" ASL-Components/docker/qa/netcheck.go
+go build -trimpath -buildvcs=false -ldflags='-s -w -buildid=' -o "$D/ng-go" ASL-Components/docker/qa/hello.go
+python3 ASL-Components/docker/fixture.py "$D/hello.oci.tar"
+python3 ASL-Components/docker/busybox.py "$D/busybox-static.deb" "$D/busybox.tar"
+python3 ASL-Components/docker/java-smoke.py "$D/openjdk21-arm64.deb" "$D/ubuntu.tar.gz" "$D/java.tar"
+python3 ASL-Components/docker/languages.py "$D" "$D/languages.tar" "$D/ubuntu.tar.gz"
+```
+
+- 使用 Go 1.27.5、Android NDK 29.0.14206865、支持 `--release 17` 的 javac 和 Ubuntu 26.04 ARM64 镜像。生成归档要求目标不存在。BusyBox 与 JRE 的 Debian 下载地址及摘要固定在各脚本内。Java 测试从 Debian 包提取 JVM，编译独立测试类。镜像只为执行该类准备，未打包完整 JDK 和所有 Java 配置。
+- [多语言构建脚本](qa/build-languages.sh) 在一次性 ARM64 构建环境执行，构建目录映射到 `/qa`，先放入 [Lua 5.4.8 源码](https://www.lua.org/ftp/)。从同一 Ubuntu 测试空间的 `/usr/bin` 复制 python3.14、perl 和解析后的 libexpat.so.1，在空间根目录打包 `usr/lib/python3.14` 为 stdlib.tar。脚本只挑选启动所需的标准库，未测试 pip 或第三方扩展。
+- 将 bin.tar 的程序和 netcheck、ng-oci 放到一次性测试空间的 `/tmp/ng-container16/bin`，四份样例归档放上一级。只在独立包预设测试空间使用 [验收入口](../../ASL2/app/src/acceptance/kotlin/dev/asl/ng/ContainerTrialActivity.kt)。每项需要由验收端在 cache 目录创建一次性同名授权标记。独立包以外不应安装验收入口。
+- 运行 `client`、`caps`、`rootless`、`repeat`、`engine`。普通 Ubuntu 另有 `linux-languages`。将 NGDockerQA 的日志分别保存为 `发行版-批次-用例.log`。使用 `python3 ASL-Components/docker/verify.py 目录 客户端批次 引擎批次` 核对内部命令、服务回应和预期拒绝。应用组件另测 `ui-install`、`ui-config`。后者需要独立、空闲的引擎，加载本地镜像，解析项目，启停服务并请求 HTTP，再移除项目。验收后分别执行 `cleanup` 和 `cleanup-engine`，仅移除本轮准备的测试材料。
+- 安装在测试空间的 CLI、dockerd、containerd、containerd-shim-runc-v2、ctr、runc、docker-proxy 和 ng-oci 位于 `/usr/local/bin`，Compose 与 Buildx 放在 `/usr/local/lib/docker/cli-plugins`。只有验收包提供受限试装用例。正常用户界面不从未知来源下载可执行文件。
+
+## 从配置启动本地示例
+
+在 ASL2 选择已安装组件的测试空间，进入 Docker 页启动本机引擎，先导入 busybox.tar，再选 compose.yaml，核对镜像和服务后启动。重新选择同一份文件可更新或移除项目。文件标识用于生成当前空间里的项目名。离线入口不自动拉取或构建缺失的镜像，不接受设备、额外能力、特权模式、宿主卷和端口映射。只使用可信、自包含的 Compose 文档。终端等效验收如下。
+
+```sh
+docker image load -i busybox.tar
+docker compose -p ng-local-demo -f compose.yaml config
+docker compose -p ng-local-demo -f compose.yaml up --pull never --no-build -d
+curl http://127.0.0.1:18761/sample.txt
+docker compose -p ng-local-demo -f compose.yaml down --timeout 5
+```
+
+预期响应正文为 `NG-BUSYBOX-READ-OK`。端口仅监听本机回环。由 NG 接收连接并把已连接的流交给 BusyBox httpd，受限任务仍然不能自行联网。该模式不具备独立的容器网络或对不可信代码的强隔离。

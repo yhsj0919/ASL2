@@ -9,6 +9,8 @@ import android.view.inputmethod.InputMethodManager
 import android.widget.TextView
 import androidx.activity.ComponentActivity
 import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.getValue
+import androidx.compose.runtime.setValue
 import dev.asl.ng.runtime.Fusion
 import dev.asl.ng.runtime.GuestExecution
 import dev.asl.ng.runtime.ComponentVersions
@@ -16,6 +18,7 @@ import dev.asl.ng.runtime.LinuxSpace
 import dev.asl.ng.runtime.SpaceAccounts
 import dev.asl.ng.runtime.SpaceDevices
 import dev.asl.ng.runtime.SpaceSessions
+import dev.asl.components.docker.SpaceEngine
 import java.io.IOException
 
 class MainActivity : ComponentActivity() {
@@ -45,7 +48,9 @@ class MainActivity : ComponentActivity() {
     }
 
     private var attached: SpaceTerminal? = null
-    private var preparing = false
+    private var preparing by mutableStateOf(false)
+    private val dashboardGrid = androidx.compose.foundation.lazy.grid.LazyGridState()
+    private var currentCards: List<HomeSpace> = emptyList()
     private lateinit var status: TextView
     private var selectedBackup: LinuxSpace.Backup? = null
     private var selected = 1
@@ -71,6 +76,7 @@ class MainActivity : ComponentActivity() {
                     FusionActivity.SecondWindow::class.java else FusionActivity::class.java
                 startActivity(Intent(this, activity).putExtra("space", intent.getIntExtra("qaServerSpace", selected))
                     .putExtra("title", "G2 Cube 验收")
+                    .putExtra("qaUseSpaceDriver", intent.getBooleanExtra("qaUseSpaceDriver", false))
                     .putExtra("args", arrayOf("/opt/ng-account-qa/vkcube", "--wsi", "wayland", "--c",
                         intent.getIntExtra("qaFrames", 7200).toString())))
             } else openClipboardTrial()
@@ -93,6 +99,7 @@ class MainActivity : ComponentActivity() {
             listOf("/bin/bash", "/tmp/ng-bridge-qa.sh") + args else args
         startActivity(Intent(this, FusionActivity::class.java)
             .putExtra("qaClipboardDistro", distro).putExtra("qaDisplayOnly", displayOnly)
+            .putExtra("qaUseSpaceDriver", intent.getBooleanExtra("qaUseSpaceDriver", false))
             .putExtra("space", intent.getIntExtra("qaServerSpace", selected)).putExtra("x11", x11)
             .putExtra("title", "$distro ${if (x11) "XWayland" else "Wayland"} 剪贴板验收")
             .putExtra("args", command.toTypedArray()))
@@ -167,37 +174,66 @@ class MainActivity : ComponentActivity() {
         } else alternatives[selectedDistribution]
         val ubuntu = space?.id()?.distribution() == "ubuntu"
         val number = selected
-        val title = space?.let { alternateImages[it.id().distribution()] ?: it.name(number) }
-        if (space == null && homePage.value == HomePage.DASHBOARD) homePage.value = HomePage.SETUP
-        val current = space?.let {
-            val capabilities = it.capabilities()
-            buildList {
-                add(action(if (sessions.state(capabilities.id()) == SpaceSessions.State.ACTIVE) "返回终端" else "打开终端",
-                    capabilities.canLaunch()) { openTerminal(it, requireNotNull(title)) })
-                if (ubuntu) {
-                    add(action("融合应用") { homePage.value = HomePage.APPLICATIONS })
-                    add(action("KDE 桌面") { showKde(it, number) })
+        if (space == null && homePage.value != HomePage.SETTINGS) homePage.value = HomePage.SETUP
+        val windows = FusionWindowRegistry.active(this, withDesktop = true)
+        val cards = (spaces.map { LinuxSpace(this, it) } + alternatives.values).map { target ->
+            val id = target.id()
+            val system = alternateImages[id.distribution()] ?: "Ubuntu 26.04"
+            val name = spaceTitle(target)
+            val state = sessions.state(id)
+            val isUbuntu = id.distribution() == "ubuntu"
+            val desktop = isUbuntu && windows[FusionWindowRegistry.DESKTOP_SLOT]?.space == id.number()
+            val hasApp = isUbuntu && windows.any { (slot, win) ->
+                slot != FusionWindowRegistry.DESKTOP_SLOT && win?.space == id.number()
+            }
+            val running = listOfNotNull(
+                when (state) {
+                    SpaceSessions.State.ACTIVE -> "终端"
+                    SpaceSessions.State.STOPPING -> "终端结束中"
+                    else -> null
+                },
+                "应用".takeIf { hasApp }, "桌面".takeIf { desktop },
+            ).joinToString(" · ")
+            fun activate() {
+                if (preparing) return
+                if (space?.id() != id) {
+                    select(id.number(), id.distribution())
+                    showHome()
                 }
             }
-        }.orEmpty()
-        val others = buildList {
-            for (other in spaces.filterNot { ubuntu && it == number }) {
-                add(action(LinuxSpace(this@MainActivity, other).name(other)) { select(other); showHome() })
-            }
-            for (distro in alternatives.keys.filterNot { it == selectedDistribution }) {
-                add(action(alternateImages.getValue(distro)) { select(1, distro); showHome() })
-            }
+            HomeSpace(target, name, system, running, ::activate,
+                { if (!preparing) showManagement(target, id.number()) },
+                action(if (state == SpaceSessions.State.ACTIVE) "返回终端" else "打开终端",
+                    state != SpaceSessions.State.STOPPING) {
+                    activate()
+                    openTerminal(target, name)
+                },
+                if (isUbuntu) action(if (desktop) "重连桌面" else "桌面") {
+                    activate()
+                    showKde(target, id.number())
+                } else null,
+            )
         }
+        val counts = cards.groupingBy { it.title }.eachCount()
+        currentCards = cards.map {
+            if (counts.getValue(it.title) > 1) it.copy(title = "${it.title}  #${it.id.number()}") else it
+        }.sortedWith(compareByDescending<HomeSpace> { it.id == space?.id() }
+            .thenByDescending { it.state.isNotBlank() || SpaceEngine.owns(it.id) }
+            .thenByDescending { it.id.distribution() != "ubuntu" }
+            .thenByDescending { it.id.number() })
+        val current = currentCards.firstOrNull { it.id == space?.id() }
         val workspaceSettings = buildList {
             if (space != null && ubuntu) {
                 add(action("管理当前 Linux 空间") { showManagement(space, number) })
-                add(action("初始化与修复") { initializeSpace(number) })
+                add(action("初始化与修复") {
+                    if (spaceInUse(space)) status.text = "请先结束该空间的终端、应用、桌面和 Docker 引擎"
+                    else initializeSpace(number)
+                })
             }
         }
         val graphicsSettings = buildList {
             add(action("窗口分辨率与 DPI") { dialog.value = FusionDisplay.settings(this@MainActivity) { dialog.value = it } })
-            add(action("共享组件版本") { showComponentVersions() })
-            if (space != null) add(action("此空间的 G2 版本") { showSpaceDriver(space) })
+            add(action("XWayland 维护") { showXWaylandMaintenance() })
         }
         val deviceSettings = space?.takeIf { ubuntu }?.let { target -> listOf(
             action("设备清单") { showDevices(target) },
@@ -211,7 +247,7 @@ class MainActivity : ComponentActivity() {
             alternateImages.map { (distro, label) ->
                 val pending = getPreferences(MODE_PRIVATE).getBoolean("setupPending.$distro", false)
                 if (distro in alternatives && !pending) {
-                    action("$label ARM64 · 已安装") { select(1, distro); showHome() }
+                    action("$label ARM64 · 已安装") { select(1, distro); homePage.value = HomePage.DASHBOARD; showHome() }
                 } else action("$label ARM64") {
                     setupAccount(label) { username -> initializeAlternate(distro, label, username) }
                 }
@@ -223,36 +259,13 @@ class MainActivity : ComponentActivity() {
                     .addCategory(Intent.CATEGORY_OPENABLE).setType("*/*"), IMPORT_DEB)
             },
         ) else emptyList()
-        val backup = backupActions()
-        val dashboard = buildList {
-            if (space != null) {
-                add(HomeGroup("使用空间", current))
-                add(HomeGroup("空间管理", buildList {
-                    if (ubuntu) {
-                        add(action("管理空间") { showManagement(space, number) })
-                        add(action("备份当前空间") { backupSpace(space, number) })
-                    }
-                    add(action("空间用户") { showSpaceUsers(space) })
-                    add(action("此空间的 G2 版本") { showSpaceDriver(space) })
-                    add(action("设备清单") { showDevices(space) })
-                }))
-            }
-            add(HomeGroup("备份与恢复", backup))
-            add(HomeGroup("测试空间", alternateImages.map { (distro, label) ->
-                action(label) {
-                    val installed = alternatives[distro]
-                    if (installed == null) {
-                        setupAccount(label) { name -> initializeAlternate(distro, label, name) }
-                    } else {
-                        select(installed.id().number(), distro)
-                        showHome()
-                        openTerminal(installed, label)
-                    }
-                }
-            }))
+        val restore = backupActions()
+        val backup = buildList {
+            if (space != null && ubuntu) add(action("备份当前空间") { backupSpace(space, number) })
+            addAll(restore)
         }
-        setContentView(HomeScreen.create(this, status, homePage, title, current, others, apps, images,
-            dashboard,
+        setContentView(HomeScreen.create(this, status, homePage, current, currentCards, dashboardGrid,
+            apps, images, backup, restore,
             listOf(
                 HomeGroup("图形与窗口", graphicsSettings),
                 HomeGroup("设备互通", deviceSettings),
@@ -260,18 +273,17 @@ class MainActivity : ComponentActivity() {
                 HomeGroup("基础环境", workspaceSettings),
                 HomeGroup("备份与恢复", backup),
             ),
-            space?.takeIf { ubuntu },
             { app -> openFusionApp(number, app) },
             { app -> chooseFusionWindow(number, app) },
-            { dialog.value }, { dialog.value = null }, { packageWorker.value != null },
+            { dialog.value }, { dialog.value = null }, { preparing }, { packageWorker.value != null },
             { packageWorker.value?.interrupt() },
         ))
     }
 
     private fun userActions(space: LinuxSpace) = listOf(
         action("默认普通用户") {
-            if (sessions.state(space.id()) != SpaceSessions.State.ABSENT) {
-                status.text = "请先结束该空间的终端会话再切换用户"
+            if (spaceInUse(space)) {
+                status.text = "请先结束该空间的会话再切换用户"
             } else showAccounts(space)
         },
         action("root 管理终端") {
@@ -407,99 +419,97 @@ class MainActivity : ComponentActivity() {
         startActivity(request)
     }
 
+    private fun spaceTitle(space: LinuxSpace): String {
+        val id = space.id()
+        val name = space.name(id.number())
+        return if (id.distribution() != "ubuntu" && name == id.distribution().replaceFirstChar { it.uppercase() } + " 1")
+            alternateImages.getValue(id.distribution()) else name
+    }
+
+    private fun spaceInUse(space: LinuxSpace): Boolean {
+        if (SpaceEngine.owns(space.id())) return true
+        if (sessions.state(space.id()) != SpaceSessions.State.ABSENT) return true
+        return space.id().distribution() == "ubuntu" &&
+            FusionWindowRegistry.active(this, withDesktop = true).values.any { it == null || it.space == space.id().number() }
+    }
+
     private fun showManagement(space: LinuxSpace, number: Int) {
-        fun requireStopped(message: String, task: () -> Unit) {
-            if (sessions.state(space.id()) == SpaceSessions.State.ABSENT) task() else status.text = message
+        val title = spaceTitle(space)
+        val id = space.id()
+        val ubuntu = id.distribution() == "ubuntu"
+        fun requireStopped(task: () -> Unit) {
+            if (spaceInUse(space)) status.text = "请先结束「$title」的终端、应用、桌面和 Docker 引擎"
+            else task()
         }
-        choose(space.name(number), listOf(
-            action("重命名") {
+        val choices = buildList {
+            add(action("重命名") {
                 dialog.value = SpaceDialog("重命名空间", dismissLabel = "取消",
-                    input = SpaceDialog.Input("空间名称", space.name(number), "保存") { name ->
+                    input = SpaceDialog.Input("空间名称", title, "保存") { name ->
                         manage("已重命名") { space.rename(name) }
                     })
-            },
-            action("备份") { backupSpace(space, number) },
-            action("宿主发现授权") { showHostDiscovery(space) },
-            action("麦克风音频终端") { startActivity(Intent(this, MicrophoneActivity::class.java).putExtra("space", number)) },
-            action("加速度计终端") { startActivity(Intent(this, AccelerometerActivity::class.java).putExtra("space", number)) },
-            action("设备清单") { showDevices(space) },
-            action("默认普通用户") {
-                requireStopped("请先结束当前终端会话，再切换默认用户") { showAccounts(space) }
-            },
-            action("root 管理终端") { startActivity(Intent(this, AdminTerminalActivity::class.java).putExtra("space", number)) },
-            action("初始化与修复") {
-                requireStopped("请先结束该空间的终端会话") {
-                    begin("正在检查空间初始化…", cancellable = true) {
-                        SpaceInitialization.apply(this, space) { line -> runOnUiThread { status.text = line } }
-                        runOnUiThread { preparing = false; showHome("空间初始化完成") }
+            })
+            if (ubuntu) add(action("备份当前空间") { requireStopped { backupSpace(space, number) } })
+            sessions.find(id)?.let { entry ->
+                add(action("结束终端会话", sessions.state(id) == SpaceSessions.State.ACTIVE) {
+                    if (sessions.requestStop(id, entry)) {
+                        entry.onExit = { if (!isDestroyed && attached == null && !preparing) showHome("已结束 $title 终端") }
+                        entry.terminal.close()
+                        showHome()
                     }
+                })
+            }
+            add(action("空间用户") { showSpaceUsers(space) })
+            add(action("设备清单") { showDevices(space) })
+            add(action("宿主发现授权") { showHostDiscovery(space) })
+            if (ubuntu) {
+                add(action("麦克风音频终端") { startActivity(Intent(this@MainActivity, MicrophoneActivity::class.java).putExtra("space", number)) })
+                add(action("加速度计终端") { startActivity(Intent(this@MainActivity, AccelerometerActivity::class.java).putExtra("space", number)) })
+                add(action("初始化与修复") { requireStopped { initializeSpace(number) } })
+                add(action("安装本地 .deb") {
+                    packageSpace = number
+                    startActivityForResult(Intent(Intent.ACTION_OPEN_DOCUMENT)
+                        .addCategory(Intent.CATEGORY_OPENABLE).setType("*/*"), IMPORT_DEB)
+                })
+            }
+            add(action("删除空间") {
+                requireStopped {
+                    dialog.value = SpaceDialog("删除「$title」？", "该空间内的用户、软件和文件将被删除。已有备份、其他空间和共享组件将保留。",
+                        listOf(action("删除") { requireStopped { manage("已删除 $title") {
+                            space.delete()
+                            val preferences = getPreferences(MODE_PRIVATE)
+                            if (ubuntu && preferences.getInt("pendingInitialization", -1) == number)
+                                preferences.edit().remove("pendingInitialization").apply()
+                            if (!ubuntu) preferences.edit().remove("setupPending.${id.distribution()}").apply()
+                            runOnUiThread { homePage.value = HomePage.DASHBOARD }
+                        } } }), dismissLabel = "取消")
                 }
-            },
-            action("共享组件版本") { showComponentVersions() },
-            action("此空间的 G2 版本") { showSpaceDriver(space) },
-            action("安装本地 .deb") {
-                packageSpace = number
-                startActivityForResult(Intent(Intent.ACTION_OPEN_DOCUMENT)
-                    .addCategory(Intent.CATEGORY_OPENABLE).setType("*/*"), IMPORT_DEB)
-            },
-            action("删除") {
-                requireStopped("请先结束该空间的终端会话") {
-                    dialog.value = SpaceDialog("删除 ${space.name(number)}", "此操作会删除该空间及其文件。已有备份会保留。",
-                        listOf(action("删除") { manage("已删除") { space.delete() } }), dismissLabel = "取消")
-                }
-            },
-        ))
+            })
+        }
+        choose(title, choices, (alternateImages[id.distribution()] ?: "Ubuntu 26.04") + "  ·  ARM64")
     }
 
     private fun backupSpace(space: LinuxSpace, number: Int) {
-        if (sessions.state(space.id()) != SpaceSessions.State.ABSENT) {
-            status.text = "请先结束该空间的会话再备份"
+        if (spaceInUse(space)) {
+            status.text = "请先结束该空间的终端、应用、桌面和 Docker 引擎再备份"
             return
         }
         manage("备份完成", cancellable = true) { space.backup(number) }
     }
 
-    private fun showComponentVersions() {
-        choose("共享组件版本", ComponentVersions.Component.entries.map { component ->
-            action(component.label) {
-                try {
-                    val versions = ComponentVersions.versions(this, component)
-                    choose(component.label, listOf(
-                        action("安装并使用内置版本") {
-                            manage("已发布 ${component.label} 版本，新会话生效") {
-                                ComponentVersions.installBundled(this, component)
-                            }
-                        },
-                        action("回退到上一版本", versions.size > 1) {
-                            manage("已回退 ${component.label}，新会话生效") {
-                                ComponentVersions.rollback(this, component)
-                            }
-                        },
-                        action("回收未引用的旧 G2 版本", component == ComponentVersions.Component.G2) {
-                            manage("G2 版本回收完成") { ComponentVersions.reclaimDrivers(this) }
-                        },
-                    ), versions.joinToString("\n").ifBlank { "尚未安装" })
-                } catch (error: IOException) {
-                    status.text = error.message
-                }
-            }
-        })
-    }
-
-    private fun showSpaceDriver(space: LinuxSpace) = begin("正在读取 G2 版本…") {
-        val active = ComponentVersions.selectedDriver(this, space.id())
-        val versions = ComponentVersions.installedDrivers(this)
-        runOnUiThread {
-            preparing = false
-            if (isFinishing || isDestroyed) return@runOnUiThread
-            choose("此空间的 G2 版本", (listOf<String?>(null) + versions).map { version ->
-                val label = version ?: "跟随共享默认版本"
-                action(if (version == active) "$label · 已选" else label) {
-                    manage("G2 版本选择已保存，新会话生效") {
-                        ComponentVersions.selectDriver(this, space.id(), version)
-                    }
-                }
-            })
+    private fun showXWaylandMaintenance() {
+        val component = ComponentVersions.Component.XWAYLAND
+        try {
+            val versions = ComponentVersions.versions(this, component)
+            choose(component.label, listOf(
+                action("重新安装内置组件") {
+                    manage("XWayland 已更新，新会话生效") { ComponentVersions.installBundled(this, component) }
+                },
+                action("回退到上一版本", versions.size > 1) {
+                    manage("已回退 XWayland，新会话生效") { ComponentVersions.rollback(this, component) }
+                },
+            ))
+        } catch (error: IOException) {
+            status.text = error.message
         }
     }
 
@@ -566,11 +576,19 @@ class MainActivity : ComponentActivity() {
 
     private fun showKde(space: LinuxSpace, number: Int) {
         try {
+            val occupied = FusionWindowRegistry.active(this, withDesktop = true)
+            val slot = FusionWindowRegistry.DESKTOP_SLOT
+            if (slot in occupied && occupied[slot]?.space != number) {
+                status.text = "其他空间正在使用桌面，请先结束该桌面会话"
+                return
+            }
             val ready = KdeInstallation.ready(space)
-            val launch = action(if (ready) "打开桌面" else "安装桌面组件") {
-                if (ready) {
-                    KdeDesktopActivity.open(this, number, status)
-                } else begin("准备安装 KDE 桌面组件…", cancellable = true) {
+            if (ready) {
+                KdeDesktopActivity.open(this, number, status)
+                return
+            }
+            val launch = action("安装桌面组件") {
+                begin("准备安装 KDE 桌面组件…", cancellable = true) {
                     KdeInstallation.install(this, space) { line -> runOnUiThread { status.text = line } }
                     runOnUiThread {
                         preparing = false
@@ -581,8 +599,7 @@ class MainActivity : ComponentActivity() {
                     }
                 }
             }
-            choose("KDE 桌面", listOf(launch), if (ready) "断开桌面显示后，会话和桌面内的任务继续运行。"
-                else "按需安装 KDE Plasma、系统设置、声音与配套组件。")
+            choose("安装 KDE 桌面", listOf(launch), "为 ${space.name(number)} 安装 KDE Plasma、系统设置、声音与配套组件。")
         } catch (error: IOException) {
             status.text = "无法检查 KDE 桌面组件 · ${error.message}"
         }
@@ -595,7 +612,7 @@ class MainActivity : ComponentActivity() {
                 choose("恢复为新空间", backups.map { backup ->
                     action(backup.label()) { manage("恢复完成", cancellable = true) {
                         val number = LinuxSpace.restore(this, backup)
-                        runOnUiThread { select(number) }
+                        runOnUiThread { select(number); homePage.value = HomePage.DASHBOARD }
                     } }
                 })
             },
@@ -656,7 +673,7 @@ class MainActivity : ComponentActivity() {
         } else if (request == IMPORT_BACKUP) {
             manage("已从文件恢复", cancellable = true) {
                 val number = LinuxSpace.restoreDocument(this, uri)
-                runOnUiThread { select(number) }
+                runOnUiThread { select(number); homePage.value = HomePage.DASHBOARD }
             }
         }
     }
@@ -710,7 +727,27 @@ class MainActivity : ComponentActivity() {
                 }
             })
         }
-        setContentView(HomeScreen.terminal(this, view, ::returnFromTerminal) {
+        fun navigate(destination: MainDestination) {
+            if (destination == MainDestination.TERMINAL) return
+            homePage.value = when (destination) {
+                MainDestination.APPLICATIONS -> HomePage.APPLICATIONS
+                MainDestination.DOCKER -> HomePage.DOCKER
+                else -> HomePage.DASHBOARD
+            }
+            returnFromTerminal()
+        }
+        fun switchSpace() {
+            WindowMenu.show(this, SpaceDialog("切换空间", actions = currentCards.map { item ->
+                HomeAction(item.title + if (item.id == entry.space) " · 当前空间" else " · ${item.system}",
+                    Runnable {
+                        if (item.id != entry.space && attached === entry) {
+                            returnFromTerminal()
+                            item.terminal.callback.run()
+                        }
+                    }, item.terminal.enabled)
+            }))
+        }
+        setContentView(HomeScreen.terminal(this, view, label, ::switchSpace, ::navigate) {
             if (sessions.requestStop(entry.space, entry)) {
                 returnFromTerminal()
                 entry.terminal.close()

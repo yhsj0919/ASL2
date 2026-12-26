@@ -14,6 +14,7 @@ internal object FusionWindowRegistry {
     data class Window(val space: Int, val args: List<String>, val uid: Long)
 
     val slots = listOf(FusionActivity::class.java, FusionActivity.SecondWindow::class.java)
+    const val DESKTOP_SLOT = 2
 
     private fun channel(context: Context, slot: Int) = FileChannel.open(
         File(context.filesDir, ".fusion-window-$slot.lock").toPath(),
@@ -51,8 +52,9 @@ internal object FusionWindowRegistry {
         }
     }
 
-    fun active(context: Context): Map<Int, Window?> = buildMap {
-        for (slot in slots.indices) {
+    fun active(context: Context, withDesktop: Boolean = false): Map<Int, Window?> = buildMap {
+        val indices = if (withDesktop) 0..DESKTOP_SLOT else slots.indices
+        for (slot in indices) {
             val busy = channel(context, slot).use { channel ->
                 val guard = try { channel.tryLock() } catch (_: OverlappingFileLockException) { null }
                 if (guard == null) true else {
