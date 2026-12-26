@@ -28,6 +28,7 @@ android {
   sourceSets.debug.manifest.srcFile 'src/acceptance/AndroidManifest.xml'
   sourceSets.debug.kotlin.srcDir('src/acceptance/kotlin')
   sourceSets.debug.assets.srcDir('../../ASL-Components/docker/qa-assets')
+  sourceSets.debug.jniLibs.srcDir('../../ASL-Drivers/npu/jniLibs')
   sourceSets.main.assets.srcDir('../../ASL-Runtime-NG/runtime/inode/qa-assets')
   sourceSets.main.assets.srcDir('../../ASL-Drivers/video/assets')
   sourceSets.main.jniLibs.srcDir('../../ASL-Drivers/video/jniLibs')
