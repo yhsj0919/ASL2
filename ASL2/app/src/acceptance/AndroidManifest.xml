@@ -1,6 +1,13 @@
 <manifest xmlns:android="http://schemas.android.com/apk/res/android">
+    <queries>
+        <package android:name="com.xiaomi.aiservice" />
+        <package android:name="com.xiaomi.aicr" />
+        <package android:name="com.google.android.aicore" />
+    </queries>
     <application>
         <uses-native-library android:name="libxnn_runtime.so" android:required="false" />
+        <uses-native-library android:name="libxnn.so" android:required="false" />
+        <uses-native-library android:name="libSEGModel.so" android:required="false" />
         <activity android:name=".NpuTrialActivity" android:exported="true"
             android:process=":npu_qa" />
         <activity android:name=".ContainerTrialActivity" android:exported="true"

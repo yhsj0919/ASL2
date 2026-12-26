@@ -22,11 +22,28 @@ Android 的[厂商库声明](https://developer.android.com/guide/topics/manifest
 
 ## 小爱和系统 AI 服务
 
-只读核对本机安装包的清单、库依赖及与推理相关的接口引用，未读取个人数据、提取认证材料、调用未公开服务或复用厂商模型。
+最初只读核对本机安装包的清单、库依赖及与推理相关的接口引用。随后在独立包里追加了系统类可见性检查和对外导出服务的绑定验证。未读取个人数据、提取认证材料、提交推理请求或复用厂商模型。
 
 - `com.miui.voiceassist` 8.2.100.12415 的清单及所查 DEX、ARM64 库中能看到 MNN、系统 AI 服务和 AICR 引用，未发现可直接复用的 XNN 入口。动态下载或按需载入的部分不在本次结论内。
 - `com.xiaomi.aiservice` 4.2.17_7dc5946_261029_cn 声明可选的 `libxnn_runtime.so` 和 `libxnn.so`。其公开清单含 AI 写作、模型管理和文本能力。清单中的可见服务或普通级别权限不能证明可上传任意计算图，也不能保证某次请求会在本机 NPU 上执行。
 - 核对[小米公开系统能力目录](https://dev.mi.com/xiaomihyperos/ability)、[Agent 平台](https://dev.mi.com/xiaomihyperos/announcement/detail?id=41)和[小米 MACE](https://github.com/XiaoMi/mace)。本轮未确认面向普通安装包的玄戒通用张量接口。模型服务、智能助手接入与通用计算驱动分别评估。
+
+## 反射和服务连接复查
+
+普通应用能反射看到 Android 的 `OnDeviceIntelligenceManager` 类和查询版本、列举功能、处理请求等方法。平台的 `USE_ON_DEVICE_INTELLIGENCE` 属于签名或特权权限，当前包未获得。Android 34 至 37.2 的本机公开 SDK 桩中均未找到该类。验收只读取类和权限信息，不调用受保护的方法。参见 [Android 非 SDK 接口说明](https://developer.android.com/guide/app-compatibility/restrictions-non-sdk-interfaces)。
+
+独立包曾按系统清单申请普通权限 `AI_ABILITY`，授权状态从未授予变为已授予。用真实应用身份对系统公开声明的服务做了绑定测试，未发送业务事务。核心与模型管理的回调均为 [onNullBinding](https://developer.android.com/reference/android/content/ServiceConnection#onNullBinding(android.content.ComponentName))，没有可用的 Binder。第三个服务在系统创建实例时抛出 `InstantiationException`。真机时间 01:36:40 和 01:36:42 记录到小米 AI 服务两个进程退出，后一次为系统自动重试。测试进程超时后解除绑定。不能把绑定请求被接受算作模型接口可用，也不能仅凭这条异常推断访问控制原因。
+
+已移除主动绑定代码及相关权限。复测的只读验收包 SHA-256 为 `da4dd4864757cbd2919c94bd501ce52eb0ab3918e52f25e295193de4e80db77e`。复测时该权限为未授予，未见新的服务崩溃。现有验收入口用一次性标记 `cache/allow-npu-discovery` 和布尔参数 `discovery=true` 只检查系统类、权限、已知包清单和可选库，不会启动厂商服务或创建 XNN 设备。原来的直接探测单独保留。
+
+## GitHub 项目与不同芯片的边界
+
+| 路线 | 可借鉴的部分 | 这台玄戒 O3 的判断 |
+| --- | --- | --- |
+| [玄戒 O1 的普通应用测试](https://github.com/FPR0411/xring-o1-npu-call-path/tree/d85153929f64de44b397a361e5222bd5b9f7877a) | 固定输入、逐次核对输出、明确硬件归属证据 | O1 报告使用的 `libxnn.so` 和 `libSEGModel.so` 在当前 O3 普通应用中即使声明为可选也均加载失败。前者存在于 vendor 分区，公开列表中可见的是另一个库 `libxnn_runtime.so`。 |
+| [燿识 O3 实验](https://github.com/wdmhydw/yaoshi-android/blob/431efa8195b0c30b713944978dcfe696329d7db7/docs/research/xring-o3.md) | 对比同一层的 CPU、NPU 数值和含打包、同步、读回的总耗时 | 项目要求测试 shell 已具备相应访问权，不能据此认定普通 APK 可用。其单层数据不能代替 ASL 真机整模型测试。 |
+| [LiteRT 的 NPU 后端](https://ai.google.dev/edge/litert/next/npu) | 固定模型、编译和调度分开，核对实际执行后端 | 当前支持列表未给出玄戒的通用编译和调度入口，不能用 CPU 或 Vulkan 的耗时推算。 |
+| [高通 AI Engine Direct](https://www.qualcomm.com/developer/software/qualcomm-ai-engine-direct-sdk) | QNN 提供模型图、设备、后端、上下文与执行接口 | 高通分支可单独验证 HTP，须实测目标机的 [FastRPC、系统驱动与固件](https://www.qualcomm.com/developer/blog/2026/10/how-ai-models-reach-hexagon-npu-qairt-fastrpc-hexagon-explained) 是否支持普通应用。不能把高通支持结论套到玄戒。 |
 
 ## 后续选择与复测
 
