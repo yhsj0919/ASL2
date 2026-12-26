@@ -32,7 +32,7 @@ def log_for(prefix):
     return prefix.with_name(prefix.name + '-session.log')
 
 
-def process(p, offset):
+def process(p, offset, include_space=False):
     d = json.loads(read(p.with_suffix('.json')))
     info, result, media = d['info'], d['result'], d['media']
     quality = result['quality']
@@ -44,6 +44,18 @@ def process(p, offset):
     prefix = p.with_name(stem)
     maps = read(prefix.with_name(stem + '-maps.log'))
     check('libvulkan_g2.so' in maps, 'G2 not loaded')
+    identity = {}
+    if include_space:
+        launch = read(prefix.with_name(stem + '-start.log'))
+        start = re.findall(r'\s' + str(d['pid']) + r'\s+\d+ I NGStartTiming: space=Id'
+                           r'\[distribution=(\w+), number=(\d+)\] .*?driver=g2-([a-f0-9]{64}) ', launch)
+        check(len(start) == 1, 'ambiguous launch')
+        distro, number, sha = start[0]
+        check(distro == info['distribution'], 'wrong guest distribution')
+        check(set(re.findall(r'/drivers/g2-([a-f0-9]{64})/lib/libvulkan_g2\.so', maps)) == {sha},
+              'unexpected G2 version in process maps')
+        check(result['state'] == 'done' and not result['hidden'], 'incomplete or hidden playback')
+        identity = dict(distribution=distro, space=number, driver_sha256=sha)
     if info['version'].startswith('Chrome/'):
         for key in ('gpu', 'gpuAfter'):
             sandbox, renderer, composite, decode = info[key]
@@ -98,7 +110,7 @@ def process(p, offset):
     frame_count = int(re.search(r'(\d+) layer presents', measures)[1])
     check(len(delta) == frame_count-1, 'missing interval data')
     slow = [r for r in timings if float(r['present_delta_ms']) > 1500/spec['fps']+.5]
-    return dict(run=stem, browser=info['version'], sample=sample, scrcpy=mirror,
+    return dict(run=stem, **identity, browser=info['version'], sample=sample, scrcpy=mirror,
                 encoded=quality['total'], dropped=quality['dropped'],
                 drop_pct=round(100*quality['dropped']/quality['total'], 4),
                 effective_fps=round(1000*(quality['total']-quality['dropped'])/(result['end']-result['start']), 3),
@@ -113,13 +125,15 @@ def process(p, offset):
 
 if __name__ == '__main__':
     parser = argparse.ArgumentParser()
+    parser.add_argument('--include-space', action='store_true',
+                        help='verify and include guest distribution, space and mapped G2 build')
     parser.add_argument('--timezone', type=float, default=8, help='logcat UTC offset in hours')
     parser.add_argument('prefix', type=Path, nargs='+')
     args = parser.parse_args()
     writer = None
     for prefix in args.prefix:
         try:
-            line = process(prefix.resolve(), args.timezone)
+            line = process(prefix.resolve(), args.timezone, args.include_space)
         except Exception as e:
             raise RuntimeError(f'{prefix.name}: {e}') from e
         if writer is None:

@@ -139,6 +139,7 @@ function startTrial(spec,local){
   return 'ok'
 }
 const info={distribution}, media = []
+let endOwnSession
 async function main(){
   assertForeground()
   const pid=adb('pidof',pkg+':fusion')
@@ -170,7 +171,10 @@ async function main(){
   const url=local?'file://'+root+'qa.html':'http://127.0.0.1:45119/qa-3c4bc0cb.html'
   const qa=u=>local?u===url:[url,"file:///tmp/ng-scope-158/acceptance.mp4","file:///home/ngfusionqa/ng6-video-3c4bc0cb/acceptance.mp4"].includes(u)
   if(ff) {
-    info.version=(await send("session.new",{capabilities:{alwaysMatch:{}}})).capabilities.browserVersion
+    const session=await send("session.new",{capabilities:{alwaysMatch:{}}})
+    if (!session.sessionId) throw Error('BiDi session missing')
+    endOwnSession=()=>send("session.end")
+    info.version=session.capabilities.browserVersion
     if(info.version!=='161.0')throw Error("not FF161")
     ctx=(await send("browsingContext.getTree")).contexts.find(t=>qa(t.url))?.context
     if(!ctx)throw Error('not local QA')
@@ -189,6 +193,20 @@ async function main(){
   if(local){
     const src='file://'+root+local+'.mp4'
     if(process.env.NG_VIDEO_FULLSCREEN==='1' && !await get('!!document.fullscreenElement')){
+      // A new Wayland toplevel can be visible before it has keyboard focus.
+      // Activate the exact local test tab before requesting a user gesture.
+      if (ff && !await get('document.hasFocus()')) {
+        await send('browsingContext.activate',{context:ctx})
+        await wait(350)
+        if (!await get('document.hasFocus()')) {
+          if (!await get('location.href==='+JSON.stringify(url)+' && !document.hidden && document.title==="NG video test"'))
+            throw Error("local QA page not visible")
+          assertForeground()
+          adb('input','tap','1150','960')
+          await wait(400)
+        }
+        if (!await get('document.hasFocus()')) throw Error('local QA page did not acquire focus')
+      }
       await get('document.addEventListener("click",()=>document.documentElement.requestFullscreen().then(()=>window.ngFull="entered",e=>window.ngFull=e.message),{once:true});true')
       if(ff){
         await send("input.performActions",{context:ctx,actions:[{type:"pointer",id:"qa",parameters:{pointerType:"mouse"},
@@ -240,7 +258,11 @@ async function main(){
   }
   fs.writeFileSync(prefix+'.json',JSON.stringify({info,media,sha,pid,result,local}))
   const {animation:a,video:v}=result
-  if(ff)await send('session.end')
+  if(endOwnSession) {
+    const end=endOwnSession
+    endOwnSession=undefined
+    await end()
+  }
   ws.close()
   if(!local)server.close()
   if(!recorded || result.state!=='done' || (!local && a.length<2) || result.hidden ||
@@ -250,4 +272,9 @@ async function main(){
   console.log("H264",result.quality,"wall",result.end-result.start,"rVFC",v.length,"rAF",a.length,a.length?(a.length-1)*1000/(a.at(-1)[0]-a[0][0]):null,"hidden",result.hidden,"geometry",result.geometry,"media",media.slice(-4))
 }
 setTimeout(()=>process.exit(2),75000)
-main().then(()=>process.exit(0)).catch(e=>{console.error(e.stack);process.exit(1)})
+main().then(()=>process.exit(0)).catch(async e=>{
+  console.error(e.stack)
+  // Firefox keeps the BiDi session if a failed measurement only closes WS.
+  if(endOwnSession) await endOwnSession().catch(err=>console.error(err.message))
+  process.exit(1)
+})

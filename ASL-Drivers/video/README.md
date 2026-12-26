@@ -41,6 +41,8 @@ Ubuntu 26.04 验收空间没有安装 libavcodec，G2 自身也不提供 H.264 �
 - [客体入口](../../ASL-Runtime-NG/runtime/inode/session-device.c) 将当前租约的套接字显示为 `/dev/video-ng-dec`，lstat 返回它的真实套接字类型。仅启动者能沿这个入口建立连接。受限子进程仍须由自己的应用按原有规则分发已打开的 FD。该接口只覆盖当前会话的 H.264 解码子集，不提供摄像头、任意设备 ioctl、多平面或完整 V4L2 驱动功能。
 - [兼容解码模块](ng_h264_m2m.c) 在独立精简版 FFmpeg 的临时源码副本中替换 H.264 V4L2 M2M 构建对象。保留 FFmpeg 解析、码流转换和排空机制，输出 DRM PRIME。AVFrame 最后一个引用释放后才允许再次入队。没有改浏览器、归档原件或系统 FFmpeg。当前以会话目录作为末位搜索路径，仅在已检查的发行版库目录均找不到 libavcodec.so.53 至 .63 时附带这个精简版。已有完整发行版库的空间需另验能否得到相同输出格式。
 
+[Debian 13 和 Fedora 43 的实播记录](../../ASL-Runtime-NG/docs/玄戒浏览器视频帧率.md#debian-13-与-fedora-43-基本播放)覆盖两段本地 H.264。双浏览器均使用原版 ARM64 程序和普通用户。独立验收包的 `browserVideoTrial` 入口只允许两个测试发行版的 1 号空间，预先设置对应的一次性标记。设置 `NG_VIDEO_DISTRO=debian` 或 `fedora` 并以 `NG_LOCAL_VIDEO=720p30` 和 `bframes60` 分别运行。在已有日志上执行 `compare-playback.py --include-space` 以核对每段实际使用的驱动。共享精简 FFmpeg 的 `libavcodec.so.62` SHA-256 为 `d5eb3f8c89ee07c8c3256921c9a1a9b65997d5b558d63dedd8e38c58ac8c31af`。
+
 ### 重建与独立验证
 
 客体库在已准备好 libdrm、libva、编译工具的 Ubuntu ARM64 中离线构建。以下命令从仓库根目录执行，输出目录由操作者指定。Android 侧在有 NDK 的 Windows 上执行 `ASL-Drivers/video/build-bridge.ps1`。打包仅使用独立验收变体。 构建前先[准备 ARM64 链接输入](../toolchain/README.md)，避免精简 FFmpeg 在较早的 glibc 上无法加载。
