@@ -5,19 +5,44 @@
 #ifndef NG_SCOPED_ABI
 #include <sys/mount.h>
 #include <sched.h>
+/* Shared only by tasks inheriting a pinned OCI root. The supervisor
+ * handles creation, inheritance and exit on its single wait loop. */
+struct ng_bridge {
+    unsigned refs, nvol, nbind, npeers;
+    struct { int fd; char target[128]; } volumes[16];
+    struct { unsigned ip; unsigned short guest,host; } binds[16];
+    struct { unsigned ip,dest; unsigned short guest,host; } peers[64];
+    char hosts[4096];
+};
+static int ng_bridge_volume(struct ng_bridge *b,char *path) {
+    if(!b) return -1;
+    for(unsigned i=0;i<b->nvol;i++) {
+        size_t n=strlen(b->volumes[i].target);
+        if(!strncmp(path,b->volumes[i].target,n) && (!path[n] || path[n]=='/')) {
+            memmove(path,path+n,strlen(path+n)+1);
+            if(!*path) strcpy(path,"/");
+            return b->volumes[i].fd;
+        }
+    }
+    return -1;
+}
 struct ng_guest_mount {
     int anchor;         /* pinned directory, stored as fd+1 */
     int root_bind;
     int changing;
     int no_propagation;
     int rooted;
-    int volume; /* pinned Docker volume, fd+1 */
+    struct ng_bridge *bridge;
 };
 static int ng_mount_enabled;
 
 static void ng_mount_release(struct ng_guest_mount *view) {
     if(view->anchor) close(view->anchor-1);
-    if(view->volume) close(view->volume-1);
+    struct ng_bridge *b=view->bridge;
+    if(b && !--b->refs) {
+        for(unsigned i=0;i<b->nvol;i++) close(b->volumes[i].fd);
+        free(b);
+    }
     if(view->root_bind) close(view->root_bind-1);
     memset(view,0,sizeof(*view));
 }
@@ -28,17 +53,12 @@ static int ng_mount_inherit(struct ng_guest_mount *to,const struct ng_guest_moun
     *to=*from;
     to->changing=0;
     to->anchor=anchor+1;
-    to->volume=0;
     if(from->root_bind) {
         int bind_fd=fcntl(from->root_bind-1,F_DUPFD_CLOEXEC,3);
         if(bind_fd<0) {close(anchor);memset(to,0,sizeof(*to));return -1;}
         to->root_bind=bind_fd+1;
     }
-    if(from->volume) {
-        int fd=fcntl(from->volume-1,F_DUPFD_CLOEXEC,3);
-        if(fd<0) {ng_mount_release(to);return -1;}
-        to->volume=fd+1;
-    }
+    if(to->bridge) to->bridge->refs++;
     return 0;
 }
 static void ng_mount_start(struct ng_guest_mount *view,struct user_pt_regs *regs) {

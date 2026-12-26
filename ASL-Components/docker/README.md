@@ -45,7 +45,28 @@ docker compose -p ng-local-demo -f compose.yaml down --timeout 5
 
 预期响应正文为 `NG-BUSYBOX-READ-OK`。端口仅监听本机回环。由 NG 接收连接并把已连接的流交给 BusyBox httpd，受限任务仍然不能自行联网。该模式不具备独立的容器网络或对不可信代码的强隔离。
 
-## Compose 运行 Java Web
+## Compose 多容器和网桥
+
+在 ASL 的 Compose 入口选择 [bridge.yaml](qa-assets/container/bridge.yaml)。独立组件调用 Docker Compose 的 config，NG 的 [GuestBridge](../../ASL-Runtime-NG/runtime/android/dev/asl/ng/runtime/GuestBridge.kt) 读取标准化配置，编排项目地址、同网服务名、TCP 转发和卷。Docker 按转换后的配置创建容器，NG 监督器固定卷目录并执行路由检查。ASL 展示发布范围和卷路径。
+
+- 支持短写和长写 ports，固定宿主 TCP 端口 1024 至 65535。省略 IP 也仅绑定 IPv4 回环。单服务最多 16 个端口，不能重复发布同一个目标端口。expose 用于内部服务，要求端口至少 1024。
+- 每个项目按服务名生成独立的 127/8 地址。只有共享网络且显式声明端口的服务进入对端表，每个服务最多 64 条。通过客体 /etc/hosts 提供名称。当前只支持单实例和静态地址表，不支持独立网卡、网桥广播、动态 DNS、IPAM、UDP、IPv6 或外部网络。不要对不可信任务使用。宿主本机仍可能访问对应回环地址。
+- 兼容范围是经 ASL 导入的 Compose 项目。直接在终端将原文件交给未适配的 CLI 不经过此转换。实际使用 host 网络承载，docker port 和 docker network 不显示 NG 的映射和虚拟网桥。
+- 一个容器最多 16 个本地命名卷，使用互不嵌套的绝对路径。支持默认复制和显式 nocopy。拒绝只读卷、宿主绑定、自定义卷驱动、外部卷和子路径。Docker down 保留数据，down -v 删除项目卷。
+
+### 复建验收镜像
+
+在 ARM64 Linux 编译环境中使用 SQLite 3.46.1，然后在具备 javac 的构建机执行 Python 打包。将 database、libsqlite3.so.0 与原有 JRE 材料放在同一目录。两服务共享镜像，分别以 Java 和 SQLite TCP 适配器为入口，不共享进程或数据库文件。
+
+```sh
+gcc -O2 -Wall -Werror ASL-Components/docker/qa/database.c -l:libsqlite3.so.0 -o "$D/database"
+cp -L /usr/lib/aarch64-linux-gnu/libsqlite3.so.0 "$D/libsqlite3.so.0"
+python3 ASL-Components/docker/java-smoke.py --bridge "$D" "$D/openjdk21-arm64.deb" "$D/ubuntu.tar.gz" "$D/bridge.tar"
+```
+
+将配套 ng-oci 和 ng-accept.so 部署至独立测试空间。按下节方式放置 /tmp/bridge.tar 并使用 bridge 验收用例。完整日志分别命名为 bridge-ubuntu.log、bridge-debian.log、bridge-fedora.log，执行 `python ASL-Components/docker/verify.py 日志目录 bridge`。检查两个端口、容器替换、数据回读、网络分离和卷回收。
+
+## 早期单卷示例 · Compose 运行 Java Web
 
 [示例配置](qa-assets/container/web.yaml)使用原版 OpenJDK 21 和 [HTTP 服务](qa/VolumeWeb.java)。在仓库根目录重建 ng-oci 后，用 ARM64 Linux 编译器构建 NG 的动态链接适配库。镜像构建机需要 JDK 17 以上的 javac。
 

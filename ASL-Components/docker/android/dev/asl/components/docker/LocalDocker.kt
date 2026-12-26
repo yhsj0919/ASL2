@@ -85,23 +85,31 @@ class LocalDocker(private val space: LinuxSpace) {
         val keys = services.keys().asSequence().sorted().toList()
         if (keys.isEmpty()) throw IOException("没有可启动的服务")
         val access = mutableListOf<String>()
+        val bridge = dev.asl.ng.runtime.GuestBridge.translate(config,name,access)
         val images = keys.map { key ->
             val service = services.getJSONObject(key)
             if (service.has("build") || service.optBoolean("privileged") || service.has("devices") ||
                 service.has("cap_add") || service.has("volumes_from") ||
                 service.has("secrets") || service.has("configs") || service.has("ports"))
-                throw IOException("仅支持本地镜像和 NG 本机端口注解，不支持构建、提权或宿主挂载")
+                throw IOException("仅支持本地镜像和本机 TCP 发布，不支持构建、提权或宿主挂载")
             service.optJSONArray("volumes")?.let { mounts ->
-                val mount = mounts.optJSONObject(0)
-                val src = mount?.optString("source").orEmpty()
-                val spec = config.optJSONObject("volumes")?.optJSONObject(src)
-                if (mounts.length() != 1 || mount == null || spec == null ||
-                    mount.optString("type") != "volume" || mount.optString("target") != "/data" ||
-                    mount.optBoolean("read_only") || mount.optJSONObject("volume")?.optBoolean("nocopy") != true ||
-                    spec.optBoolean("external") || spec.has("driver_opts") || spec.optString("driver", "local") != "local" ||
-                    spec.optString("name") != "${name}_$src" || service.optString("runtime") != "ng")
-                    throw IOException("只支持项目自有的本地读写卷，挂到 /data 并开启 nocopy")
-                access.add("$key  ·  $src → /data（持久读写）")
+                if (mounts.length() > 16) throw IOException("最多支持 16 个卷")
+                val targets = mutableSetOf<String>()
+                for (i in 0 until mounts.length()) {
+                    val mount = mounts.optJSONObject(i)
+                    val target = mount?.optString("target").orEmpty()
+                    val src = mount?.optString("source").orEmpty()
+                    val spec = config.optJSONObject("volumes")?.optJSONObject(src)
+                    if (mount == null || spec == null ||
+                        mount.optString("type") != "volume" || !target.matches(Regex("(/[A-Za-z0-9_-][A-Za-z0-9_.-]*)+")) ||
+                        target.length >= 128 || targets.any { it == target || it.startsWith("$target/") || target.startsWith("$it/") } ||
+                        mount.optBoolean("read_only") || mount.optJSONObject("volume")?.has("subpath") == true ||
+                        spec.optBoolean("external") || spec.has("driver_opts") || spec.optString("driver", "local") != "local" ||
+                        spec.optString("name") != "${name}_$src" || service.optString("runtime") != "ng")
+                        throw IOException("仅支持独立目录的项目本地命名卷，请勿指定子路径")
+                    targets.add(target)
+                    access.add("$key  ·  $src → $target（持久读写）")
+                }
             }
             val annotations = service.optJSONObject("annotations")
             annotations?.optString("dev.asl.ng.publish")?.takeIf { it.isNotEmpty() }?.let {
@@ -115,7 +123,8 @@ class LocalDocker(private val space: LinuxSpace) {
             val normalized = if (':' !in ref.substringAfterLast('/')) ref + ":latest" else ref
             normalized !in snapshot.images && ref !in snapshot.images
         }
-        return Project(name, keys, images, missing, yaml, access)
+        val normalized = if (bridge) config.toString().replace("$", "$").toByteArray() else yaml
+        return Project(name, keys, images, missing, normalized, access)
     }
 
     suspend fun apply(snapshot: Snapshot, project: Project, down: Boolean, graceSeconds: Int = 5) {

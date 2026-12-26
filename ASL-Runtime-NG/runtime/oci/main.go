@@ -94,7 +94,8 @@ type config struct {
 }
 type job struct {
 	Network                      uint64
-	Volume                       string
+	Plan                         string
+	Writable                     bool
 	Port                         uint16
 	Dir, Bundle, ID, Root, Entry string
 	Process                      process
@@ -244,25 +245,61 @@ func (o options) inspect() (*job, error) {
 		}
 		network |= 1 << 32
 	}
-	var volume string
+	var plan strings.Builder
+	var volumes int
+	if routes, ok := s.Annotations["dev.asl.ng.routes"]; ok {
+		if port != 0 || uint32(network) != 0 {
+			return nil, errors.New("conflicting network profiles")
+		}
+		for _, line := range strings.Split(routes, ";") {
+			if strings.ContainsAny(line, "\r\n\x00") {
+				return nil, errors.New("invalid route")
+			}
+			switch {
+			case strings.HasPrefix(line, "B "):
+				network |= 1 << 34
+			case strings.HasPrefix(line, "P "):
+				network |= 1 << 33
+			default:
+				return nil, errors.New("invalid bridge route")
+			}
+			plan.WriteString(line + "\n")
+		}
+		if dynamic && network&(1<<34) != 0 {
+			p.Args = append([]string{p.Args[0], "--preload", "/run/ng-accept.so"}, p.Args[1:]...)
+		}
+	}
 	engine, _, _ := strings.Cut(root, "/vfs/dir/")
 	for _, m := range s.Mounts {
-		if m.Destination != "/data" {
+		if m.Type != "bind" && m.Type != "none" {
 			continue
 		}
-		if volume != "" || m.Type != "bind" || filepath.Clean(m.Source) != m.Source ||
+		if m.Destination == "/etc/hosts" || m.Destination == "/etc/hostname" || m.Destination == "/etc/resolv.conf" {
+			continue
+		}
+		if m.Type != "bind" || filepath.Clean(m.Source) != m.Source ||
 			filepath.Dir(filepath.Dir(m.Source)) != filepath.Join(engine, "volumes") ||
-			filepath.Base(m.Source) != "_data" {
-			return nil, errors.New("expected a local Docker volume at /data")
+			filepath.Base(m.Source) != "_data" || !filepath.IsAbs(m.Destination) ||
+			filepath.Clean(m.Destination) != m.Destination || m.Destination == "/" ||
+			strings.ContainsAny(m.Source+m.Destination, " \t\r\n\x00") || len(m.Destination) >= 128 || volumes >= 16 {
+			return nil, errors.New("expected local named volumes at distinct absolute paths")
 		}
 		for _, flag := range m.Options {
 			if flag == "ro" || flag == "rro" {
 				return nil, errors.New("read-only volume unsupported")
 			}
 		}
-		volume = m.Source
+		volumes++
+		plan.WriteString("V " + m.Destination + " " + m.Source + "\n")
 	}
-	return &job{Network: network, Volume: volume, Port: uint16(port), Dir: o.path(), Bundle: o.bundle, ID: o.id, Root: root, Entry: name, Process: p}, nil
+	var manifest string
+	if plan.Len() > 0 {
+		manifest = "NG2\n" + plan.String()
+	}
+	if len(manifest) >= 16384 {
+		return nil, errors.New("NG job manifest too large")
+	}
+	return &job{Network: network, Plan: manifest, Writable: volumes != 0, Port: uint16(port), Dir: o.path(), Bundle: o.bundle, ID: o.id, Root: root, Entry: name, Process: p}, nil
 }
 
 func born(pid int) string {
@@ -351,7 +388,7 @@ func (o options) create() error {
 }
 
 // profile adds a real, inherited kernel filter on the exec thread. There
-// are no socket, IPC, mount, namespace, fork, ptrace or signal-send calls.
+// are no mount, namespace, fork, ptrace or signal-send calls.
 // The caller has only the shim's stdin, stdout and stderr after exec.
 func profile(port uint16, volume bool, network uint64) error {
 	runtime.LockOSThread()
@@ -394,10 +431,13 @@ func profile(port uint16, volume bool, network uint64) error {
 	if network != 0 {
 		calls := []uint32{syscall.SYS_GETSOCKNAME, syscall.SYS_GETPEERNAME, syscall.SYS_GETSOCKOPT, syscall.SYS_SETSOCKOPT,
 			syscall.SYS_SHUTDOWN, syscall.SYS_RECVFROM, syscall.SYS_RECVMSG, syscall.SYS_DUP, syscall.SYS_DUP3}
-		if uint32(network) != 0 {
+		if uint32(network) != 0 || network&(1<<34) != 0 {
 			calls = append(calls, syscall.SYS_BIND, syscall.SYS_LISTEN, syscall.SYS_ACCEPT4)
 		}
-		if network>>32 != 0 {
+		if network&(1<<33) != 0 {
+			calls = append(calls, syscall.SYS_CONNECT)
+		}
+		if network&(1<<32) != 0 {
 			calls = append(calls, syscall.SYS_CONNECT, syscall.SYS_SENDTO, syscall.SYS_SENDMSG, syscall.SYS_SENDMMSG)
 		}
 		for _, nr := range calls {
@@ -424,7 +464,7 @@ func profile(port uint16, volume bool, network uint64) error {
 			syscall.SockFilter{Code: ret, K: permit})
 	}
 	if volume {
-		for _, nr := range []uint32{syscall.SYS_UNLINKAT, syscall.SYS_MKDIRAT, syscall.SYS_RENAMEAT, 276, syscall.SYS_FSYNC, syscall.SYS_FDATASYNC} {
+		for _, nr := range []uint32{syscall.SYS_PWRITE64, syscall.SYS_FTRUNCATE, syscall.SYS_UNLINKAT, syscall.SYS_MKDIRAT, syscall.SYS_RENAMEAT, 276, syscall.SYS_FSYNC, syscall.SYS_FDATASYNC} {
 			filters = append(filters, syscall.SockFilter{Code: equal, K: nr, Jf: 1}, syscall.SockFilter{Code: ret, K: permit})
 		}
 	}
@@ -491,8 +531,8 @@ func (j *job) bindGuest() error {
 		return err
 	}
 	var volume *byte
-	if j.Volume != "" {
-		volume, err = syscall.BytePtrFromString(j.Volume)
+	if j.Plan != "" {
+		volume, err = syscall.BytePtrFromString(j.Plan)
 		if err != nil {
 			return err
 		}
@@ -584,7 +624,7 @@ func serve(dir string) error {
 	if e := j.bindGuest(); e != nil {
 		return e
 	}
-	if e := profile(j.Port, j.Volume != "", j.Network); e != nil {
+	if e := profile(j.Port, j.Writable, j.Network); e != nil {
 		return e
 	}
 	return syscall.Exec(j.Entry, j.Process.Args, j.Process.Env)
@@ -630,7 +670,7 @@ func initJob(dir string) error {
 	if e = write(filepath.Join(dir, "started"), []byte("1")); e != nil {
 		return e
 	}
-	if e = profile(j.Port, j.Volume != "", j.Network); e != nil {
+	if e = profile(j.Port, j.Writable, j.Network); e != nil {
 		return fmt.Errorf("install offline profile: %w", e)
 	}
 	e = syscall.Exec(j.Entry, j.Process.Args, j.Process.Env)

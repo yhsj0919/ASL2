@@ -110,6 +110,24 @@ def verify_web(folder, distro, local_only):
         print(distro, "outbound HTTP OK")
 
 
+def verify_bridge(folder, distro):
+    raw = (folder / f"bridge-{distro}.log").read_bytes()
+    text = raw.decode("utf-16" if raw.startswith(b"\xff\xfe") else "utf-8-sig")
+    require("TRIAL_ERROR" not in text and f"END {distro} bridge code=0" in text, distro + " final state")
+    for key in ("web", "db"):
+        ids = re.findall(rf"NGDockerQA: ps -q {key} ([0-9a-f]{{64}})\b", text)
+        require(len(ids) == len(set(ids)) == 3, distro + " " + key + " replacement")
+    for marker in ("BRIDGE_RECREATE_OK", "BRIDGE_SPLIT_OK", "SQLite 3.46.1 listening"):
+        require(marker in text, distro + " " + marker)
+    require(text.count("BRIDGE_PORTS_OK") == 2, distro + " both ports")
+    events = re.findall(r"BRIDGE_VOLUMES (asl-[0-9a-f]{16}) ([03])\b", text)
+    require(len(events) == 5, distro + " volume checkpoints")
+    project, other = events[0][0], events[3][0]
+    require(project != other and events == [(project, "3"), (project, "3"), (project, "0"),
+                                            (other, "3"), (other, "0")], distro + " volume lifecycle")
+    print(distro, "two TCP ports, SQLite, three volumes, replacement, split and cleanup OK")
+
+
 if __name__ == "__main__":
     cli = argparse.ArgumentParser()
     cli.add_argument("logs", type=Path)
@@ -118,7 +136,9 @@ if __name__ == "__main__":
     cli.add_argument("--distro", choices=["ubuntu", "debian", "fedora"])
     args = cli.parse_args()
     for distro in ([args.distro] if args.distro else ["ubuntu", "debian", "fedora"]):
-        if args.tag in ("web", "web-local"):
+        if args.tag == "bridge":
+            verify_bridge(args.logs, distro)
+        elif args.tag in ("web", "web-local"):
             verify_web(args.logs, distro, args.tag == "web-local")
         else:
             verify(args.logs, distro, args.tag, args.engine_tag or args.tag)

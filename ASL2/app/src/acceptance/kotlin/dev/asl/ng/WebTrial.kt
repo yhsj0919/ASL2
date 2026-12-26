@@ -9,8 +9,8 @@ import java.net.InetAddress
 import java.util.UUID
 
 internal object WebTrial {
-    private fun request(path: String, content: String? = null): String {
-        Socket("127.0.0.1", 18763).use { socket ->
+    private fun request(path: String, content: String? = null, port: Int = 18763): String {
+        Socket("127.0.0.1", port).use { socket ->
             socket.soTimeout = 9000
             val method = if (content == null) "GET" else "PUT"
             val query = "$method /$path HTTP/1.0\r\nHost: localhost\r\nConnection: close\r\n" +
@@ -22,9 +22,9 @@ internal object WebTrial {
         }
     }
 
-    fun run(space: LinuxSpace, template: String) = ServerSocket(0, 1, InetAddress.getByName("127.0.0.1")).use { server ->
+    fun run(space: LinuxSpace, template: String, name: String? = null, isolated: Boolean = false) = ServerSocket(0, 1, InetAddress.getByName("127.0.0.1")).use { server ->
         val yaml = template.replace("QA_CALLBACK_PORT: \"0\"", "QA_CALLBACK_PORT: \"${server.localPort}\"")
-        val project = "qa" + UUID.randomUUID().toString().replace("-", "")
+        val project = name ?: "qa" + UUID.randomUUID().toString().replace("-", "")
         fun compose(action: String): String {
             val script = """
                 set -eu
@@ -39,6 +39,19 @@ internal object WebTrial {
                 Log.i("NGDockerQA", "$action ${output.takeLast(1800)}")
                 check(it.await().succeeded())
                 return output.trim()
+            }
+        }
+        fun checkVolumes(expected: Boolean) {
+            check(project.matches(Regex("asl-[0-9a-f]{16}")))
+            val script = listOf("/usr/bin/bash", "-c",
+                "cd / && HOME=/root timeout 6 /usr/local/bin/docker -H unix:///run/docker.sock volume ls -q --filter label=com.docker.compose.project=$project")
+            space.startCommand(script,mapOf("LC_ALL" to "C")).use {
+                it.input().close()
+                val names = it.output().bufferedReader().readLines().filter { row -> row.isNotBlank() }.toSet()
+                check(it.await().succeeded()) { "volume ls failed $names" }
+                val expectedNames = if (expected) setOf("${project}_sql","${project}_records","${project}_audit") else emptySet()
+                check(names == expectedNames) { "unexpected volumes $names" }
+                Log.i("NGDockerQA","BRIDGE_VOLUMES $project ${names.size}")
             }
         }
         fun start(): Pair<String, String> {
@@ -60,8 +73,8 @@ internal object WebTrial {
         }
         try {
             val first = start()
-            val outbound = runCatching { request("outbound") }
-            outbound.onSuccess { Log.i("NGDockerQA", "WEB_OUTBOUND $it") }
+            val outbound = if (name == null) runCatching { request("outbound") } else null
+            outbound?.onSuccess { Log.i("NGDockerQA", "WEB_OUTBOUND $it") }
             kotlinx.coroutines.runBlocking {
                 val api = LocalDocker(space)
                 val sample = api.usage(api.inspect())[first.first]
@@ -69,6 +82,27 @@ internal object WebTrial {
                 check(sample != null && sample.threads > 0 && sample.rssKiB > 0 && sample.cpuMillis > 0)
             }
             val value = UUID.randomUUID().toString()
+            if (name != null) {
+                fun dbId() = compose("ps -q db").also { check(it.matches(Regex("[0-9a-f]{64}"))) }
+                check(request("health", port = 18764) == first.second)
+                Log.i("NGDockerQA","BRIDGE_PORTS_OK")
+                checkVolumes(true)
+                val before = dbId()
+                if (isolated) {
+                    check(request("isolation") == "name absent, IP denied")
+                    Log.i("NGDockerQA","BRIDGE_SPLIT_OK")
+                } else {
+                    check(request("database", value) == value)
+                    compose("logs --tail 8 db")
+                    compose("down --timeout 3")
+                    checkVolumes(true)
+                    val after = start()
+                    check(first.first != after.first && first.second != after.second && dbId() != before)
+                    check(request("database") == "$value|web-$value|audit-$value")
+                    Log.i("NGDockerQA","BRIDGE_RECREATE_OK")
+                }
+                return@use
+            }
             check(request("record", value) == "saved")
             compose("down --timeout 3")
             val second = start()
@@ -84,13 +118,16 @@ internal object WebTrial {
             check(request("callback") == nonce)
             listener.get()
             Log.i("NGDockerQA", "WEB_CALLBACK_OK")
-            outbound.getOrThrow()
+            outbound?.getOrThrow()
         } finally {
             try {
                 Thread.sleep(1000)
                 compose("ps -a")
                 compose("logs --tail 30")
-            } finally { compose("down --timeout 3 -v") }
+            } finally {
+                compose("down --timeout 3 -v")
+                if (name != null) checkVolumes(false)
+            }
         }
     }
 }

@@ -87,11 +87,61 @@ static void ng_go_peer(pid_t tid,struct ng_name_call *call,long result) {
 
 /* NG's voluntary, one-way restriction for a new guest executable.
  * Pin the root before exec. Publish it only on PTRACE_EVENT_EXEC. */
+static int ng_job_plan(struct ng_guest_mount *view,int fs,const char *root,char *plan) {
+    const char *split=strstr(root,"/vfs/dir/");
+    if(!split) return -1;
+    struct ng_bridge *b=calloc(1,sizeof(*b));
+    if(!b) return -1;
+    view->bridge=b;
+    b->refs=1;
+    int legacy=strncmp(plan,"NG2\n",4)!=0;
+    char *save=NULL;
+    for(char *line=strtok_r(plan+(legacy?0:4),"\n",&save);line;line=strtok_r(NULL,"\n",&save)) {
+        unsigned ip,dest,g,h;
+        char name[64],tail;
+        if(!legacy && sscanf(line,"B %u %u %u%c",&ip,&g,&h,&tail)==3) {
+            if(b->nbind>=16 || ip>>24!=127 || g<1 || g>65535 || h<1024 || h>65535) return -1;
+            unsigned i=b->nbind++;
+            b->binds[i].ip=ip;b->binds[i].guest=g;b->binds[i].host=h;
+        } else if(!legacy && sscanf(line,"P %u %u %u %u %63[a-zA-Z0-9_.-]%c",&ip,&g,&dest,&h,name,&tail)==5) {
+            if(b->npeers>=64 || ip>>24!=127 || dest>>24!=127 || g<1 || g>65535 || h<1024 || h>65535) return -1;
+            unsigned i=b->npeers++;
+            b->peers[i].ip=ip;b->peers[i].guest=g;b->peers[i].dest=dest;b->peers[i].host=h;
+            size_t n=strlen(b->hosts);
+            if(snprintf(b->hosts+n,sizeof(b->hosts)-n,"127.%u.%u.%u %s\n",(ip>>16)&255,(ip>>8)&255,ip&255,name)>=(int)(sizeof(b->hosts)-n)) return -1;
+        } else {
+            char *target="/data",*volume=line;
+            if(!legacy) {
+                if(strncmp(line,"V /",3)) return -1;
+                target=line+2;volume=strchr(target,' ');
+                if(!volume) return -1;
+                *volume++=0;
+            }
+            size_t n=strlen(target);
+            if(b->nvol>=16 || n<2 || n>=128 || target[n-1]=='/' || strstr(target,"//") ||
+               strstr(target,"/.") || strncmp(volume,root,split-root) ||
+               strncmp(volume+(split-root),"/volumes/",9)) return -1;
+            for(unsigned i=0;i<b->nvol;i++) {
+                const char *old=b->volumes[i].target;
+                size_t m=strlen(old),k=m<n?m:n;
+                if(!strncmp(old,target,k) && (m==n || old[k]=='/' || target[k]=='/')) return -1;
+            }
+            const char *id=volume+(split-root)+9;
+            size_t len=strspn(id,"abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789_.-");
+            if(!len || len>255 || !isalnum((unsigned char)*id) || strcmp(id+len,"/_data")) return -1;
+            int fd=ng_dir_beneath(fs,volume);
+            if(fd<0) return -1;
+            strcpy(b->volumes[b->nvol].target,target);
+            b->volumes[b->nvol++].fd=fd;
+        }
+    }
+    return 0;
+}
 static int ng_job_prepare(pid_t tid,const __u64 *args) {
     struct ng_go_task *t=ng_go_task_of(tid);
     if(!t || !ng_mount_enabled || !ng_peer_view || t->mounts.anchor || t->euid ||
        !args[2] || !args[3] || args[2]>=UINT_MAX || args[3]>=UINT_MAX ||
-       (args[4]>>33) || ((unsigned)args[4] &&
+       (args[4]>>35) || ((unsigned)args[4] &&
         ((unsigned short)args[4]<1024 || (unsigned short)(args[4]>>16)<1024))) {
         errno=EPERM;return -1;
     }
@@ -102,19 +152,10 @@ static int ng_job_prepare(pid_t tid,const __u64 *args) {
     if(fs<0) return -1;
     int anchor=ng_dir_beneath(fs,root);
     if(anchor>=0 && args[5]) {
-        char volume[PATH_MAX];
-        const char *split=strstr(root,"/vfs/dir/");
-        int fd=-1;
-        if(split && !ng_string(tid,args[5],volume,sizeof(volume)) &&
-           !strncmp(root,volume,split-root) &&
-           !strncmp(volume+(split-root),"/volumes/",9)) {
-            const char *name=volume+(split-root)+9;
-            size_t len=strspn(name,"abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789_.-");
-            if(len && len<=255 && isalnum((unsigned char)*name) && !strcmp(name+len,"/_data"))
-                fd=ng_dir_beneath(fs,volume);
+        char plan[16384];
+        if(ng_string(tid,args[5],plan,sizeof(plan)) || ng_job_plan(&t->mounts,fs,root,plan)) {
+            ng_mount_release(&t->mounts);close(anchor);close(fs);errno=EACCES;return -1;
         }
-        if(fd<0) {close(anchor);close(fs);errno=EACCES;return -1;}
-        t->mounts.volume=fd+1;
     }
     ng_finish(fs,anchor);
     if(anchor<0) return -1;
@@ -123,7 +164,7 @@ static int ng_job_prepare(pid_t tid,const __u64 *args) {
     t->euid=args[2]; t->egid=args[3];
     t->loopback_port=args[4];
     t->published_port=args[4]>>16;
-    t->outbound=args[4]>>32;
+    t->outbound=(args[4]>>32)&1;
     t->mounts.anchor=anchor+1;
     return 0;
 }
@@ -456,13 +497,25 @@ static int ng_go_events(pid_t root,int *status,int *done,int draining) {
                     if(regs.regs[2]==sizeof(dest) &&
                        ng_guest_copy(tid,&dest,regs.regs[1],sizeof(dest),0)==sizeof(dest) &&
                        dest.sin_family==AF_INET) {
-                        if(regs.regs[8]==SYS_connect && current->outbound) break;
-                        if(regs.regs[8]==SYS_bind && current->published_port &&
-                           ntohs(dest.sin_port)==current->loopback_port &&
-                           (dest.sin_addr.s_addr==htonl(INADDR_LOOPBACK) || !dest.sin_addr.s_addr)) {
+                        struct ng_bridge *b=current->mounts.bridge;
+                        unsigned ip=ntohl(dest.sin_addr.s_addr),port=ntohs(dest.sin_port),to=INADDR_LOOPBACK,h=0;
+                        if(regs.regs[8]==SYS_connect) {
+                            if(b) for(unsigned i=0;i<b->npeers;i++) {
+                                if(b->peers[i].ip==ip && b->peers[i].guest==port) {
+                                    to=b->peers[i].dest;h=b->peers[i].host;break;
+                                }
+                            }
+                            if(!h && current->outbound && (ip>>24!=127 || ip==INADDR_LOOPBACK)) break;
+                        } else if(!ip || ip==INADDR_LOOPBACK) {
+                            if(port==current->loopback_port) h=current->published_port;
+                            if(b) for(unsigned i=0;i<b->nbind;i++) if(b->binds[i].guest==port) {
+                                to=b->binds[i].ip;h=b->binds[i].host;break;
+                            }
+                        }
+                        if(h) {
                             uintptr_t addr=(regs.sp-256)&~(uintptr_t)15;
-                            dest.sin_addr.s_addr=htonl(INADDR_LOOPBACK);
-                            dest.sin_port=htons(current->published_port);
+                            dest.sin_addr.s_addr=htonl(to);
+                            dest.sin_port=htons(h);
                             if(regs.sp>256 && ng_guest_copy(tid,&dest,addr,sizeof(dest),1)==sizeof(dest)) {
                                 regs.regs[1]=addr;changed=1;break;
                             }

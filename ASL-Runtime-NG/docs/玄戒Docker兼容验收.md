@@ -2,6 +2,42 @@
 
 2026-12-27，玄戒 M367FC，Android 17 / SDK 37，ARM64。机上只使用独立包 `dev.asl.ng.acceptance` 的 Ubuntu 26.04 测试空间 51、Debian 13 与 Fedora 43 测试空间。未修改旧 ASL 或正式环境，不要求 Android root。三个系统复用同一套上游二进制和同一批离线镜像。
 
+## 第三轮 · Compose 网桥和多卷
+
+[验收配置](../../ASL-Components/docker/qa-assets/container/bridge.yaml)包含两个服务。两者使用同一份 ARM64 镜像，分别启动 OpenJDK 21 HttpServer 和链接 SQLite 3.46.1 的 [TCP 适配器](../../ASL-Components/docker/qa/database.c)。数据库端执行建表、SQL 写入和查询。Java 不直接打开数据库文件。该测试覆盖 SQLite 单进程服务，不推断 PostgreSQL、MySQL 或通用数据库镜像兼容性。
+
+| 验收点 | 通过条件 |
+| --- | --- |
+| 标准 ports | 短写 18763 → 18080、长写 18764 → 18081，两次安卓 HTTP 请求返回同一 JVM 标识 |
+| 同网通信 | web 通过 db:19442 写入随机 UUID 并从 SQLite 查回 |
+| 同容器多卷 | Web 写 /data/record、/audit/record，内容使用不同前缀。跨卷原子改名必须失败 |
+| 默认复制 | audit:/audit 使用默认卷复制。NG 补齐 llistxattr 的客体路径查询，避免 Docker 复制安卓标签和内部元数据 |
+| 重建 | down 保留三个命名卷，再 up。两个容器 ID 与 JVM 标识改变，三个值全部匹配 |
+| 分网 | web 改接 frontend，db 保持 backend。名称不再解析，已知目标地址的 TCP 连接返回权限拒绝 |
+| 回收 | 按项目标签执行 docker volume ls，验证保留和清理。验收只对随机项目执行 down -v |
+
+### 玄戒独立包实测
+
+2026-12-27，使用最终同一版 NG、ng-oci 和 Compose 项目。表内为前后两次容器 ID 的前八位。卷数分别在初次启动、down 保留卷之后和最终 down -v 之后直接从 Docker API 查询。
+
+| 发行版 | Web 重建 | 数据库重建 | 卷数 | 双端口、同网读写、分网拒绝 |
+| --- | --- | --- | --- | --- |
+| Ubuntu 26.04 | 2595e4ff → 07e46c29 | 8683d627 → d1452f03 | 3 → 3 → 0 | 通过 |
+| Debian 13 | 3a7ab1da → b9cb0049 | 5507b7ff → 85a0b7df | 3 → 3 → 0 | 通过 |
+| Fedora 43 | 3f0ed796 → b3ac06d1 | b467ca97 → c00f254a | 3 → 3 → 0 | 通过 |
+
+另起的分网对照项目也分别确认三个卷创建后全部清理。Debian 第一轮日志缺少移除卷进度行，最终版本改为直接查询项目卷名并校验集合。三发行版均以独立包自动调用项目预览和 Compose 命令，未手动操作系统文件选择器。
+
+最终 bridge 日志核验三套系统全部通过。额外使用同一 NG 版本在 Ubuntu 回归第二轮单服务配置，公网 HTTP/1.1 200、安卓回连、单卷重建读回、主进程采样均通过。Release 离线构建通过，未安装到正式环境。
+
+### 实现和适用范围
+
+ASL 的导入入口先调用 Compose config，NG 从标准化配置生成项目路由和客体 hosts 视图。实际由 Docker Compose 执行 up、ps、logs、down。NG 在启动前按目标目录固定卷的文件描述符，线程复用同一份引用表，最后一个引用退出后回收。网络通过 IPv4 回环承载，监督器按服务的网络交集检查 TCP 连接，并执行监听端口映射。
+
+使用该入口时不需要手写 NG 端口注解。适用范围为单实例、固定 TCP 端口、本地命名卷。每个服务至多 16 个监听端口、64 条对端路由和 16 个互不嵌套的卷。未接入原生 Linux 二层网桥、veth、外部网络、UDP、IPv6、动态地址池、Docker 内置 DNS 或独立网络命名空间。直接执行原始 YAML 的 CLI 不会经过 ASL 导入转换。服务地址在宿主回环上，宿主其他进程可能直接访问，不能视为安全隔离。
+
+复建步骤见 [Docker 组件说明](../../ASL-Components/docker/README.md)。验收镜像 SHA-256 为 `91e4fbcbf1ee8c34058d7b7959ae8073ef37239851b527f3a5d568b62c541367`，ng-oci 为 `733b296487af15af3629d1c2ba3982846f1326e50cef8ef007783f541fe8c9eb`。只提交源码和构建说明。
+
 ## 第二轮 · Java Web、命名卷和资源监控
 
 独立包运行 [Compose 配置](../../ASL-Components/docker/qa-assets/container/web.yaml)，以 UID/GID 1000 在只读根上启动 OpenJDK 21 内置 HttpServer。安卓端通过 127.0.0.1:18763 写入随机 UUID，客体请求监听 18080。服务在 /data 创建临时文件并原子替换记录。先 down 保留卷，再 up 验证新容器 ID、新 JVM 启动标识和原始记录。Java 主动连回安卓随机端口读回另一组随机值。最后 down -v，仅清理该随机项目。

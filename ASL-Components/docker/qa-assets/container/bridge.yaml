@@ -1,0 +1,36 @@
+x-common: &common
+  image: localhost/asl-ng-bridge:1
+  pull_policy: never
+  runtime: ng
+  ipc: none
+  read_only: true
+  user: "1000:1000"
+  cap_drop: [ALL]
+  security_opt: ["no-new-privileges:true"]
+services:
+  db:
+    <<: *common
+    entrypoint: ["/sample/database"]
+    expose: ["19442"]
+    networks: [backend]
+    volumes:
+      - { type: volume, source: sql, target: /store, volume: { nocopy: true } }
+  web:
+    <<: *common
+    depends_on: [db]
+    networks: [backend]
+    ports:
+      - "127.0.0.1:18763:18080"
+      - { target: 18081, published: "18764", host_ip: "127.0.0.1", protocol: tcp }
+    environment:
+      QA_SECOND_PORT: "1"
+    volumes:
+      - { type: volume, source: records, target: /data, volume: { nocopy: true } }
+      - audit:/audit
+networks:
+  backend:
+    driver: bridge
+volumes:
+  sql: {}
+  records: {}
+  audit: {}

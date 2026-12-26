@@ -23,7 +23,7 @@ def put(out, name, data, mode=0o644):
     out.addfile(entry, io.BytesIO(data))
 
 
-def layer(path, package, system, web=False):
+def layer(path, package, system, web=False, bridge=None):
     if checksum(package) != SHA:
         raise ValueError("unexpected JRE")
     with tarfile.open(path, "w", format=tarfile.GNU_FORMAT) as out:
@@ -46,6 +46,11 @@ def layer(path, package, system, web=False):
                 put(out, dest + lib, src.extractfile(info).read(), 0o755)
         with tempfile.TemporaryDirectory(dir=path.parent) as tmp:
             if web:
+                if bridge:
+                    put(out, "sample/database", (bridge / "database").read_bytes(), 0o755)
+                    put(out, "lib/aarch64-linux-gnu/libsqlite3.so.0", (bridge / "libsqlite3.so.0").read_bytes(), 0o755)
+                    for folder in ("audit", "store"):
+                        put(out, folder + "/.keep", b"")
                 source = Path(__file__).with_name("qa") / "VolumeWeb.java"
                 subprocess.run(["javac", "-g:none", "--release", "17", "-d", tmp, source], check=True)
                 put(out, "sample/VolumeWeb.class", (Path(tmp) / "VolumeWeb.class").read_bytes())
@@ -60,10 +65,10 @@ def layer(path, package, system, web=False):
             put(out, "sample/NgCheck.class", source.with_suffix(".class").read_bytes())
 
 
-def build(deb, rootfs, output, *, web=False):
+def build(deb, rootfs, output, *, web=False, bridge=None):
     with tempfile.TemporaryDirectory(dir=output.parent) as tmp:
         payload = Path(tmp) / "layer.tar"
-        layer(payload, deb, rootfs, web)
+        layer(payload, deb, rootfs, web, bridge)
         metadata = {
             "architecture": "arm64", "os": "linux",
             "config": {"Entrypoint": ["/usr/lib/jvm/java-21-openjdk-arm64/bin/java"],
@@ -75,6 +80,8 @@ def build(deb, rootfs, output, *, web=False):
             metadata["config"]["Cmd"] = ["-Djava.net.preferIPv4Stack=true", "-cp", "/sample",
                                          "VolumeWeb", "/data", "18080"]
         tag = "localhost/asl-ng-web:1" if web else TAG
+        if bridge:
+            tag = "localhost/asl-ng-bridge:1"
         manifest = [{"Config": "config.json", "RepoTags": [tag], "Layers": ["layer.tar"]}]
         with tarfile.open(output, "x") as outer:
             put(outer, "manifest.json", json.dumps(manifest).encode())
@@ -87,5 +94,6 @@ def build(deb, rootfs, output, *, web=False):
 
 
 if __name__ == "__main__":
-    web = sys.argv[1:2] == ["--web"]
-    build(*(Path(p) for p in sys.argv[2 if web else 1:]), web=web)
+    bridge = Path(sys.argv[2]) if sys.argv[1:2] == ["--bridge"] else None
+    web = bool(bridge) or sys.argv[1:2] == ["--web"]
+    build(*(Path(p) for p in sys.argv[3 if bridge else 2 if web else 1:]), web=web, bridge=bridge)

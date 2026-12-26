@@ -21,6 +21,16 @@ public final class VolumeWeb {
         }
     }
 
+    private static String db(String value) throws IOException {
+        try (Socket socket = new Socket()) {
+            socket.connect(new InetSocketAddress("db", 19442), 3000);
+            socket.setSoTimeout(4000);
+            String command = value == null ? "R" + "0".repeat(36) : "W" + value;
+            socket.getOutputStream().write(command.getBytes(StandardCharsets.US_ASCII));
+            return new String(socket.getInputStream().readNBytes(36), StandardCharsets.US_ASCII);
+        }
+    }
+
     public static void main(String[] args) throws IOException {
         Path data = Path.of(args[0]);
         Path record = data.resolve("record");
@@ -29,6 +39,34 @@ public final class VolumeWeb {
             try (x) {
                 try {
                     switch (x.getRequestMethod() + " " + x.getRequestURI().getPath()) {
+                        case "GET /isolation" -> {
+                            try { db(null); reply(x, 409, "unexpected db access"); }
+                            catch (java.net.UnknownHostException expected) {
+                                try (var direct = new Socket()) {
+                                    direct.connect(new InetSocketAddress(System.getenv("QA_PRIVATE_IP"), 19442), 2000);
+                                    reply(x, 409, "unexpected IP access");
+                                } catch (java.net.SocketException denied) {
+                                    if (!denied.getMessage().contains("Permission denied")) throw denied;
+                                    reply(x, 200, "name absent, IP denied");
+                                }
+                            }
+                        }
+                        case "PUT /database" -> {
+                            String value = new String(x.getRequestBody().readNBytes(37), StandardCharsets.US_ASCII);
+                            if (!UUID.fromString(value).toString().equals(value)) throw new IOException("invalid key");
+                            String stored = db(value);
+                            if (!stored.equals(value)) throw new IOException("write did not commit");
+                            Files.writeString(Path.of("/audit/record"), "audit-" + value);
+                            Files.writeString(record, "web-" + value);
+                            try {
+                                Files.move(record, Path.of("/audit/unexpected"), StandardCopyOption.ATOMIC_MOVE);
+                                throw new IOException("cross-volume rename succeeded");
+                            } catch (java.nio.file.AtomicMoveNotSupportedException expected) {
+                                reply(x, 200, stored);
+                            }
+                        }
+                        case "GET /database" -> reply(x, 200, db(null) + "|" + Files.readString(record)
+                            + "|" + Files.readString(Path.of("/audit/record")));
                         case "GET /health" -> reply(x, 200, boot);
                         case "PUT /record" -> {
                             byte[] value = x.getRequestBody().readNBytes(257);
@@ -77,6 +115,11 @@ public final class VolumeWeb {
                 }
             }
         });
+        if (System.getenv("QA_SECOND_PORT") != null) {
+            var second = HttpServer.create(new InetSocketAddress("127.0.0.1", 18081), 4);
+            second.createContext("/health", x -> { try (x) { reply(x, 200, boot); } });
+            second.start();
+        }
         server.start();
         System.out.println("READY " + server.getAddress().getPort());
     }
