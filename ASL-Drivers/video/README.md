@@ -43,10 +43,11 @@ Ubuntu 26.04 验收空间没有安装 libavcodec，G2 自身也不提供 H.264 �
 
 ### 重建与独立验证
 
-客体库在已准备好 libdrm、libva、编译工具的 Ubuntu ARM64 中离线构建。以下命令从仓库根目录执行，输出目录由操作者指定。Android 侧在有 NDK 的 Windows 上执行 `ASL-Drivers/video/build-bridge.ps1`。打包仅使用独立验收变体。
+客体库在已准备好 libdrm、libva、编译工具的 Ubuntu ARM64 中离线构建。以下命令从仓库根目录执行，输出目录由操作者指定。Android 侧在有 NDK 的 Windows 上执行 `ASL-Drivers/video/build-bridge.ps1`。打包仅使用独立验收变体。 构建前先[准备 ARM64 链接输入](../toolchain/README.md)，避免精简 FFmpeg 在较早的 glibc 上无法加载。
 
 ```sh
 v="$PWD/ASL-Drivers/video"
+export ASL_ARM64_ABI_DIR="$PWD/ASL-Drivers/.stage/arm64-abi/target"
 a="$PWD/ASL-Runtime-NG/archive"
 src="$a/ASL/dependencies/runtime/codec/experiments/ffmpeg-asl-eof/source/ffmpeg-8.1.4.tar.xz"
 out="$PWD/avc-out"

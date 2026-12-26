@@ -11,6 +11,8 @@ mkdir -p "$out"
 out=$(realpath "$out")
 work=$(mktemp -d)
 trap 'rm -rf -- "$work"' EXIT
+source "$here/../toolchain/arm64-abi.sh"
+asl_target_libm "$work/target-libs"
 tar -xf "$source_tar" -C "$work" --strip-components=1
 cd "$work"
 # The distribution's normal FFmpeg stays first. In this optional H.264-only
@@ -31,6 +33,7 @@ make -j2 V=0 libavcodec/ng_h264_m2m.o
 make -j"${JOBS:-5}" V=0
 for lib in libavcodec.so.62 libavutil.so.60 libswresample.so.6; do
     binary=${lib%%.*}/$lib
+    asl_check_glibc "$binary"
     cp -L "$binary" "$out/$lib"
     readelf -d "$out/$lib" | grep -E 'SONAME|NEEDED'
     sha256sum "$out/$lib"

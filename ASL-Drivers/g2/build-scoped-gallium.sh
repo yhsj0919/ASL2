@@ -11,6 +11,8 @@ out=$(realpath "$out")
 gpu="$archive/ASL2/dependencies/gpu"
 work=$(mktemp -d)
 trap 'rm -rf -- "$work"' EXIT
+source "$repo/ASL-Drivers/toolchain/arm64-abi.sh"
+asl_target_libm "$work/target-libs"
 cd "$archive/inputs"
 sha256sum --check <<'DIGESTS'
 a517285df253e605b5f5cb3ed600c2b2d44540e32ce46aa118d244bec89b103d  mesa-26.3.2.tar.xz
@@ -44,6 +46,7 @@ meson setup build --prefix=/usr --libdir=lib/aarch64-linux-gnu --wrap-mode=nodow
 so=libgallium-26.3.2.so
 ninja -C build -j"${JOBS:-5}" "src/gallium/targets/dri/$so"
 strip --strip-unneeded -o "$out/$so" "build/src/gallium/targets/dri/$so"
+asl_check_glibc "$out/$so"
 for flag in ZINK_SYNC_CACHE LP_NUM_THREADS; do grep -aFq "$flag" "$out/$so"; done
 readelf -d "$out/$so" | grep -E 'SONAME|NEEDED'
 sha256sum "$out/$so"

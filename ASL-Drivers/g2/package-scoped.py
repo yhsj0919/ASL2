@@ -13,6 +13,23 @@ gallium = output / "libgallium-26.3.2.so"
 members = {"lib/libvulkan_g2.so": output / "libvulkan_g2_lazy.so",
            "lib/libgallium-26.3.2.so": gallium,
            "lib/libng-render.so.1": output / "libng-render.so.1"}
+if not os.environ.get("ASL_ARM64_ABI_DIR"):
+    raise SystemExit("请先运行 toolchain/prepare-arm64-abi.py 并设置 ASL_ARM64_ABI_DIR")
+abi = pathlib.Path(os.environ["ASL_ARM64_ABI_DIR"])
+notices = {}
+# LLVM's terminal dependencies must also work on Debian 13. Never ship the
+# link-time libm, the loader, or a second libc inside the shared component.
+for name, package, digest in (
+        ("libedit.so.2", "libedit2", "56c942f60e73457d043be43dea3513fdaf47c8933c9bd04e238c4f22e13c230a"),
+        ("libtinfo.so.6", "libtinfo6", "57cda9469aa613f8ab25b21af56867d5a01d19c0a91fda6965aa6501ea98cfcf")):
+    src = abi / name
+    notice = abi / f"{package}.copyright"
+    if src.is_symlink() or hashlib.sha256(src.read_bytes()).hexdigest() != digest:
+        raise RuntimeError(f"驱动依赖校验失败 {src}")
+    if notice.is_symlink() or not notice.is_file() or not notice.stat().st_size:
+        raise RuntimeError(f"缺少版权说明 {notice}")
+    members[f"lib/{name}"] = src
+    notices[f"share/doc/{package}/copyright"] = notice
 for src in members.values():
     with src.open("rb") as elf:
         header = elf.read(20)
@@ -37,7 +54,7 @@ with tempfile.TemporaryDirectory(dir=output) as tmp:
             if path in seen or path in ("lib/libng-render.so.1", "lib/dri/swrast_dri.so"):
                 raise RuntimeError(f"需要未组装的基础包，检测到重复组件 {path}")
             seen.add(path)
-            if path in members:
+            if path in members or path in notices:
                 continue
             dest.addfile(item, original.extractfile(item) if item.isfile() else None)
             if path == "lib/dri/zink_dri.so":
@@ -53,10 +70,10 @@ with tempfile.TemporaryDirectory(dir=output) as tmp:
                 dest.addfile(extra, original.extractfile(item))
         if not {"lib/libvulkan_g2.so", "lib/libgallium-26.3.2.so", "lib/dri/zink_dri.so"} <= seen:
             raise RuntimeError("输入包不是预期的 G2 与 Mesa 组合")
-        for path, src in members.items():
+        for path, src in (members | notices).items():
             info = tarfile.TarInfo(path)
             info.size = src.stat().st_size
-            info.mode = 0o755
+            info.mode = 0o644 if path in notices else 0o755
             with src.open("rb") as data:
                 dest.addfile(info, data)
     os.replace(candidate, bundle)

@@ -35,6 +35,17 @@ public final class Fusion {
         return space.guestPath(absolute);
     }
 
+    // A minimal GTK installation can have the theme and librsvg but no
+    // MIME index or loader cache. GTK aborts when even image-missing.svg
+    // cannot be read. Use the existing session component in that case.
+    private boolean needsSharedPixbuf(String gtkDirectory) throws IOException {
+        if (space.isUbuntu()) return true;
+        if (!inside(gtkDirectory + "/librsvg-2.so.2").isFile()
+                || !inside(gtkDirectory + "/libpng16.so.16").isFile()) return false;
+        return inside("/usr/share/mime/mime.cache").length() == 0
+                || inside(gtkDirectory + "/gdk-pixbuf-2.0/2.10.0/loaders.cache").length() == 0;
+    }
+
     // A local document may be opened by a sandboxed helper after exec. Only
     // seed metadata for its parent, never a handle or a directory listing.
     private String inputDirectory(List<String> args) {
@@ -349,10 +360,15 @@ public final class Fusion {
         if (pulseLibraries.isDirectory()) libs += ":" + pulseLibraries.getPath();
         File proxyLibraries = inside("/usr/lib/aarch64-linux-gnu/libproxy");
         if (proxyLibraries.isDirectory()) libs += ":" + proxyLibraries.getPath();
-        boolean hasGtk = inside("/usr/lib/aarch64-linux-gnu/libgtk-3.so.0").isFile()
-                || inside("/usr/lib64/libgtk-3.so.0").isFile()
-                || inside("/usr/lib/libgtk-3.so.0").isFile();
-        String gtk = hasGtk && space.isUbuntu() ? space.sharedGtkPixbuf().getPath() : null;
+        String gtkDirectory = null;
+        for (String directory : List.of("/usr/lib/aarch64-linux-gnu", "/usr/lib64", "/usr/lib")) {
+            if (inside(directory + "/libgtk-3.so.0").isFile()) {
+                gtkDirectory = directory;
+                break;
+            }
+        }
+        boolean hasGtk = gtkDirectory != null;
+        String gtk = hasGtk && needsSharedPixbuf(gtkDirectory) ? space.sharedGtkPixbuf().getPath() : null;
         if (!x11 && hasGtk) {
             prepareGtkSchemas(launcher, guestLibraries);
             if (gtk != null) libs = gtk + ":" + libs;
