@@ -1,0 +1,30 @@
+{
+  "1080p60": {
+    "width": 1920,
+    "height": 1080,
+    "fps": 60,
+    "duration": 40,
+    "sha": "63819fd5fc87477bd588cf753f8f4825dc5e730d7a23a5eb7f39c07f14568f64"
+  },
+  "4k60": {
+    "width": 3840,
+    "height": 2160,
+    "fps": 60,
+    "duration": 40,
+    "sha": "3156a7a784c7ba0b708f9c28c0480d9f81c3b66d8cfb4cc78af2171744699dfc"
+  },
+  "bframes60": {
+    "width": 1920,
+    "height": 1080,
+    "fps": 60,
+    "duration": 15,
+    "sha": "b767cdcd5d293dc60835456282a8ab88101e6a8ea6874563c53cfabc25cb2e17"
+  },
+  "720p30": {
+    "width": 1280,
+    "height": 720,
+    "fps": 30,
+    "duration": 15,
+    "sha": "3c4bc0cb048a1d18e9127d527294cf61f841d44e907843a95d34bb7bc1d18226"
+  }
+}

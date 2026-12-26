@@ -1,0 +1,35 @@
+--- a/src/gallium/drivers/zink/zink_screen.c
++++ b/src/gallium/drivers/zink/zink_screen.c
+@@ -724,4 +724,11 @@
+ }
+ 
++static bool
++is_mali_g2_panvk(struct zink_screen *screen)
++{
++   return zink_driverid(screen) == VK_DRIVER_ID_MESA_PANVK &&
++          !strncmp(screen->info.props.deviceName, "Mali-G2-", 8);
++}
++
+ static void
+ zink_init_screen_caps(struct zink_screen *screen)
+@@ -1043,4 +1050,11 @@
+           screen->info.have_KHR_shader_float16_int8)
+          mode |= PIPE_TEXTURE_TRANSFER_COMPUTE;
++
++      /* Mali-G2 PanVK: after 2D canvas draws, blitting small RGBA32F/I
++       * PBO updates into data textures can corrupt subsequent tiles.
++       * Use the state tracker's ordinary transfer path. This preference
++       * does not change advertised GL formats, WSI or synchronization. */
++      if (is_mali_g2_panvk(screen))
++         mode &= ~PIPE_TEXTURE_TRANSFER_BLIT;
+       caps->texture_transfer_modes = mode;
+    }
+@@ -3194,5 +3208,7 @@
+    if (zink_debug & ZINK_DEBUG_RP)
+       screen->driver_workarounds.track_renderpasses = true;
+-   else if (zink_debug & ZINK_DEBUG_NORP)
++   /* Keep clears and loads explicit when the same depth attachment
++    * is reused across many independently updated color tiles. */
++   else if ((zink_debug & ZINK_DEBUG_NORP) || is_mali_g2_panvk(screen))
+       screen->driver_workarounds.track_renderpasses = false;
+ 

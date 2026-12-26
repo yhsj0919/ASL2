@@ -1,0 +1,113 @@
+package dev.asl.ng
+
+import android.app.Activity
+import android.content.Intent
+import android.widget.TextView
+import dev.asl.ng.runtime.LinuxSpace
+import java.io.IOException
+import java.nio.file.Files
+import java.nio.file.attribute.PosixFilePermissions
+
+class KdeDesktopActivity : FusionActivity() {
+    companion object {
+        private val programs = listOf("startplasma-wayland", "kwin_wayland", "plasmashell", "systemsettings",
+            "kwriteconfig6", "dbus-run-session", "pipewire", "wireplumber")
+
+        private val START = """
+            set -eu
+            unset WAYLAND_SOCKET DISPLAY XAUTHORITY GDK_BACKEND
+            if [ ! -d /tmp/.X11-unix ]; then mkdir -m 1777 /tmp/.X11-unix; fi
+            export XDG_SESSION_TYPE=wayland XDG_CURRENT_DESKTOP=KDE XDG_MENU_PREFIX=plasma-
+            export KDE_FULL_SESSION=true KDE_SESSION_VERSION=6 QT_QPA_PLATFORM=wayland
+            export KWIN_COMPOSE=O2 KWIN_RENDER_NODES=/dev/mali0 QT_QUICK_BACKEND=software
+            export ICEAUTHORITY="${'$'}XDG_RUNTIME_DIR/kde-ice"
+            case "${'$'}{VK_DRIVER_FILES:-}" in
+                */g2.json) export ASL_KWIN_FILTER_AFBC_FEEDBACK=1 ;;
+            esac
+            export XDG_CONFIG_DIRS="/opt/asl-kde/defaults:${'$'}{XDG_CONFIG_DIRS:-/etc/xdg}"
+            /bin/bash /opt/asl-kde/update-launchers.sh ||
+                printf '%s\n' 'ASL: could not update Plasma panel launchers' >&2
+            /usr/bin/pipewire &
+            /usr/bin/wireplumber &
+            exec /usr/bin/startplasma-wayland
+        """.trimIndent()
+
+        private val START_SESSION = """
+            set -eu
+            if [ "${'$'}(id -u)" != 0 ]; then
+                export WAYLAND_DISPLAY="${'$'}XDG_RUNTIME_DIR/${'$'}WAYLAND_DISPLAY"
+                export QT_XCB_GL_INTEGRATION=none
+                XDG_RUNTIME_DIR=${'$'}(mktemp -d /tmp/asl-kde.XXXXXXXX)
+                export XDG_RUNTIME_DIR
+                trap 'rm -rf -- "${'$'}XDG_RUNTIME_DIR"' EXIT
+                # The private bus authenticates the guest account with its session cookie.
+                sed -e 's|<auth>EXTERNAL</auth>|<auth>DBUS_COOKIE_SHA1</auth>|' \
+                    -e 's|<includedir>session.d</includedir>|<includedir>/usr/share/dbus-1/session.d</includedir>|' \
+                    -e "s|unix:tmpdir=/tmp|unix:tmpdir=${'$'}XDG_RUNTIME_DIR|" \
+                    /usr/share/dbus-1/session.conf > "${'$'}XDG_RUNTIME_DIR/dbus.conf"
+                /usr/bin/dbus-run-session --config-file="${'$'}XDG_RUNTIME_DIR/dbus.conf" -- /usr/bin/bash -c "${'$'}1"
+                exit
+            fi
+            exec /usr/bin/dbus-run-session -- /usr/bin/bash -c "${'$'}1"
+        """.trimIndent()
+
+        @JvmStatic
+        @Throws(IOException::class)
+        fun missingPrograms(space: LinuxSpace): List<String> =
+            programs.filterNot { space.guestPath("/usr/bin/$it").canExecute() }
+
+        @JvmStatic
+        fun open(activity: Activity, number: Int, status: TextView) {
+            val space = LinuxSpace(activity, number)
+            try {
+                val missing = missingPrograms(space)
+                if (missing.isNotEmpty()) {
+                    status.text = "当前空间缺少 KDE 桌面组件 · ${missing.joinToString("、")}"
+                    return
+                }
+                val defaults = space.guestPath("/opt/asl-kde/defaults").toPath()
+                Files.createDirectories(defaults)
+                val directoryMode = PosixFilePermissions.fromString("rwxr-xr-x")
+                Files.setPosixFilePermissions(defaults, directoryMode)
+                Files.setPosixFilePermissions(defaults.parent, directoryMode)
+                val fileMode = PosixFilePermissions.fromString("rw-r--r--")
+                val launcherUpdate = defaults.parent.resolve("update-launchers.sh")
+                activity.assets.open("kde/update-launchers.sh").use { input ->
+                    Files.copy(input, launcherUpdate, java.nio.file.StandardCopyOption.REPLACE_EXISTING)
+                }
+                Files.setPosixFilePermissions(launcherUpdate, fileMode)
+                mapOf(
+                    "startkderc" to "[General]\nsystemdBoot[\$i]=false\n",
+                    "kscreenlockerrc" to "[Daemon]\nAutolock[\$i]=false\nLockOnResume[\$i]=false\n",
+                ).forEach { (name, contents) ->
+                    val file = defaults.resolve(name)
+                    Files.writeString(file, contents)
+                    Files.setPosixFilePermissions(file, fileMode)
+                }
+                activity.startActivity(Intent(activity, KdeDesktopActivity::class.java)
+                    .putExtra("space", number).putExtra("title", "KDE 桌面")
+                    .putExtra("args", arrayOf("/usr/bin/bash", "-c", START_SESSION, "asl-kde", START)))
+            } catch (error: IOException) {
+                status.text = "无法检查 KDE 桌面组件 · ${error.message}"
+            }
+        }
+    }
+
+    override fun startsFullscreen() = true
+
+    override fun onBackPressed() {
+        if (isFinishing) return
+        val options = SpaceDialog("KDE 桌面", actions = listOf(
+            HomeAction("断开桌面显示", Runnable { returnToSpaces(false) }),
+            HomeAction("结束桌面会话", Runnable { returnToSpaces(true) }),
+            HomeAction("麦克风与输入设备", Runnable { showMicrophoneControls() }),
+        ))
+        WindowMenu.show(this, options)
+    }
+
+    private fun returnToSpaces(stop: Boolean) {
+        startActivity(Intent(this, MainActivity::class.java)
+            .addFlags(Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_ACTIVITY_SINGLE_TOP))
+        if (stop) finish()
+    }
+}

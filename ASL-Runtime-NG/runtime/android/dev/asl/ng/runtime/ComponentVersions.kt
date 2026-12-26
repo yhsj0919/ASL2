@@ -1,0 +1,317 @@
+package dev.asl.ng.runtime
+
+import android.content.Context
+import org.apache.commons.compress.archivers.tar.TarArchiveInputStream
+import java.io.IOException
+import java.nio.channels.FileChannel
+import java.nio.channels.FileLock
+import java.nio.channels.OverlappingFileLockException
+import java.nio.file.Files
+import java.nio.file.LinkOption
+import java.nio.file.Path
+import java.nio.file.StandardCopyOption
+import java.nio.file.StandardOpenOption
+import java.nio.file.attribute.PosixFilePermissions
+import java.security.DigestInputStream
+import java.security.MessageDigest
+import java.util.HexFormat
+import java.util.zip.GZIPInputStream
+
+object ComponentVersions {
+    enum class Component(val key: String, val label: String, val legacy: String, val archive: String, val files: List<String>) {
+        G2("g2", "G2 与 Mesa", "g2-fifo-v1", "asl-components/g2-mesa.bundle",
+            listOf("g2.json", "egl.json", "lib/libvulkan_g2.so", "lib/dri/zink_dri.so", "lib/gbm/dri_gbm.so")),
+        XWAYLAND("xwayland", "XWayland", "xwayland-24.1.15", "xwayland-24.1.15.bundle",
+            listOf("Xwayland", "redirect")),
+    }
+
+    /** Device grants come only from an installed driver's APK asset, never
+     * from an imported space, its environment or an update archive. */
+    class DriverProfile internal constructor(context: Context, driver: Component) {
+        private val props = java.util.Properties().apply {
+            context.assets.open("ng-drivers/${driver.key}.properties").use { load(it) }
+        }
+        private fun field(name: String, pattern: String) =
+            props.getProperty(name)?.takeIf { it.matches(Regex(pattern)) }
+                ?: throw IOException("驱动设备清单字段无效 $name")
+        val renderDevice = field("renderDevice", "/dev/(?:dri/)?[a-zA-Z0-9_-]+")
+        val dmaHeap = props.getProperty("dmaHeap")?.let { field("dmaHeap", "/dev/dma_heap/[a-zA-Z0-9_-]+") }
+        val vulkanIcd = field("vulkanIcd", "[A-Za-z0-9_-]+[.]json")
+        val gallium = field("gallium", "[A-Za-z0-9_-]+")
+        val videoEnvironment = props.getProperty("videoEnvironment")?.let {
+            field("videoEnvironment", "ASL_[A-Z0-9_]+")
+        }
+    }
+
+    class DriverLease internal constructor(
+        val directory: java.io.File,
+        val profile: DriverProfile,
+        private val marker: Path,
+        private val channel: FileChannel,
+        private val guard: FileLock,
+    ) : AutoCloseable {
+        @Throws(IOException::class)
+        override fun close() {
+            try {
+                guard.close()
+            } finally {
+                try { channel.close() } finally { Files.deleteIfExists(marker) }
+            }
+        }
+    }
+
+    private val managedG2 = Regex("g2-(?:[0-9a-f]{64}|fifo-v1)")
+
+    private fun spaceSelection(root: Path, space: LinuxSpace.Id): Path {
+        require(space.distribution() in listOf("ubuntu", "debian", "fedora") && space.number() > 0)
+        return root.resolve("g2-spaces").resolve("${space.distribution()}-${space.number()}")
+    }
+
+    fun installedDrivers(context: Context): List<String> = locked(context, Component.G2) { root ->
+        Files.newDirectoryStream(root, "g2-*").use { directories ->
+            directories.map { it.fileName.toString() }
+                .filter { managedG2.matches(it) && SharedComponents.isComplete(root.resolve(it), Component.G2.files) }
+                .sorted()
+        }
+    }
+
+    private fun readSpaceVersion(marker: Path): String? {
+        if (!Files.exists(marker, LinkOption.NOFOLLOW_LINKS)) return null
+        if (!Files.isRegularFile(marker, LinkOption.NOFOLLOW_LINKS) || Files.size(marker) > 80)
+            throw IOException("空间驱动版本记录无效")
+        return Files.readString(marker).trim().also {
+            if (!managedG2.matches(it)) throw IOException("空间驱动版本记录无效")
+        }
+    }
+
+    fun selectedDriver(context: Context, space: LinuxSpace.Id): String? = locked(context, Component.G2) {
+        readSpaceVersion(spaceSelection(it, space))
+    }
+
+    @JvmStatic fun selectDriver(context: Context, space: LinuxSpace.Id, version: String?) {
+        locked(context, Component.G2) { root ->
+            val marker = spaceSelection(root, space)
+            if (version == null) Files.deleteIfExists(marker)
+            else {
+                if (!LinuxSpace.isInstalled(context, space)) throw IOException("空间不可用")
+                if (!managedG2.matches(version) || !SharedComponents.isComplete(root.resolve(version), Component.G2.files))
+                    throw IOException("指定的 G2 版本不可用")
+                Files.createDirectories(marker.parent)
+                publish(marker, listOf(version))
+            }
+        }
+    }
+
+    @JvmStatic fun acquireDriver(context: Context, space: LinuxSpace.Id): DriverLease =
+        locked(context, Component.G2) { root ->
+            val component = Component.G2
+            val version = readSpaceVersion(spaceSelection(root, space))
+            val directory = if (version == null) {
+                SharedComponents.resolve(context, component.key, component.legacy, component.files)
+            } else {
+                val selected = root.resolve(version)
+                if (!SharedComponents.isComplete(selected, component.files)) throw IOException("该空间选择的 G2 版本不可用")
+                selected.toFile()
+            }
+            val leases = Files.createDirectories(root.resolve(".g2-leases").resolve(directory.name))
+            val marker = Files.createTempFile(leases, "session-", ".lock")
+            val channel = FileChannel.open(marker, StandardOpenOption.WRITE)
+            try {
+                DriverLease(directory, DriverProfile(context, component), marker, channel, channel.lock())
+            } catch (failure: Exception) {
+                channel.close()
+                Files.deleteIfExists(marker)
+                throw failure
+            }
+        }
+
+    fun reclaimDrivers(context: Context): List<String> = locked(context, Component.G2) { root ->
+        val retained = versions(context, Component.G2).toMutableSet()
+        val spaces = root.resolve("g2-spaces")
+        if (Files.isDirectory(spaces)) {
+            Files.newDirectoryStream(spaces).use { entries ->
+                for (entry in entries) readSpaceVersion(entry)?.let(retained::add)
+            }
+        }
+        val leases = root.resolve(".g2-leases")
+        if (Files.isDirectory(leases)) {
+            Files.newDirectoryStream(leases, "g2-*").use { entries ->
+                for (entry in entries) {
+                    val version = entry.fileName.toString()
+                    if (managedG2.matches(version) && hasDriverLeases(entry)) retained.add(version)
+                }
+            }
+        }
+        Files.newDirectoryStream(root, "g2-*").use { entries ->
+            entries.mapNotNull { entry ->
+                val version = entry.fileName.toString()
+                if (version == Component.G2.legacy || !managedG2.matches(version) || version in retained) null
+                else {
+                    removeTree(entry)
+                    version
+                }
+            }
+        }
+    }
+
+    private fun hasDriverLeases(directory: Path): Boolean {
+        if (!Files.isDirectory(directory)) return false
+        Files.newDirectoryStream(directory, "session-*.lock").use { entries ->
+            for (entry in entries) {
+                val channel = try { FileChannel.open(entry, StandardOpenOption.WRITE) }
+                    catch (_: java.nio.file.NoSuchFileException) { continue }
+                channel.use {
+                    val guard = try { channel.tryLock() } catch (_: OverlappingFileLockException) { null }
+                    if (guard == null) return true
+                    guard.use {
+                        // A killed Android host releases its lock before the NG supervisor
+                        // has necessarily reaped the guest. Start the grace period on discovery.
+                        val now = android.os.SystemClock.elapsedRealtime()
+                        val observed = Files.readString(entry).toLongOrNull()
+                        if (observed == null || now < observed) {
+                            Files.writeString(entry, now.toString())
+                            return true
+                        }
+                        if (now - observed < 30_000) return true
+                        Files.deleteIfExists(entry)
+                    }
+                }
+            }
+        }
+        Files.deleteIfExists(directory)
+        return false
+    }
+
+    private fun removeTree(path: Path) {
+        Files.walk(path).use { paths ->
+            paths.sorted(Comparator.reverseOrder()).forEach { Files.deleteIfExists(it) }
+        }
+    }
+
+    fun versions(context: Context, component: Component): List<String> {
+        val selection = SharedComponents.selection(context, component.key)
+        if (selection.isNotEmpty()) return selection
+        return if (SharedComponents.isComplete(SharedComponents.root(context).resolve(component.legacy), component.files))
+            listOf(component.legacy) else emptyList()
+    }
+
+    fun prepare(context: Context) {
+        for (component in Component.entries) {
+            try {
+                SharedComponents.resolve(context, component.key, component.legacy, component.files)
+            } catch (_: IOException) {
+                installBundled(context, component)
+            }
+        }
+    }
+
+    fun installBundled(context: Context, component: Component) = locked(context, component) { root ->
+        val expected = context.assets.open("asl-components/${component.key}.sha256")
+            .bufferedReader(Charsets.US_ASCII).use { it.readText().trim() }
+        install(context, root, component, expected) { context.assets.open(component.archive) }
+    }
+
+    internal fun rejectCandidateForAcceptance(context: Context, component: Component) = locked(context, component) { root ->
+        check(context.packageName == "dev.asl.ng.acceptance")
+        install(context, root, component, "0".repeat(64)) { context.assets.open(component.archive) }
+    }
+
+    internal fun installG2CandidateForAcceptance(context: Context, expected: String) = locked(context, Component.G2) { root ->
+        check(context.packageName == "dev.asl.ng.acceptance")
+        install(context, root, Component.G2, expected) {
+            Files.newInputStream(context.filesDir.toPath().resolve("ng-g2-qa-candidate.bundle"))
+        }
+    }
+
+    /** Stage a verified driver for one space without rotating global versions. */
+    internal fun stageSpaceDriver(context: Context, expected: String) = locked(context, Component.G2) { root ->
+        check(context.packageName == "dev.asl.ng.acceptance")
+        install(context, root, Component.G2, expected, publishDefault = false) {
+            Files.newInputStream(context.filesDir.toPath().resolve("ng-space-driver.bundle"))
+        }
+    }
+
+    private fun install(context: Context, root: Path, component: Component, expected: String,
+                        publishDefault: Boolean = true, source: () -> java.io.InputStream): String {
+        require(expected.matches(Regex("[0-9a-f]{64}"))) { "组件校验值无效" }
+        Files.newDirectoryStream(root, ".${component.key}-pending-*").use { entries ->
+            for (entry in entries) removeTree(entry)
+        }
+        val version = "${component.key}-$expected"
+        val target = root.resolve(version)
+        if (!SharedComponents.isComplete(target, component.files)) {
+            val pending = Files.createTempDirectory(root, ".${component.key}-pending-")
+            try {
+                val digest = MessageDigest.getInstance("SHA-256")
+                source().buffered().use { input ->
+                    DigestInputStream(input, digest).use { checked ->
+                        TarArchiveInputStream(GZIPInputStream(checked)).use { tar ->
+                            while (true) {
+                                if (Thread.currentThread().isInterrupted) throw InterruptedException()
+                                val entry = tar.nextEntry ?: break
+                                val name = entry.name.removePrefix("./")
+                                val relative = Path.of(name)
+                                val path = pending.resolve(relative).normalize()
+                                if (relative.isAbsolute || !path.startsWith(pending) || entry.isSymbolicLink || entry.isLink)
+                                    throw IOException("组件包路径无效 · $name")
+                                if (entry.isDirectory) {
+                                    Files.createDirectories(path)
+                                } else if (entry.isFile && path != pending) {
+                                    Files.createDirectories(path.parent)
+                                    Files.copy(tar, path)
+                                    Files.setPosixFilePermissions(path, PosixFilePermissions.fromString(
+                                        if (entry.mode and 73 != 0) "rwxr-xr-x" else "rw-r--r--"))
+                                } else throw IOException("不支持的组件条目 · $name")
+                            }
+                            // Include any archive padding in the hash.
+                            while (checked.read() != -1) Unit
+                        }
+                    }
+                }
+                if (HexFormat.of().formatHex(digest.digest()) != expected || !SharedComponents.isComplete(pending, component.files))
+                    throw IOException("组件校验失败 · ${component.label}")
+                Files.move(pending, target, StandardCopyOption.ATOMIC_MOVE)
+            } finally {
+                if (Files.exists(pending, LinkOption.NOFOLLOW_LINKS))
+                    Files.walk(pending).use { paths -> paths.sorted(Comparator.reverseOrder()).forEach { Files.deleteIfExists(it) } }
+            }
+        }
+        val old = versions(context, component).firstOrNull()
+        if (publishDefault && old != version) publish(root, component, listOfNotNull(version, old))
+        return version
+    }
+
+    fun rollback(context: Context, component: Component): String = locked(context, component) { root ->
+        val selection = versions(context, component)
+        val previous = selection.getOrNull(1) ?: throw IOException("没有可回退的版本")
+        if (!SharedComponents.isComplete(root.resolve(previous), component.files)) throw IOException("上一版本不完整")
+        publish(root, component, listOf(previous, selection.first()))
+        previous
+    }
+
+    private fun publish(root: Path, component: Component, versions: List<String>) {
+        publish(root.resolve("${component.key}.selection"), versions)
+    }
+
+    private fun publish(target: Path, versions: List<String>) {
+        val pending = Files.createTempFile(target.parent, ".selection-", ".tmp")
+        try {
+            Files.writeString(pending, versions.joinToString("\n", postfix = "\n"))
+            Files.move(pending, target, StandardCopyOption.ATOMIC_MOVE, StandardCopyOption.REPLACE_EXISTING)
+        } finally {
+            Files.deleteIfExists(pending)
+        }
+    }
+
+    private fun <T> locked(context: Context, component: Component, action: (Path) -> T): T {
+        val root = SharedComponents.root(context)
+        Files.createDirectories(root)
+        FileChannel.open(root.resolve(".${component.key}.lock"), StandardOpenOption.CREATE, StandardOpenOption.WRITE).use { channel ->
+            while (true) {
+                val guard = try { channel.tryLock() } catch (_: OverlappingFileLockException) { null }
+                if (guard != null) return guard.use { action(root) }
+                Thread.sleep(100)
+            }
+        }
+    }
+}

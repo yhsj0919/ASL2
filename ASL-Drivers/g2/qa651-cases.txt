@@ -1,0 +1,63 @@
+0 bvh-query 1
+1 bvh-query 1
+2 bvh-query 1
+3 bvh-query 1
+4 bvh-query 1
+5 bvh-query 1
+6 bvh-query 1
+7 bvh-query 1
+8 bvh-query 1
+9 bvh-query 1
+10 bvh-query 1
+11 bvh-query 1
+12 bvh-rt 0
+13 bvh-rt 0 library
+14 bvh-rt 1
+15 bvh-rt 1 library
+16 bvh-rt 2
+17 bvh-rt 2 library
+18 bvh-rt 1
+19 bvh-rt 1
+20 bvh-rt 1
+21 bvh-rt 
+22 bvh-rt 2 0 clone
+23 bvh-rt 2 1 clone
+24 bvh-rt 2 2 clone
+25 bvh-rt 4 0 clone
+26 bvh-rt 4 1 clone
+27 bvh-rt 4 2 clone
+28 bvh-rt 4 3 clone
+29 bvh-rt 4 4 clone
+30 bvh-capture 
+31 bvh-capture 2 0
+32 bvh-capture 2 1
+33 bvh-capture 2 2
+34 bvh-capture 4 0
+35 bvh-capture 4 1
+36 bvh-capture 4 2
+37 bvh-capture 4 3
+38 bvh-capture 4 4
+39 bvh-capture 2 0 clone
+40 bvh-capture 2 1 clone
+41 bvh-capture 2 2 clone
+42 bvh-capture 4 0 clone
+43 bvh-capture 4 1 clone
+44 bvh-capture 4 2 clone
+45 bvh-capture 4 3 clone
+46 bvh-capture 4 4 clone
+47 bvh-omm 2 0
+48 bvh-omm 2 1
+49 bvh-omm 2 2
+50 bvh-omm 4 0
+51 bvh-omm 4 1
+52 bvh-omm 4 2
+53 bvh-omm 4 3
+54 bvh-omm 4 4
+55 bvh-omm 2 0 clone
+56 bvh-omm 2 1 clone
+57 bvh-omm 2 2 clone
+58 bvh-omm 4 0 clone
+59 bvh-omm 4 1 clone
+60 bvh-omm 4 2 clone
+61 bvh-omm 4 3 clone
+62 bvh-omm 4 4 clone

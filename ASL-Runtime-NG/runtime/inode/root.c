@@ -1,0 +1,336 @@
+static long call_orig_syscall(long, unsigned long, unsigned long, unsigned long,
+                              unsigned long, unsigned long, unsigned long);
+#define ng_host_call(n, a, b, c, d, e) call_orig_syscall(n, (unsigned long)(a), \
+    (unsigned long)(b), (unsigned long)(c), (unsigned long)(d), (unsigned long)(e), 0)
+// A movable guest name points at a stable token. The existing names index
+// records one token per directory entry, independent of parent renames.
+#define NG_TOKEN ".ng-ref-"
+static const char ng_name_hint[] = "user.ng.path.v1";
+
+static int ng_apply_umask(mode_t *mode) {
+    struct ng_tree_status status;
+    if (getenv("NG_TREE_FD")) {
+        if (ng_status_read(ng_status_origin, &status)) return -1;
+    } else {
+        int fd = ng_store_open(AT_FDCWD, "/proc/self/status", O_RDONLY | O_CLOEXEC);
+        if (fd < 0) return -1;
+        ssize_t size = ng_host_call(SYS_read, fd, status.text, 511, 0, 0);
+        ng_finish(fd, size);
+        if (size < 0) return -1;
+        status.text[size] = 0;
+    }
+    const char *line = strstr(status.text, "\nUmask:");
+    if (!line) { errno = EIO; return -1; }
+    char *end;
+    unsigned long mask = strtoul(line + sizeof("\nUmask:") - 1, &end, 8);
+    if (*end != '\n' || mask > 0777) { errno = EIO; return -1; }
+    *mode &= ~(mode_t)mask;
+    return 0;
+}
+static const char *ng_host(int dir, const char *path, char buf[PATH_MAX]) {
+    if (!path || !*path) return NULL;
+    if (*path != '/') return path;
+    const char *host = rewrite_path(path, buf, PATH_MAX);
+    if (!host || !g_ddnatv_root_len || strncmp(host, g_ddnatv_root, g_ddnatv_root_len)
+            || host[g_ddnatv_root_len] != '/') return NULL;
+    return host;
+}
+
+static int ng_reference(int dir, const char *path, char guest[32]) {
+    char buf[PATH_MAX], ref[25];
+    const char *host = ng_host(dir, path, buf);
+    if (!host) return 0;
+    int saved = errno;
+    long n = ng_host_call(SYS_readlinkat, dir, host, ref, sizeof(ref), 0);
+    errno = saved;
+    if (n != 24 || memcmp(ref, NG_TOKEN, 8)) return 0;
+    ref[24] = 0;
+    if (strspn(ref + 8, "0123456789abcdef") != 16) return 0;
+    snprintf(guest, 32, "/ng/%s", ref + 8);
+    return 1;
+}
+
+static void ng_remember_name(int fd, const char *pin, int dir, const char *host) {
+    int saved = errno;
+    char full[PATH_MAX];
+    if (*host != '/') {
+        char link[64], base[PATH_MAX];
+        if (dir == AT_FDCWD) strcpy(link, "/proc/self/cwd");
+        else snprintf(link, sizeof(link), "/proc/self/fd/%d", dir);
+        long len = ng_host_call(SYS_readlinkat, AT_FDCWD, link, base, sizeof(base) - 1, 0);
+        if (len <= 0) goto done;
+        base[len] = 0;
+        int size = snprintf(full, sizeof(full), "%s/%s", base, host);
+        if (size < 0 || size >= (int)sizeof(full)) goto done;
+        host = full;
+    }
+    if (is_path_prefix(host, g_ddnatv_root, g_ddnatv_root_len) && host[g_ddnatv_root_len] == '/') {
+        const char *name = host + g_ddnatv_root_len;
+        ng_attr_write(fd, pin, ng_name_hint, name, strlen(name), 0);
+    }
+done:
+    errno = saved;
+}
+
+static void ng_random_id(char id[17]) {
+    uint64_t value;
+    arc4random_buf(&value, sizeof(value));
+    snprintf(id, 17, "%016" PRIx64, value);
+}
+
+static int ng_publish_ref(int dir, const char *host, const char *token) {
+    char ref[25];
+    snprintf(ref, sizeof(ref), NG_TOKEN "%s", token);
+    return ng_host_call(SYS_symlinkat, ref, dir, host, 0, 0);
+}
+
+static int ng_promote(int dir, const char *path, char guest[32]) {
+    if (ng_reference(dir, path, guest)) return 1;
+    char buf[PATH_MAX], id[17], token[17];
+    const char *host = ng_host(dir, path, buf);
+    if (!host) return 0;
+    struct stat st;
+    if (ng_host_call(SYS_newfstatat, dir, host, &st, AT_SYMLINK_NOFOLLOW, 0)) return -1;
+    if (!S_ISREG(st.st_mode) || st.st_nlink != 1) return 0;
+    struct ng_store store;
+    if (ng_mount(&store)) return -1;
+    int lock = ng_lock(&store, LOCK_EX);
+    int result = -1, fd = -1;
+    mode_t mode = 0;
+    int made_owner_writable = 0;
+    if (lock < 0) goto out;
+    if (ng_reference(dir, path, guest)) { result = 1; goto out; }
+    fd = ng_host_call(SYS_openat, dir, host, O_RDONLY | O_NOFOLLOW | O_CLOEXEC, 0, 0);
+    if (fd < 0) goto out;
+    struct stat current;
+    struct ng_owner owner = {0, 0};
+    if (ng_host_call(SYS_fstat, fd, &current, 0, 0, 0)) goto out;
+    if (current.st_ino != st.st_ino || current.st_dev != st.st_dev) { errno = EAGAIN; goto out; }
+    mode = current.st_mode & 07777;
+    // The host requires owner write permission to set user xattrs. The
+    // published object retains the original guest mode, including 0444.
+    if (!(mode & S_IWUSR)) {
+        if (ng_host_call(SYS_fchmod, fd, mode | S_IWUSR, 0, 0, 0)) goto out;
+        made_owner_writable = 1;
+    }
+    if (fsetxattr(fd, owner_key, &owner, sizeof(owner), 0)
+            || fsetxattr(fd, mode_key, &mode, sizeof(mode), 0)) goto out;
+    ng_random_id(id);
+    ng_random_id(token);
+    if (ng_host_call(SYS_symlinkat, id, store.names, token, 0, 0)) goto out;
+    if (ng_publish_ref(store.objects, id, token)) {
+        ng_host_call(SYS_unlinkat, store.names, token, 0, 0, 0);
+        goto out;
+    }
+    // Exchange the original inode with its reference without an ENOENT gap.
+    if (ng_host_call(SYS_renameat2, dir, host, store.objects, id, RENAME_EXCHANGE)) {
+        int error = errno;
+        ng_host_call(SYS_unlinkat, store.objects, id, 0, 0, 0);
+        ng_host_call(SYS_unlinkat, store.names, token, 0, 0, 0);
+        errno = error;
+        goto out;
+    }
+    ng_remember_name(fd, NULL, dir, host);
+    snprintf(guest, 32, "/ng/%s", token);
+    result = 1;
+out:
+    if (fd >= 0) {
+        int saved = errno;
+        if (made_owner_writable && result != 1)
+            ng_host_call(SYS_fchmod, fd, mode, 0, 0, 0);
+        close(fd);
+        errno = saved;
+    }
+    if (lock >= 0) ng_finish(lock, result);
+    ng_release(&store);
+    return result;
+}
+
+static int ng_root_link(int source, const char *from, int dest, const char *to) {
+    char guest[32], buf[PATH_MAX], token[17];
+    const char *host = ng_host(dest, to, buf);
+    if (!host) { errno = EXDEV; return -1; }
+    int result = ng_promote(source, from, guest);
+    if (result <= 0) { if (!result) errno = EOPNOTSUPP; return -1; }
+    struct ng_store store;
+    if (ng_mount(&store)) return -1;
+    ng_random_id(token);
+    result = ng_link(&store, guest + 4, token);
+    if (!result && ng_publish_ref(dest, host, token)) {
+        int saved = errno;
+        ng_unlink(&store, token);
+        errno = saved;
+        result = -1;
+    }
+    ng_release(&store);
+    return result;
+}
+
+static int ng_root_unlink(int dir, const char *path, const char *guest) {
+    char buf[PATH_MAX];
+    const char *host = ng_host(dir, path, buf);
+    if (!host || ng_host_call(SYS_unlinkat, dir, host, 0, 0, 0)) return -1;
+    if (!ng_guest_remove(guest)) return 0;
+    int error = errno;
+    ng_publish_ref(dir, host, guest + 4);
+    errno = error;
+    return -1;
+}
+
+static int ng_replace(int src, const char *from, int dest, const char *to, unsigned flags) {
+    char source[32], target[32], from_buf[PATH_MAX], to_buf[PATH_MAX];
+    if (flags) return 1;
+    int source_managed = ng_reference(src, from, source);
+    int target_managed = ng_reference(dest, to, target);
+    if (!source_managed && !target_managed) return 1;
+    if (source_managed && target_managed) {
+        struct stat a, b;
+        if (ng_guest_stat(source, &a) || ng_guest_stat(target, &b)) return -1;
+        if (a.st_ino == b.st_ino && a.st_dev == b.st_dev) return 0;
+    }
+    const char *a = ng_host(src, from, from_buf);
+    const char *b = ng_host(dest, to, to_buf);
+    if (!a || !b) { errno = EXDEV; return -1; }
+    if (ng_host_call(SYS_renameat2, src, a, dest, b, 0)) return -1;
+    if (source_managed) {
+        struct stat st;
+        char pin[64];
+        int fd = ng_pin_object(source, pin, &st);
+        if (fd >= 0) { ng_remember_name(fd, pin, dest, b); close(fd); }
+    }
+    return target_managed ? ng_guest_remove(target) : 0;
+}
+
+static void ng_dir_entry(DIR *dir, const char *name, unsigned char *type, uint64_t *ino) {
+    if (*type != DT_LNK && *type != DT_UNKNOWN) return;
+    int saved = errno;
+    char guest[32];
+    struct stat st;
+    if (ng_reference(dirfd(dir), name, guest) && !ng_guest_stat(guest, &st)) {
+        *type = DT_REG;
+        *ino = st.st_ino;
+    }
+    errno = saved;
+}
+
+struct dirent *readdir(DIR *dir) {
+#ifdef NG_SCOPED_ABI
+    struct ng_task_stream *s = ng_find_stream(dir, 0);
+    if (s) return ng_next_task(s);
+#endif
+    struct dirent *(*next)(DIR *) = dlsym(RTLD_NEXT, "readdir");
+    struct dirent *entry = next(dir);
+    if (entry) ng_dir_entry(dir, entry->d_name, &entry->d_type, &entry->d_ino);
+    return entry;
+}
+
+struct dirent64 *readdir64(DIR *dir) {
+#ifdef NG_SCOPED_ABI
+    _Static_assert(sizeof(struct dirent64) == sizeof(struct dirent), "arm64 dirent");
+    struct ng_task_stream *s = ng_find_stream(dir, 0);
+    if (s) return (struct dirent64 *)ng_next_task(s);
+#endif
+    struct dirent64 *(*next)(DIR *) = dlsym(RTLD_NEXT, "readdir64");
+    struct dirent64 *entry = next(dir);
+    if (entry) ng_dir_entry(dir, entry->d_name, &entry->d_type, &entry->d_ino);
+    return entry;
+}
+
+// Resolve ordinary symlinks only for operations that follow the final component.
+// The kernel resolves each parent relative to the caller's original dirfd.
+static int ng_follow(int dir, const char *path, char guest[32]) {
+    if (!path || !*path || ng_path(path)) return 0;
+    char buf[PATH_MAX], next[PATH_MAX], current[PATH_MAX];
+    const char *host = ng_host(dir, path, buf);
+    if (!host) return 0;
+    int saved = errno;
+    for (int depth = 0; depth < 40; ++depth) {
+        long n = ng_host_call(SYS_readlinkat, dir, host, next, sizeof(next) - 1, 0);
+        errno = saved;
+        if (n <= 0) return 0;
+        next[n] = 0;
+        if (n == 24 && !memcmp(next, NG_TOKEN, 8) &&
+                strspn(next + 8, "0123456789abcdef") == 16) {
+            memcpy(guest, "/ng/", 4);
+            memcpy(guest + 4, next + 8, 17);
+            return 1;
+        }
+        if (next[0] == '/') {
+            host = ng_host(dir, next, buf);
+            if (!host) return 0;
+        } else {
+            const char *slash = strrchr(host, '/');
+            size_t len = slash ? (size_t)(slash + 1 - host) : 0;
+            if (len + n >= sizeof(current)) return 0;
+            memmove(current, host, len);
+            memcpy(current + len, next, n + 1);
+            host = current;
+        }
+    }
+    return 0;
+}
+
+/* -2 delegates a non-directory to the next resolver. Once a guest
+ * directory was identified, errors must not expose host uid or mode. */
+static int ng_directory(int dir,const char *path,int flags,struct stat *st) {
+    char buf[PATH_MAX];
+    const char *host=ng_host(dir,path,buf);
+    if (!host || ng_host_call(SYS_newfstatat,dir,host,st,flags & AT_SYMLINK_NOFOLLOW,0)
+            || !S_ISDIR(st->st_mode)) return -2;
+    int fd=ng_store_open(dir,host,O_DIRECTORY|O_CLOEXEC|((flags & AT_SYMLINK_NOFOLLOW)?O_NOFOLLOW:0));
+    if (fd>=0 && (ng_host_call(SYS_fstat,fd,st,0,0,0) || ng_dir_meta(fd,st))) return ng_finish(fd,-1);
+    return fd;
+}
+
+static int ng_native_access(int dir, const char *path, int mode) {
+    if (!geteuid() || !path || !*path) return 0;
+    char buf[PATH_MAX];
+    const char *host = ng_host(dir, path, buf);
+    if (!host) return 0;
+    struct stat st;
+    if (ng_host_call(SYS_newfstatat, dir, host, &st, 0, 0)) return 0;
+    if (!S_ISREG(st.st_mode) && !S_ISDIR(st.st_mode)) return 0;
+    if (S_ISDIR(st.st_mode)) {
+        int fd=ng_directory(dir,path,0,&st);
+        if (fd<0) return -1;
+        return ng_finish(fd,ng_dir_permit(fd,&st,mode));
+    }
+    st.st_uid = 0;
+    st.st_gid = 0;
+    return ng_permit(&st, mode);
+}
+
+static int ng_parent_write(int dir, const char *path) {
+    if (!geteuid()) return 0;
+    char parent[PATH_MAX];
+    if (!path || strlen(path) >= sizeof(parent)) { errno = ENAMETOOLONG; return -1; }
+    strcpy(parent, path);
+    char *end = strrchr(parent, '/');
+    if (!end) strcpy(parent, ".");
+    else if (end == parent) parent[1] = 0;
+    else *end = 0;
+    return ng_native_access(dir, parent, W_OK | X_OK);
+}
+
+static int ng_create_user(int dir, const char *path, int flags, mode_t mode,struct ng_acl *acl,int n) {
+    if (ng_parent_write(dir, path)) return -1;
+    if (!n && ng_apply_umask(&mode)) return -1;
+    char buf[PATH_MAX], token[17];
+    const char *host = ng_host(dir, path, buf);
+    if (!host) { errno = EACCES; return -1; }
+    struct ng_store store;
+    if (ng_mount(&store)) return -1;
+    ng_random_id(token);
+    int fd = ng_create(&store, token, (struct ng_owner){geteuid(), getegid()},
+                       mode & 0777, flags & ~(O_CREAT | O_EXCL | O_TRUNC));
+    if (fd >= 0 && ((n && ng_inherit(fd,acl,n,mode,0)) || ng_publish_ref(dir, host, token))) {
+        int saved = errno;
+        close(fd);
+        ng_unlink(&store, token);
+        errno = saved;
+        fd = -1;
+    }
+    if (fd >= 0) ng_remember_name(fd, NULL, dir, host);
+    ng_release(&store);
+    return fd;
+}

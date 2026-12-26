@@ -1,0 +1,234 @@
+[
+  {
+    "path": "pool/main/d/dbus/dbus-bin_1.16.2-2ubuntu4_arm64.deb",
+    "sha256": "920b07a4f1aeb22af751e947669074acacf1847319a2fde94ed2d3d2af917813"
+  },
+  {
+    "path": "pool/main/d/dbus/dbus-daemon_1.16.2-2ubuntu4_arm64.deb",
+    "sha256": "73b2ca39fc2565e7d28d54eef309e42b9b641a3e18072f2afc5c295de3b79c00"
+  },
+  {
+    "path": "pool/main/d/dbus/dbus-session-bus-common_1.16.2-2ubuntu4_all.deb",
+    "sha256": "c4debf213b12e178096ca1eb8c6afd6de74b425da998a7788c42252c1f99ef3d"
+  },
+  {
+    "path": "pool/main/d/dconf/dconf-cli_0.49.0-4_arm64.deb",
+    "sha256": "30dbdba1da789a4387d40feb4a18c084f5edbc37474fcaeb86fc48a44ebd2258"
+  },
+  {
+    "path": "pool/main/g/glib2.0/gir1.2-girepository-3.0_2.88.0-1_arm64.deb",
+    "sha256": "d1cd76057988352ff66098d3df3ce74ea8f32ce79c9b9b6dddabdd1d42e29c4c"
+  },
+  {
+    "path": "pool/main/g/glib2.0/gir1.2-glib-2.0_2.88.0-1_arm64.deb",
+    "sha256": "621e2fb47d7008eb83f09a04f8eb8b6bd96f2354caa6c88cd13b69426960d02d"
+  },
+  {
+    "path": "pool/main/i/ibus/gir1.2-ibus-1.0_1.5.34~rc2-1_arm64.deb",
+    "sha256": "1f1f3c35de6b51e141229212f1228a6364fd404b68565c57e4f5f852524b5025"
+  },
+  {
+    "path": "pool/main/i/ibus/ibus_1.5.34~rc2-1_arm64.deb",
+    "sha256": "51b22ca42299052a8fa2ab45d6727ab80cdf119bb6a7bbb2688f5bfde575d26a"
+  },
+  {
+    "path": "pool/main/i/ibus/ibus-data_1.5.34~rc2-1_all.deb",
+    "sha256": "0a767edbc7cfb46625b582638105e9ccfee8306cb5197c462ce55ec06dd1429b"
+  },
+  {
+    "path": "pool/main/a/apparmor/libapparmor1_5.0.0~beta1-0ubuntu7_arm64.deb",
+    "sha256": "97bc3adba874fdda34afba6a206d3fcd5b531bb8681ba27c4442ee1379834cfa"
+  },
+  {
+    "path": "pool/main/g/gcc-16/libatomic1_16-20260322-1ubuntu1_arm64.deb",
+    "sha256": "b9b2c94062924229201e25b694536119b153146abb8f464e31afa9e422d07d22"
+  },
+  {
+    "path": "pool/main/c/cairo/libcairo-gobject2_1.18.4-3_arm64.deb",
+    "sha256": "b23ae4a4e60a0212f82c3b08b84810a53df33ed458b420c222a35d05f8d6d66c"
+  },
+  {
+    "path": "pool/main/c/cairo/libcairo2_1.18.4-3_arm64.deb",
+    "sha256": "5ea92d9d5a23668872c99b3d79ae7e3b0f9391d70532c9c2aeeddb8a6e776bcb"
+  },
+  {
+    "path": "pool/main/libd/libdatrie/libdatrie1_0.2.14-1_arm64.deb",
+    "sha256": "bc2143b8e7e48ae97edbdb123aeb27affebb24d44019a07be1181ea3d7c0b4e8"
+  },
+  {
+    "path": "pool/main/d/dbus/libdbus-1-3_1.16.2-2ubuntu4_arm64.deb",
+    "sha256": "128ce7419eb70f4ce4286660743b952c2861a56c56fba3255ed4697dee8e15d9"
+  },
+  {
+    "path": "pool/main/libd/libdbusmenu/libdbusmenu-glib4_18.10.20180917~bzr492+repack1-4build1_arm64.deb",
+    "sha256": "75d272f39958dbd15590120902a4fde60cb69635dc3c6d6fe794e4fdae06c240"
+  },
+  {
+    "path": "pool/main/libd/libdbusmenu/libdbusmenu-gtk3-4_18.10.20180917~bzr492+repack1-4build1_arm64.deb",
+    "sha256": "d2c74e8ad35a7fc73dc8d59f63a74733630c4d722235e7c49ca6d1d61dbd7b3f"
+  },
+  {
+    "path": "pool/main/d/dconf/libdconf1_0.49.0-4_arm64.deb",
+    "sha256": "01a9ae0108b68f277cb54690432646cf9a8068f57482661013c1be157c37413c"
+  },
+  {
+    "path": "pool/main/libf/libffi/libffi8_3.5.2-4_arm64.deb",
+    "sha256": "cfab73343f076b79df0f4a9d5430319fdb6153760d3e8c2964c448b49edad084"
+  },
+  {
+    "path": "pool/main/f/fribidi/libfribidi0_1.0.16-5_arm64.deb",
+    "sha256": "5f359a93f44fa0e837277541c7780485f479105c030afbe24f4a0eb7deced215"
+  },
+  {
+    "path": "pool/main/g/gdk-pixbuf/libgdk-pixbuf-2.0-0_2.44.5+dfsg-4ubuntu1_arm64.deb",
+    "sha256": "e20d0b3375178dc014bc3d3b7471e8e340d5b30d0ce40bd6c266ec4ec73a8104"
+  },
+  {
+    "path": "pool/main/g/glib2.0/libgirepository-2.0-0_2.88.0-1_arm64.deb",
+    "sha256": "2fdc68dfde744cd506285f33def3e6490e025b0476ca2dac188b136bdea1995e"
+  },
+  {
+    "path": "pool/main/g/glib2.0/libglib2.0-0t64_2.88.0-1_arm64.deb",
+    "sha256": "ef3511a432c0d22d183f46d64dd0cae9437bd3e0050547503a288ec6220e233d"
+  },
+  {
+    "path": "pool/main/g/glib2.0/libglib2.0-bin_2.88.0-1_arm64.deb",
+    "sha256": "1ceffb92184b2093375d2e5c8b4e00a487b42d120fce513fc171bb6dcbf8f50b"
+  },
+  {
+    "path": "pool/main/g/glib2.0/libglib2.0-data_2.88.0-1_all.deb",
+    "sha256": "86bcb6fb96b1f2f429741af853c7817982edaeae114a5162e8aa681cf3d2b596"
+  },
+  {
+    "path": "pool/main/g/glycin/libglycin-2-0_2.1.1+ds-0ubuntu1_arm64.deb",
+    "sha256": "38dc11f7572f0ea0f91122b838ae7aa7f778039936c540eb1e96628b389406e5"
+  },
+  {
+    "path": "pool/main/g/graphite2/libgraphite2-3_1.3.14-11ubuntu1_arm64.deb",
+    "sha256": "31ea8971fa082b563b8c9fa09759913dd4c3f8c1f600c33f0764ffe5c81eedb4"
+  },
+  {
+    "path": "pool/main/g/gtk+3.0/libgtk-3-0t64_3.24.52-0ubuntu1_arm64.deb",
+    "sha256": "67978b2d629b4739bfe16b3ac49773daf66e11bb67512abd9137f32230834dfe"
+  },
+  {
+    "path": "pool/main/g/gtk+3.0/libgtk-3-common_3.24.52-0ubuntu1_all.deb",
+    "sha256": "bd402f87b106a975272fb12cdeb49d26ff6521e4c909b37b4b091797bf2a732d"
+  },
+  {
+    "path": "pool/main/h/harfbuzz/libharfbuzz0b_12.3.2-2_arm64.deb",
+    "sha256": "95e817f1079eea2bc15d685a9d37e6bc9374188ecdaa588981b60c380d65c6b8"
+  },
+  {
+    "path": "pool/main/i/ibus/libibus-1.0-5_1.5.34~rc2-1_arm64.deb",
+    "sha256": "31c2716ab1f539bf89ef619ee2fb498cdaaf3c96b6a875a56bbdbd2fb973386d"
+  },
+  {
+    "path": "pool/main/l/lcms2/liblcms2-2_2.17-1_arm64.deb",
+    "sha256": "29de0db4d3d96169ea1020d59742f6c30911d106d8799dbf2ec934f05217c395"
+  },
+  {
+    "path": "pool/main/libn/libnotify/libnotify4_0.8.8-1_arm64.deb",
+    "sha256": "508491d1d473013470be850c405857efbe64da16e71fc9e91415b0084dc3798c"
+  },
+  {
+    "path": "pool/main/p/pango1.0/libpango-1.0-0_1.57.0-1_arm64.deb",
+    "sha256": "50f960f52ae6ebe7dde9aa363e06eb27aee7d3dcacb6e5922b3a277708d27227"
+  },
+  {
+    "path": "pool/main/p/pango1.0/libpangocairo-1.0-0_1.57.0-1_arm64.deb",
+    "sha256": "be644bbc1add414a8f42595a448d1a9bf09ece1e4c5176fa812f99a8ae3d8566"
+  },
+  {
+    "path": "pool/main/p/pango1.0/libpangoft2-1.0-0_1.57.0-1_arm64.deb",
+    "sha256": "1c2afaeb28d94ab80193b725e3e75a2b0216abad05cbbf062183c1a208fd1161"
+  },
+  {
+    "path": "pool/main/p/python3.14/libpython3.14-minimal_3.14.4-1_arm64.deb",
+    "sha256": "62de22d8abb6128ac90007e7cbfade8d81dee73df4da44277d306e3877c15ba5"
+  },
+  {
+    "path": "pool/main/p/python3.14/libpython3.14-stdlib_3.14.4-1_arm64.deb",
+    "sha256": "7a735bca2fec2296e582f7024013dea545931b0f165df1df08e7007644c9f781"
+  },
+  {
+    "path": "pool/main/r/readline/libreadline8t64_8.3-4_arm64.deb",
+    "sha256": "743fbc80917aba8d9361e6305eeea92b08935f4403c6b4feb7ef3e195d1bf90f"
+  },
+  {
+    "path": "pool/main/s/sqlite3/libsqlite3-0_3.46.1-9_arm64.deb",
+    "sha256": "47047dd374af2a3b16c87f7e948f44226a122bb5d67f313b245b684abf6e6e70"
+  },
+  {
+    "path": "pool/main/libt/libthai/libthai0_0.1.30-1_arm64.deb",
+    "sha256": "d1d8da47cc345689ef0d117791b2e00b801765a53cbf3d0ce7f6b91b7d15be1b"
+  },
+  {
+    "path": "pool/main/w/wayland/libwayland-cursor0_1.24.0-2_arm64.deb",
+    "sha256": "3335233608016b05401f0c95cd81c9d830cf7be92b3681829e2f26cbf55dd394"
+  },
+  {
+    "path": "pool/main/w/wayland/libwayland-egl1_1.24.0-2_arm64.deb",
+    "sha256": "c45add63e3f928c6f1b11580ac10c7b06a9c3c8d5f302c409138033e8d682357"
+  },
+  {
+    "path": "pool/main/libx/libxcb/libxcb-render0_1.17.0-2ubuntu1_arm64.deb",
+    "sha256": "2a623dd24bc7cf5e80f2fc8ee537dab02b70dbb72a68903676a99a629cd40356"
+  },
+  {
+    "path": "pool/main/libx/libxcursor/libxcursor1_1.2.3-1build1_arm64.deb",
+    "sha256": "2cb3b07531a725c004d8d1adf15ed4af0b06388f73c7b1afb67c56b786a445ce"
+  },
+  {
+    "path": "pool/main/libx/libxdamage/libxdamage1_1.1.7-1_arm64.deb",
+    "sha256": "907d9fe1af56e15a8048c3c90cf8d02a5ea3d0b017cf03b4bdd6c0d64f1bd1e6"
+  },
+  {
+    "path": "pool/main/libx/libxfixes/libxfixes3_6.0.0-2build2_arm64.deb",
+    "sha256": "04c2b8fb6d291f09b61a8ff0f1272af986989a53272706593c96f52604c20383"
+  },
+  {
+    "path": "pool/main/libx/libxi/libxi6_1.8.2-2_arm64.deb",
+    "sha256": "6307d8b29391ff2cb3ff1e38d2ef8c98978d6383351a7b5e3f81b37227875099"
+  },
+  {
+    "path": "pool/main/libx/libxkbcommon/libxkbcommon0_1.13.1-1_arm64.deb",
+    "sha256": "5e38f3f1edc2518779a1f687e92c105d8a75a80a3d72907b164565b9b951d264"
+  },
+  {
+    "path": "pool/main/m/media-types/media-types_14.0.0build1_all.deb",
+    "sha256": "f3412d08032210541d25c4e00fa492ce527af245ac9bec2e543d81a59b4426aa"
+  },
+  {
+    "path": "pool/main/p/python3-defaults/python3_3.14.3-0ubuntu2_arm64.deb",
+    "sha256": "c08b2786194b9a11929622e082cbd2168d044a3c95c6574455424b6ac3bb0724"
+  },
+  {
+    "path": "pool/main/p/pygobject/python3-gi_3.56.2-1_arm64.deb",
+    "sha256": "ff873ceac8288dd3b5385503fc5fb1c7b61dbf7781108fa3ca8cf1de92148559"
+  },
+  {
+    "path": "pool/main/p/python3-defaults/python3-minimal_3.14.3-0ubuntu2_arm64.deb",
+    "sha256": "3592b8b0d736c92121b071812b1e8a4f6e0ee5985f57a3f7dc6535aa6d9cb9ad"
+  },
+  {
+    "path": "pool/main/p/python3.14/python3.14_3.14.4-1_arm64.deb",
+    "sha256": "4b87d66f9d0cc8558f39d44d221569af6612a98112f43c352c44bca2c067291a"
+  },
+  {
+    "path": "pool/main/p/python3.14/python3.14-minimal_3.14.4-1_arm64.deb",
+    "sha256": "60e7d15c6392f22702262a1cfa46dc172e5f49b4af97f6f6e2a4a6675cc5986f"
+  },
+  {
+    "path": "pool/main/r/readline/readline-common_8.3-4_all.deb",
+    "sha256": "53cdc5a963bbdda938f8996496a5e78bcf484e6e41a2ef2c0f8cf566808f71f5"
+  },
+  {
+    "path": "pool/universe/f/fonts-wqy-zenhei/fonts-wqy-zenhei_0.9.45-8build1_all.deb",
+    "sha256": "7b44a781b0560a49d5bcfe2e5cf9a6f90e4863a8ad12794113e962bab38f030b"
+  },
+  {
+    "path": "pool/universe/p/python-xlib/python3-xlib_0.33-5_all.deb",
+    "sha256": "426c9b14aebc35d3fec07d74ec70526f10064fb78c9d95b2e60b45fea599e40d"
+  }
+]

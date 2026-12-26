@@ -1,0 +1,13 @@
+* text=auto eol=lf
+*.sh text eol=lf
+*.py text eol=lf
+*.cjs text eol=lf
+*.patch text eol=lf
+*.gradle text eol=lf
+*.bat text eol=crlf
+gradlew text eol=lf
+*.png binary
+*.jar binary
+*.aar binary
+*.so binary
+*.bundle binary

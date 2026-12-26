@@ -1,0 +1,310 @@
+package dev.asl.ng
+
+import android.app.Service
+import android.content.Intent
+import android.content.res.Configuration
+import android.os.*
+import android.system.Os
+import android.util.Log
+import android.view.Choreographer
+import android.view.Surface
+import com.droiddeck.launcher.wayland.WaylandCompositor as Compositor
+import dev.asl.ng.runtime.Fusion
+import dev.asl.ng.runtime.GuestExecution
+import dev.asl.ng.runtime.LinuxSpace
+import dev.asl.ng.runtime.X11Input
+import java.io.File
+import java.io.IOException
+import java.io.OutputStream
+import java.nio.file.Files
+import java.util.concurrent.locks.ReentrantLock
+import kotlin.concurrent.withLock
+
+/** Owns the native Wayland compositor on the right side of an in-app split. */
+class FusionAdjacentService : Service(), Choreographer.VsyncCallback {
+    companion object {
+        const val START = 1
+        const val OUTPUT = 2
+        const val POINTER = 3
+        const val KEY = 4
+        const val END = 5
+        const val EXITED = 6
+        const val HOST_OUTPUT = 7
+        const val CLOSE_WINDOW = 8
+        const val WINDOWS = 9
+        const val TEXT_FOCUS = 10
+        const val CLIPBOARD = 11
+        const val TEXT = 12
+        const val SERVER_FRAME = 13
+        const val MINIMIZE = 14
+        private val guestSlot = ReentrantLock()
+    }
+
+    private var x11Input: X11Input? = null
+    private val handler = Handler(Looper.getMainLooper(), ::handle)
+    private val channel = Messenger(handler)
+    private var client: Messenger? = null
+    private var socketDirectory: File? = null
+    private var started = false
+    private var drawing = false
+    @Volatile private var generation = 0
+    private var space = 0
+    private var args: Array<String>? = null
+    private var worker: Thread? = null
+    private var child: GuestExecution.Command? = null
+    private var x11 = false
+    private var dpi = 0
+    private var hostIds = LongArray(0)
+    private var hostDecorations = IntArray(0)
+    private var lastHostPoll = 0L
+
+    override fun onBind(intent: Intent): IBinder = channel.binder
+
+    override fun onUnbind(intent: Intent): Boolean {
+        stopSession()
+        return false
+    }
+
+    override fun onDestroy() {
+        stopSession()
+        super.onDestroy()
+    }
+
+    private fun handle(message: Message): Boolean {
+        val data = message.data
+        val id = data.getLong("id")
+        try {
+            when (message.what) {
+                START -> {
+                    stopSession()
+                    client = message.replyTo
+                    space = data.getInt("space")
+                    args = data.getStringArray("args")
+                    x11 = data.getBoolean("x11")
+                    dpi = data.getInt("dpi", 96)
+                }
+                OUTPUT -> attach(data)
+                HOST_OUTPUT -> {
+                    val surface = data.getParcelable("surface", Surface::class.java)
+                    try {
+                        if (x11 && id != 0L)
+                            Compositor.nativeHostWindow(id, surface, data.getInt("width"), data.getInt("height"))
+                    } finally { surface?.release() }
+                }
+                CLOSE_WINDOW -> {
+                    if (x11 && id != 0L) Compositor.nativeCloseToplevel(id)
+                    else if (!x11 && started) Compositor.nativeCloseFocusedToplevel()
+                }
+                POINTER -> {
+                    if (drawing && x11 && id != 0L)
+                        Compositor.nativeHostInput(id, 0, message.arg1, data.getInt("x"), data.getInt("y"))
+                    else if (drawing && !x11) Compositor.nativeSendPointer(message.arg1, data.getInt("x"), data.getInt("y"))
+                }
+                KEY -> {
+                    if (drawing && x11 && id != 0L) Compositor.nativeHostInput(id, 1, message.arg1, message.arg2, 0)
+                    else if (drawing && !x11) Compositor.nativeSendKey(message.arg1, message.arg2)
+                }
+                CLIPBOARD -> if (started) {
+                    val text = data.getString("text", "")
+                    if (x11) x11Input?.sendClipboard(text) else Compositor.setClipboardText(text)
+                }
+                TEXT -> {
+                    val text = data.getString("text", "")
+                    val preedit = message.arg1 != 0
+                    if (x11) x11Input?.send(text, preedit)
+                    else if (preedit) Compositor.preeditText(text)
+                    else Compositor.commitText(text)
+                }
+                END -> stopSession()
+                else -> return false
+            }
+        } catch (error: Exception) {
+            notifyExit(error.message)
+        } catch (error: LinkageError) {
+            notifyExit(error.message)
+        }
+        return true
+    }
+
+    private fun attach(data: Bundle) {
+        val surface = data.getParcelable("surface", Surface::class.java)
+        if (surface == null) {
+            detach()
+            return
+        }
+        try {
+            val command = args?.toList() ?: return
+            if (x11) Os.setenv("NG_ADJACENT_X11_DIALOGS", "1", true) else Os.unsetenv("NG_ADJACENT_X11_DIALOGS")
+            val width = data.getInt("width")
+            val height = data.getInt("height")
+            if (!started) {
+                val directory = Files.createTempDirectory(cacheDir.toPath(), "wl-adjacent-").toFile()
+                socketDirectory = directory
+                val libraries = applicationInfo.nativeLibraryDir
+                System.load("$libraries/libwayland-server.so")
+                Compositor.load("$libraries/libdroiddeckwayland.so")
+                Compositor.nativeResizeOutput(width, height)
+                Compositor.nativeSetSessionDpi(dpi)
+                Compositor.nativeSetOutputRefreshRate(data.getFloat("refresh"))
+                Compositor.nativeSetZeroCopy(true)
+                Compositor.nativeStartWithSurface(surface, directory.path, null, null, libraries, true)
+                started = true
+            } else {
+                Compositor.nativeResizeOutput(width, height)
+                if (!drawing) Compositor.nativeSetSurface(surface)
+            }
+            if (!drawing) {
+                drawing = true
+                Compositor.nativeSetRenderOnCommit(true)
+                Choreographer.getInstance().postVsyncCallback(this)
+            }
+            if (worker == null) launchClient(command, checkNotNull(socketDirectory))
+        } finally {
+            surface.release()
+        }
+    }
+
+    private fun publishInput(token: Int, type: Int, active: Int, text: String? = null) {
+        handler.post {
+            if (generation != token) return@post
+            val message = Message.obtain(null, type, active, 0)
+            if (text != null) message.data.putString("text", text)
+            send(client, message)
+        }
+    }
+
+    private fun launchClient(command: List<String>, directory: File) {
+        val token = generation
+        val selected = space
+        val useX11 = x11
+        val density = dpi
+        Compositor.setServerFrameListener { visible -> if (!useX11) publishInput(token, SERVER_FRAME, if (visible) 1 else 0) }
+        Compositor.setMinimizeListener { publishInput(token, MINIMIZE, 0) }
+        Compositor.setClipboardListener { text -> if (text.length <= 65536) publishInput(token, CLIPBOARD, 0, text) }
+        Compositor.setTextFocusListener { active, _, _, _, _ ->
+            if (!useX11) publishInput(token, TEXT_FOCUS, if (active) 1 else 0)
+        }
+        if (useX11) {
+            try {
+                x11Input = X11Input({ active -> publishInput(token, TEXT_FOCUS, if (active) 1 else 0) },
+                    { text -> publishInput(token, CLIPBOARD, 0, text) })
+            } catch (error: IOException) {
+                Log.w("NGInput", "IBus bridge unavailable", error)
+            }
+        }
+        val inputSocket = x11Input?.socketName
+        worker = Thread({
+            var failureKind = GuestExecution.Kind.START_FAILED
+            val error = guestSlot.withLock {
+                if (generation != token) return@Thread
+                try {
+                    val guest = LinuxSpace(this, selected)
+                    SpaceAudio(this, guest, false).use { audio ->
+                        Fusion(guest).start(command, directory, false, useX11, inputSocket, density) {
+                            FusionAppearance.environment(this, guest, directory).toMutableMap().apply {
+                                try { put("PULSE_SERVER", audio.start()) }
+                                catch (failure: IOException) { Log.w("NGMic", "Adjacent session audio unavailable", failure) }
+                            }
+                        }.use { process ->
+                            failureKind = GuestExecution.Kind.INTERRUPTED
+                            handler.post { if (generation == token) child = process else process.stop() }
+                            readOutput(process, token)
+                            val outcome = process.await()
+                            Log.i("NGGuest", "FusionAdjacent ${guest.id()} $outcome")
+                            if (!outcome.succeeded() && outcome.kind() != GuestExecution.Kind.STOPPED)
+                                "并排应用" + MainActivity.describeGuestOutcome(outcome) else null
+                        }
+                    }
+                } catch (failure: Exception) {
+                    if (failure is InterruptedException) Thread.currentThread().interrupt()
+                    Log.e("NGGuest", "FusionAdjacent $failureKind", failure)
+                    failure.message
+                }
+            }
+            handler.post { if (generation == token) notifyExit(error) }
+        }, "fusion-adjacent-launch").also(Thread::start)
+    }
+
+    private fun readOutput(process: GuestExecution.Command, token: Int) {
+        try {
+            process.output().use { output ->
+                if (packageName == "dev.asl.ng.acceptance")
+                    output.bufferedReader().useLines { lines -> lines.forEach { Log.i("NGInput", it) } }
+                else output.transferTo(OutputStream.nullOutputStream())
+            }
+        } catch (error: IOException) {
+            if (generation == token) {
+                Log.w("NGGuest", "Unable to read adjacent guest output", error)
+                process.stop()
+            }
+        }
+    }
+
+    override fun onVsync(frame: Choreographer.FrameData) {
+        if (!drawing) return
+        if (x11 && frame.frameTimeNanos - lastHostPoll >= 60_000_000L) {
+            lastHostPoll = frame.frameTimeNanos
+            val current = Compositor.nativeHostIds()
+            val decorations = IntArray(current.size) {
+                (if (Compositor.nativeHostNeedsControls(current[it])) 1 else 0) or
+                    (if (Compositor.nativeHostIsDialog(current[it])) 2 else 0)
+            }
+            if (!hostIds.contentEquals(current) || !hostDecorations.contentEquals(decorations)) {
+                hostIds = current
+                hostDecorations = decorations
+                val message = Message.obtain(null, WINDOWS)
+                message.data.putLongArray("ids", current)
+                message.data.putIntArray("decorations", decorations)
+                send(client, message)
+            }
+        }
+        WaylandQaActivity.tagFrame(frame.preferredFrameTimeline.vsyncId)
+        Compositor.nativeVsync(frame.frameTimeNanos)
+        Choreographer.getInstance().postVsyncCallback(this)
+    }
+
+    private fun send(receiver: Messenger?, message: Message) {
+        try { receiver?.send(message) } catch (_: RemoteException) { /* Owner has left. */ }
+    }
+
+    private fun notifyExit(error: String?) {
+        val receiver = client
+        stopSession()
+        val response = Message.obtain(null, EXITED)
+        response.data.putString("error", error)
+        send(receiver, response)
+    }
+
+    override fun onConfigurationChanged(newConfig: Configuration) {
+        super.onConfigurationChanged(newConfig)
+        val directory = socketDirectory ?: return
+        try { FusionAppearance.update(this, directory) }
+        catch (error: IOException) { Log.w("NGFusion", "Could not update adjacent appearance", error) }
+    }
+
+    private fun detach() {
+        if (!drawing) return
+        drawing = false
+        Choreographer.getInstance().removeVsyncCallback(this)
+        Compositor.nativeSetSurface(null)
+    }
+
+    private fun stopSession() {
+        generation++
+        Compositor.setClipboardListener(null)
+        Compositor.setServerFrameListener(null)
+        Compositor.setMinimizeListener(null)
+        Compositor.setTextFocusListener(null)
+        x11Input?.close()
+        x11Input = null
+        args = null
+        client = null
+        for (id in hostIds) Compositor.nativeHostWindow(id, null, 0, 0)
+        hostIds = LongArray(0)
+        hostDecorations = IntArray(0)
+        detach()
+        child?.stop()
+        child = null
+        worker = null
+    }
+}

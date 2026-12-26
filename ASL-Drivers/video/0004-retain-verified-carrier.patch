@@ -1,0 +1,25 @@
+--- a/va/drm/va_drm.c
++++ b/va/drm/va_drm.c
+@@ -117,8 +117,20 @@
+         if (major(fd_stat.st_rdev) == 226 && minor(fd_stat.st_rdev) >= 128 &&
+             minor(fd_stat.st_rdev) <= 191)
+             node_type = DRM_NODE_RENDER;
+-        else if (stat("/dev/mali0", &mali_stat) || fd_stat.st_rdev != mali_stat.st_rdev)
+-            return NULL;
++        else {
++            /* A VA display may be destroyed after probing and created again
++             * for playback. Match the character device on every call, even
++             * if sysfs and /dev are no longer visible to this process. */
++            static dev_t verified_device;
++            dev_t verified = __atomic_load_n(&verified_device, __ATOMIC_ACQUIRE);
++            if (!verified || fd_stat.st_rdev != verified) {
++                if (stat("/dev/mali0", &mali_stat) ||
++                    !S_ISCHR(mali_stat.st_mode) || !mali_stat.st_rdev ||
++                    fd_stat.st_rdev != mali_stat.st_rdev)
++                    return NULL;
++                __atomic_store_n(&verified_device, mali_stat.st_rdev, __ATOMIC_RELEASE);
++            }
++        }
+     }
+ 
+     /* Create new entry */

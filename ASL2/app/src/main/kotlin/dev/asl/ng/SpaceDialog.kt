@@ -1,0 +1,116 @@
+package dev.asl.ng
+
+import android.app.Activity
+import android.graphics.Color
+import android.graphics.drawable.ColorDrawable
+import android.view.WindowManager
+import androidx.activity.ComponentDialog
+import androidx.compose.foundation.border
+import androidx.compose.foundation.isSystemInDarkTheme
+import androidx.compose.foundation.layout.*
+import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.text.BasicTextField
+import androidx.compose.foundation.verticalScroll
+import androidx.compose.runtime.*
+import androidx.compose.ui.Modifier
+import androidx.compose.ui.platform.ComposeView
+import androidx.compose.ui.text.TextRange
+import androidx.compose.ui.text.input.TextFieldValue
+import androidx.compose.ui.unit.dp
+import androidx.compose.ui.window.Dialog
+import top.yukonga.miuix.kmp.basic.Button
+import top.yukonga.miuix.kmp.basic.Card
+import top.yukonga.miuix.kmp.basic.Text
+import top.yukonga.miuix.kmp.theme.MiuixTheme
+import top.yukonga.miuix.kmp.theme.darkColorScheme
+import top.yukonga.miuix.kmp.theme.lightColorScheme
+import java.util.function.IntConsumer
+
+internal data class HomeAction(val title: String, val callback: Runnable, val enabled: Boolean = true)
+
+internal data class SpaceDialog(
+    val title: String,
+    val message: String? = null,
+    val actions: List<HomeAction> = emptyList(),
+    val input: Input? = null,
+    val dismissLabel: String = "返回",
+) {
+    data class Input(val hint: String, val value: String, val confirm: String, val submit: (String) -> Unit)
+}
+
+internal object WindowMenu {
+    @JvmStatic
+    fun options(activity: Activity, title: String, labels: Array<String>, selected: Int, choose: IntConsumer) {
+        show(activity, SpaceDialog(title, actions = labels.mapIndexed { index, label ->
+            HomeAction(if (index == selected) "$label · 已选" else label, Runnable { choose.accept(index) })
+        }))
+    }
+
+    fun show(activity: Activity, model: SpaceDialog) {
+        if (activity.isFinishing || activity.isDestroyed) return
+        val menu = ComponentDialog(activity)
+        menu.setContentView(ComposeView(menu.context).apply {
+            setContent {
+                MiuixTheme(if (isSystemInDarkTheme()) darkColorScheme() else lightColorScheme()) {
+                    SpaceDialogContent(model, menu::dismiss)
+                }
+            }
+        })
+        menu.window?.setBackgroundDrawable(ColorDrawable(Color.TRANSPARENT))
+        menu.show()
+        menu.window?.setLayout((activity.resources.displayMetrics.widthPixels * 0.85f).toInt()
+            .coerceAtMost(FusionChrome.dp(activity, 400)), WindowManager.LayoutParams.WRAP_CONTENT)
+    }
+}
+
+@Composable
+internal fun SpaceDialog(model: SpaceDialog, dismiss: () -> Unit) {
+    Dialog(onDismissRequest = dismiss) {
+        SpaceDialogContent(model, dismiss)
+    }
+}
+
+@Composable
+internal fun SpaceDialogContent(model: SpaceDialog, dismiss: () -> Unit) {
+        Card(Modifier.fillMaxWidth()) {
+            Column(Modifier.padding(16.dp), verticalArrangement = Arrangement.spacedBy(12.dp)) {
+                Text(model.title, style = MiuixTheme.textStyles.title3)
+                model.message?.let { Text(it) }
+                if (model.actions.isNotEmpty()) {
+                    Column(
+                        Modifier.heightIn(max = 360.dp).verticalScroll(rememberScrollState()),
+                        verticalArrangement = Arrangement.spacedBy(6.dp),
+                    ) {
+                        model.actions.forEach { action ->
+                            Button(
+                                onClick = { dismiss(); action.callback.run() },
+                                enabled = action.enabled,
+                                modifier = Modifier.fillMaxWidth(),
+                            ) { Text(action.title) }
+                        }
+                    }
+                }
+                val input = model.input
+                if (input != null) {
+                    var value by remember(input) {
+                        mutableStateOf(TextFieldValue(input.value, TextRange(0, input.value.length)))
+                    }
+                    val colors = MiuixTheme.colorScheme
+                    BasicTextField(
+                        value, { value = it },
+                        modifier = Modifier.fillMaxWidth().border(1.dp, colors.onSurface).padding(12.dp),
+                        textStyle = MiuixTheme.textStyles.body1.copy(color = colors.onSurface),
+                        singleLine = true,
+                        decorationBox = { field ->
+                            Box {
+                                if (value.text.isEmpty()) Text(input.hint)
+                                field()
+                            }
+                        },
+                    )
+                    Button(onClick = { dismiss(); input.submit(value.text) }) { Text(input.confirm) }
+                }
+                Button(onClick = dismiss) { Text(model.dismissLabel) }
+            }
+        }
+}

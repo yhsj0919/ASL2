@@ -1,0 +1,110 @@
+package dev.asl.ng
+
+import android.app.Activity
+import android.os.Bundle
+import android.system.Os
+import android.util.Log
+import android.view.Choreographer
+import android.view.SurfaceHolder
+import android.view.SurfaceView
+import com.droiddeck.launcher.wayland.WaylandCompositor
+import java.io.File
+import java.nio.file.Files
+
+abstract class WaylandActivity : Activity(), SurfaceHolder.Callback, Choreographer.VsyncCallback {
+    private companion object {
+        // One native compositor per process. Reattachment replaces only its Android output.
+        private lateinit var socketDirectory: File
+        private var started = false
+        private var owner: WaylandActivity? = null
+
+        private fun prepareSocketDirectory(cache: File) {
+            if (!::socketDirectory.isInitialized) {
+                socketDirectory = Files.createTempDirectory(cache.toPath(), "wl-").toFile()
+            }
+        }
+    }
+
+    @JvmField protected var running = false
+
+    override fun onCreate(state: Bundle?) {
+        super.onCreate(state)
+        val acceptance = packageName == "dev.asl.ng.acceptance"
+        if (this is WaylandQaActivity && !acceptance) {
+            finish()
+            return
+        }
+        try {
+            prepareSocketDirectory(cacheDir)
+            if (acceptance) Os.setenv("NG_PRESENT_FENCE_TRACE", "1", true)
+            val nativeDir = applicationInfo.nativeLibraryDir
+            System.load("$nativeDir/libwayland-server.so")
+            WaylandCompositor.load("$nativeDir/libdroiddeckwayland.so")
+        } catch (error: Exception) {
+            failCompositor(error)
+            return
+        } catch (error: LinkageError) {
+            failCompositor(error)
+            return
+        }
+        val view = createRenderSurface()
+        view.holder.addCallback(this)
+        installView(view)
+    }
+
+    private fun failCompositor(error: Throwable) {
+        Log.e("NGWayland", "Unable to initialize compositor", error)
+        finish()
+    }
+
+    protected open fun createRenderSurface() = SurfaceView(this)
+    protected open fun sessionDpi() = 96
+    protected open fun installView(view: SurfaceView) { setContentView(view) }
+    protected open fun connected(dir: File) = Unit
+
+    override fun surfaceCreated(holder: SurfaceHolder) = Unit
+
+    override fun surfaceChanged(holder: SurfaceHolder, format: Int, width: Int, height: Int) {
+        WaylandCompositor.nativeResizeOutput(width, height)
+        if (running) return
+        WaylandCompositor.nativeSetSessionDpi(sessionDpi())
+        WaylandCompositor.nativeSetOutputRefreshRate(display!!.refreshRate)
+        WaylandCompositor.nativeSetZeroCopy(true)
+        if (!started) {
+            WaylandCompositor.nativeStartWithSurface(holder.surface, socketDirectory.path,
+                null, null, applicationInfo.nativeLibraryDir, true)
+            started = true
+        } else {
+            WaylandCompositor.nativeSetSurface(holder.surface)
+        }
+        owner = this
+        WaylandCompositor.nativeSetRenderOnCommit(true)
+        running = true
+        connected(socketDirectory)
+        Log.i("NGWayland", "socket=${File(socketDirectory, "wayland-0")}")
+        Choreographer.getInstance().postVsyncCallback(this)
+    }
+
+    override fun onVsync(data: Choreographer.FrameData) {
+        if (!running || owner !== this) return
+        WaylandQaActivity.tagFrame(data.preferredFrameTimeline.vsyncId)
+        WaylandCompositor.nativeVsync(data.frameTimeNanos)
+        Choreographer.getInstance().postVsyncCallback(this)
+    }
+
+    override fun surfaceDestroyed(holder: SurfaceHolder) {
+        if (!running) return
+        running = false
+        Choreographer.getInstance().removeVsyncCallback(this)
+        if (owner === this) {
+            owner = null
+            WaylandCompositor.nativeSetSurface(null)
+        }
+    }
+}
+
+class WaylandQaActivity : WaylandActivity() {
+    companion object {
+        @JvmStatic external fun tagFrame(id: Long)
+    }
+}

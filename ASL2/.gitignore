@@ -1,0 +1,4 @@
+.stage/
+.gradle/
+build/
+local.properties

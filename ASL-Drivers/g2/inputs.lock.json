@@ -1,0 +1,85 @@
+{
+  "id": "gpu.panvk.g2",
+  "version": "079c7bf-asl.c45cab5",
+  "guest": "linux-arm64-glibc",
+  "device": "/dev/mali0",
+  "mesa": "26.3.2",
+  "inputs": [
+    {
+      "path": "ASL/app/src/main/assets/runtime/gpu/libvulkan_panvk_g2.so",
+      "sha256": "51c6c6e55ad704dd55bb45bbbc171eccb66cc5ddaeae182ef78628b0f417bbc5"
+    },
+    {
+      "path": "ASL/app/src/main/assets/runtime/gpu/mesa/libegl-mesa0_26.3.2-0ubuntu0+asl1_arm64.deb",
+      "sha256": "b626aa0fd0100aaa3b97e1b754adc1ebe1a274a176d394c97ee5115b0362bcd7"
+    },
+    {
+      "path": "ASL/app/src/main/assets/runtime/gpu/mesa/libgbm-dev_26.3.2-0ubuntu0+asl1_arm64.deb",
+      "sha256": "c63167add8a453ebb676e96f4953afedddfe88d14b7cbe5a304bb4295f296e44"
+    },
+    {
+      "path": "ASL/app/src/main/assets/runtime/gpu/mesa/libgbm1_26.3.2-0ubuntu0+asl1_arm64.deb",
+      "sha256": "b1a2cfcb734e1958f2b500d674b4e9a95009561f34ba861b2a7e2112805e7c55"
+    },
+    {
+      "path": "ASL/app/src/main/assets/runtime/gpu/mesa/libgl1-mesa-dri_26.3.2-0ubuntu0+asl1_arm64.deb",
+      "sha256": "7a1ba26e49a56933d6c4731198d0353ebf9ccbd5af460251fc3a3b035d931595"
+    },
+    {
+      "path": "ASL/app/src/main/assets/runtime/gpu/mesa/libglx-mesa0_26.3.2-0ubuntu0+asl1_arm64.deb",
+      "sha256": "cf846b071f4645c1c72a2ca7a2a038448e9503bb05cbfb84f04937cf4af3744c"
+    },
+    {
+      "path": "ASL/app/src/main/assets/runtime/gpu/mesa/mesa-libgallium_26.3.2-0ubuntu0+asl1_arm64.deb",
+      "sha256": "a30fdf218f1854f0ae57001a9da0847ec4944a2df7bcdc9788485ebe1a09f630"
+    },
+    {
+      "path": "ASL/app/src/main/assets/runtime/gpu/mesa/mesa-vulkan-drivers_26.3.2-0ubuntu0+asl1_arm64.deb",
+      "sha256": "703e7bca264a38ba7a47ff4bdefb63a5f589399430d582ed89e1831ea14ae446"
+    },
+    {
+      "path": "ASL/dependencies/runtime/gpu/panvk-g2-079c7bf-asl.tar.gz",
+      "sha256": "d3bd093696e4b9fd3f156c8edf71e57b93664b7bd196d12354bcb2efcdd08926"
+    },
+    {
+      "path": "ASL/dependencies/runtime/gpu/build-g2-panvk.sh",
+      "sha256": "1205f83fdf1936f042af39559afaa273efaa4ced683c36601b3f497d60270dfc"
+    },
+    {
+      "path": "ASL/dependencies/runtime/gpu/build-mesa.sh",
+      "sha256": "5639877251ea822ed2f281b5f05656a811054264a854cd33037e9de21065960f"
+    },
+    {
+      "path": "ASL/dependencies/runtime/gpu/mesa-wsi-cad5ef5.tar.gz",
+      "sha256": "ba000a02b6ba483af9d7280e187060e9d690c876fa7b27ddc0e9a53a90c3be68"
+    },
+    {
+      "path": "inputs/mesa-26.3.2.tar.xz",
+      "sha256": "a517285df253e605b5f5cb3ed600c2b2d44540e32ce46aa118d244bec89b103d"
+    },
+    {
+      "path": "inputs/Vulkan-Headers-1.4.365.tar.gz",
+      "sha256": "ed832b3292cce324ebba6522fd2d3004bf1b797fa49bfbcad0b302ff23d56abc"
+    },
+    {
+      "path": "inputs/wayland-protocols-1.49.tar.xz",
+      "sha256": "ec4c8f74942d6dff7ace8b4ce4764f0ef9ff618a935d974ea77edee2ad240b14"
+    },
+    {
+      "path": "inputs/mesa-packages/libwayland-client0_1.24.0-2_arm64.deb",
+      "sha256": "8459ccec5bdd6aa15dd1e75ea450d97e514f8448e529c4fd08cc036f23f4235a"
+    },
+    {
+      "path": "ASL/app/src/main/jniLibs/arm64-v8a/libwayland-server.so",
+      "sha256": "a91324057096185e01a14fc8bdce499762134f91cdd58c08b3ba24d5284c545d"
+    },
+    {
+      "path": "ASL/app/src/main/jniLibs/arm64-v8a/libdroiddeckwayland.so",
+      "sha256": "8f235031adfd7e5046d124f5111558277f6ebdf3de61380f9d87d03f13268552"
+    },
+    {
+      "path": "baseline/apt/ubuntu-build-repo/pool/main/v/vulkan-loader/libvulkan1_1.4.341.0-1_arm64.deb",
+      "sha256": "8d9391a08e98feaf791911f0c1ef56f7b272e65a555a432514b7a34c2e63251a"
+    }
+  ]
+}

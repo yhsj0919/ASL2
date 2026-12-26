@@ -1,0 +1,38 @@
+<manifest xmlns:android="http://schemas.android.com/apk/res/android">
+    <uses-permission android:name="android.permission.INTERNET" />
+    <uses-permission android:name="android.permission.ACCESS_NETWORK_STATE" />
+    <uses-permission android:name="android.permission.RECORD_AUDIO" />
+    <application android:label="ASL NG Phase 1" android:theme="@android:style/Theme.Material.NoActionBar"
+        android:allowBackup="false">
+        <provider android:name=".SpaceAudioProvider" android:authorities="${applicationId}.space-audio"
+            android:exported="false" />
+        <activity android:name="dev.asl.ng.TerminalComparisonActivity" android:exported="${terminalQaExported}" />
+        <activity android:name=".MicrophoneActivity" android:exported="false" />
+        <activity android:name=".AdminTerminalActivity" android:exported="false" />
+        <activity android:name=".AccelerometerActivity" android:exported="false" />
+        <activity android:name=".WaylandQaActivity" android:exported="${terminalQaExported}"
+            android:process=":wayland_qa" />
+        <service android:name=".FusionAdjacentService" android:exported="false" android:process=":fusion_adjacent" />
+        <activity android:name=".KdeDesktopActivity" android:exported="false" android:process=":kde_desktop"
+            android:taskAffinity="dev.asl.ng.kde_desktop" android:launchMode="singleTask"
+            android:resizeableActivity="true"
+            android:configChanges="orientation|screenSize|smallestScreenSize|screenLayout|keyboardHidden|uiMode" />
+        <activity android:name=".FusionActivity" android:exported="false" android:process=":fusion"
+            android:taskAffinity="dev.asl.ng.fusion.first" android:launchMode="singleTask"
+            android:resizeableActivity="true"
+            android:configChanges="orientation|screenSize|smallestScreenSize|screenLayout|keyboardHidden|uiMode" />
+        <activity android:name=".FusionActivity$SecondWindow" android:exported="false" android:process=":fusion_second"
+            android:taskAffinity="dev.asl.ng.fusion.second" android:launchMode="singleTask"
+            android:resizeableActivity="true"
+            android:configChanges="orientation|screenSize|smallestScreenSize|screenLayout|keyboardHidden|uiMode" />
+        <activity android:name=".MainActivity" android:exported="true"
+            android:configChanges="orientation|screenSize|keyboardHidden">
+            <intent-filter>
+                <action android:name="android.intent.action.MAIN"/>
+                <category android:name="android.intent.category.LAUNCHER"/>
+            </intent-filter>
+        </activity>
+    </application>
+</manifest>
+
+
