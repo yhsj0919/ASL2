@@ -41,7 +41,9 @@ Ubuntu 26.04 验收空间没有安装 libavcodec，G2 自身也不提供 H.264 �
 - [客体入口](../../ASL-Runtime-NG/runtime/inode/session-device.c) 将当前租约的套接字显示为 `/dev/video-ng-dec`，lstat 返回它的真实套接字类型。仅启动者能沿这个入口建立连接。受限子进程仍须由自己的应用按原有规则分发已打开的 FD。该接口只覆盖当前会话的 H.264 解码子集，不提供摄像头、任意设备 ioctl、多平面或完整 V4L2 驱动功能。
 - [兼容解码模块](ng_h264_m2m.c) 在独立精简版 FFmpeg 的临时源码副本中替换 H.264 V4L2 M2M 构建对象。保留 FFmpeg 解析、码流转换和排空机制，输出 DRM PRIME。AVFrame 最后一个引用释放后才允许再次入队。没有改浏览器、归档原件或系统 FFmpeg。当前以会话目录作为末位搜索路径，仅在已检查的发行版库目录均找不到 libavcodec.so.53 至 .63 时附带这个精简版。已有完整发行版库的空间需另验能否得到相同输出格式。
 
-[Debian 13 和 Fedora 43 的实播记录](../../ASL-Runtime-NG/docs/玄戒浏览器视频帧率.md#debian-13-与-fedora-43-基本播放)覆盖两段本地 H.264。双浏览器均使用原版 ARM64 程序和普通用户。独立验收包的 `browserVideoTrial` 入口只允许两个测试发行版的 1 号空间，预先设置对应的一次性标记。设置 `NG_VIDEO_DISTRO=debian` 或 `fedora` 并以 `NG_LOCAL_VIDEO=720p30` 和 `bframes60` 分别运行。在已有日志上执行 `compare-playback.py --include-space` 以核对每段实际使用的驱动。共享精简 FFmpeg 的 `libavcodec.so.62` SHA-256 为 `d5eb3f8c89ee07c8c3256921c9a1a9b65997d5b558d63dedd8e38c58ac8c31af`。
+[Debian 13 和 Fedora 43 的实播记录](../../ASL-Runtime-NG/docs/玄戒浏览器视频帧率.md#debian-13-与-fedora-43-基本播放)覆盖两段本地 H.264。双浏览器均使用原版 ARM64 程序和普通用户。独立验收包的 `browserVideoTrial` 入口只允许 Ubuntu 51、Debian 1 和 Fedora 1，预先设置对应的一次性标记。设置 `NG_VIDEO_DISTRO=debian` 或 `fedora` 并以 `NG_LOCAL_VIDEO=720p30` 和 `bframes60` 分别运行。在已有日志上执行 `compare-playback.py --include-space` 以核对每段实际使用的驱动。共享精简 FFmpeg 的 `libavcodec.so.62` SHA-256 为 `d5eb3f8c89ee07c8c3256921c9a1a9b65997d5b558d63dedd8e38c58ac8c31af`。
+
+[Chrome 冷启动](tests/chrome-cold-start.cjs)使用单次授权标记 `cache/qa-browser-<发行版>-<编号>-chrome`，固定普通用户 Ubuntu 51 为 ngfusionqa，另两个空间为 nguserqa。只将本次启动记录里的回环调试端口转发到本机，执行 `node chrome-cold-start.cjs <发行版> <本机端口> <浏览器端点路径>`，复核本地 qa.html 和 720p30.mp4 的首帧后正常关闭。保存每轮同前缀的 `-request.txt`（设备发起前月日、时分秒及毫秒）、`-start.txt`（am start 输出）、`-launch.log`（NGStartTiming、NGTree 和 NGFusion）、`-cdp.json`（脚本输出）和 `-exit.log`（NGTree、NGGuest、NGFirstFrame 和 DroidDeckVenc）。用 `python summarize-cold-start.py <前缀> ...` 生成[计量表](../../ASL-Runtime-NG/docs/玄戒Chrome冷启动.csv)。原始日志只保存在本地。
 
 ### 重建与独立验证
 

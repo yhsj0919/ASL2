@@ -140,16 +140,19 @@ class TerminalComparisonActivity : ComponentActivity() {
     private fun openBrowserTrial() {
         val distribution = distro
         val browser = intent.getStringExtra("browser")
-        if (distribution !in setOf("debian", "fedora") || browser !in setOf("chrome", "firefox")) {
+        if (distribution !in setOf("ubuntu", "debian", "fedora") || browser !in setOf("chrome", "firefox")) {
             finish()
             return
         }
-        if (!java.io.File(cacheDir, "qa-browser-$distribution-1-$browser").delete()) {
+        val ubuntu = distribution == "ubuntu"
+        val number = if (ubuntu) 51 else 1
+        val account = if (ubuntu) "ngfusionqa" else "nguserqa"
+        if (!java.io.File(cacheDir, "qa-browser-$distribution-$number-$browser").delete()) {
             finish()
             return
         }
         val directory = "/tmp/ng-scope-158"
-        val page = "file:///home/nguserqa/ng10-video/qa.html"
+        val page = "file:///home/$account/ng10-video/qa.html"
         val arguments = if (browser == "chrome") arrayOf(
             "$directory/opt/google/chrome/google-chrome", "--no-first-run", "--no-default-browser-check",
             "--enable-logging=stderr", "--v=1", "--user-data-dir=$directory/profiles/chrome",
@@ -159,7 +162,8 @@ class TerminalComparisonActivity : ComponentActivity() {
             "--remote-debugging-port", "0", page
         )
         startActivity(Intent(this, FusionActivity::class.java)
-            .putExtra("space", 1).putExtra("accountUid", 1000L)
+            .putExtra("requestedAtNanos", SystemClock.elapsedRealtimeNanos())
+            .putExtra("space", number).putExtra("accountUid", if (ubuntu) 1001L else 1000L)
             .putExtra("qaClipboardDistro", distribution).putExtra("qaDisplayOnly", true)
             .putExtra("title", "$distribution · $browser").putExtra("startFullscreen", true)
             .putExtra("args", arguments))
