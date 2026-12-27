@@ -72,21 +72,37 @@ func TestImageCommand(t *testing.T) {
 		if err := os.WriteFile(filepath.Join(bin, name), []byte(data), 0755); err != nil {
 			t.Fatal(err)
 		}
+		// QA sessions may inherit umask 0077. The fixture requires a
+		// world-executable file, regardless of the harness umask.
+		if err := os.Chmod(filepath.Join(bin, name), 0755); err != nil {
+			t.Fatal(err)
+		}
+		if st, err := os.Lstat(filepath.Join(bin, name)); err != nil || st.Mode().Perm() != 0755 {
+			t.Fatalf("unexpected fixture %s: %v %v", name, st, err)
+		}
 	}
 	for name, dest := range map[string]string{"bin": "/usr/bin", "cmd": "../../../../bin/entry", "loop": "loop", "outside": "/proc/self/exe"} {
 		if err := os.Symlink(dest, filepath.Join(root, name)); err != nil {
 			t.Fatal(err)
 		}
 	}
+	for _, tc := range []struct{ cwd, path, name string }{
+		{"/usr", "bin", "sh"}, {"/usr/bin", ":/missing", "sh"}, {"/usr", "", "./bin/sh"},
+	} {
+		got, err := imageCommand(root, tc.cwd, []string{"PATH=" + tc.path}, []string{tc.name})
+		if err != nil || got[0] != "/usr/bin/sh" {
+			t.Fatalf("%v: %v %v", tc, got, err)
+		}
+	}
 	for _, cmd := range []string{"entry", "/cmd", "/bin/entry"} {
-		got, err := imageCommand(root, []string{"PATH=/bin"}, []string{cmd, "a b", "$x"})
+		got, err := imageCommand(root, "/", []string{"PATH=/bin"}, []string{cmd, "a b", "$x"})
 		want := []string{"/usr/bin/sh", "/usr/bin/entry", "a b", "$x"}
 		if err != nil || !reflect.DeepEqual(got, want) {
 			t.Fatalf("%s: %v %v", cmd, got, err)
 		}
 	}
 	for _, cmd := range []string{"/outside", "recursive", "/loop", "/bin/missing"} {
-		if _, err := imageCommand(root, nil, []string{cmd}); err == nil {
+		if _, err := imageCommand(root, "/", nil, []string{cmd}); err == nil {
 			t.Fatal(cmd)
 		}
 	}

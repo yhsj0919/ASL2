@@ -206,6 +206,12 @@ go build -trimpath -buildvcs=false -o ng-compose ASL-Runtime-NG/runtime/compose/
 
 双栈和重启使用 `dual` 用例及 [net-dual.sh](qa-assets/container/net-dual.sh)，镜像同上。该用例会停止自己的测试容器并重启当前空间的 Docker 引擎，只能在独立验收空间执行。测试使用 172.30.80.0/24 到 172.30.82.0/24，以及 fd42:81::/64 和 fd42:82::/64。按进程保存 dual-ubuntu.log、dual-debian.log 和 dual-fedora.log，运行 `python verify.py 日志目录 dual`。
 
+## Linux 容器目录与卷验收
+
+在独立测试空间预置 ARM64 的 `ubuntu:24.04`，执行 `bash verify-linux-volume.sh`。脚本使用断网容器，检查相对 PATH、链接、工作目录恢复、跨卷移动及只读卷。每次创建两个临时卷并在退出时回收。预期输出 `NG-LINUX-OK`，中途对只读卷写入、删除和改权限报错是预期行为。此项使用 docker run，未验证旧版 Compose 导入转换。
+
+NG 的 OCI 组件和文件系统钩子需要配套更新。容器内的扩展属性接口报告 EOPNOTSUPP，模式位可用，不保证 ACL 和文件能力保真。
+
 ## 镜像解包验收
 
 在独立验收空间运行 bash verify-dir-mode.sh 检查受限目录的导入与导出。Docker 面向共享宿主内核的 Linux 容器，不集成 Windows 虚拟机、QEMU 或 AVF。

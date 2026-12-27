@@ -118,7 +118,7 @@ static int ng_listener(int trace_go) {
 #ifndef NG_SCOPED_ABI
         BPF_JUMP(BPF_JMP|BPF_JEQ|BPF_K,SYS_getdents64,0,1),
         BPF_STMT(BPF_RET|BPF_K,(trace_go && ng_peer_view)?SECCOMP_RET_USER_NOTIF:SECCOMP_RET_ALLOW),
-        GO_TRACE(execve), GO_TRACE(chdir), GO_TRACE(bind), GO_TRACE(connect),
+        GO_TRACE(execve), GO_TRACE(chdir), GO_TRACE(fchdir), GO_TRACE(bind), GO_TRACE(connect),
         GO_TRACE(getsockname), GO_TRACE(getpeername),
         BPF_JUMP(BPF_JMP|BPF_JEQ|BPF_K,SYS_setresuid,0,1),
         BPF_STMT(BPF_RET|BPF_K,(trace_go && ng_peer_view)?SECCOMP_RET_USER_NOTIF:SECCOMP_RET_ALLOW),
@@ -1130,7 +1130,7 @@ static long ng_static_request(int listener, struct seccomp_notif *q, unsigned *f
              * labels, or a capability-writing operation. */
             if(strcmp(key,"security.capability")) {errno=ENOTSUP;return -1;}
         }
-        int dir;
+        int dir,fsroot=-1;
         if(job && nr==SYS_statfs){
             if(ng_step_path(job,pid,AT_FDCWD,path))return -1;
             int root=ng_volume_at(job->mounts.bridge,pid,AT_FDCWD,path);
@@ -1138,6 +1138,7 @@ static long ng_static_request(int listener, struct seccomp_notif *q, unsigned *f
                 if(ng_image_resolve(mount_view->anchor-1,path,1,job->mounts.bridge))return -1;
                 root=ng_volume_at(job->mounts.bridge,pid,AT_FDCWD,path);
             }
+            fsroot=root;
             dir=ng_mount_child(root>=0?root:mount_view->anchor-1,pid,AT_FDCWD,path);
         }else dir=ng_child_base(pid,AT_FDCWD,path);
         if(dir==-1) return -1;
@@ -1147,6 +1148,7 @@ static long ng_static_request(int listener, struct seccomp_notif *q, unsigned *f
         if(nr==SYS_statfs) {
             struct statfs out;
             int result=ng_host_call(SYS_fstatfs,fd,&out,0,0,0);
+            if(!result && job && ng_readonly_volume(job->mounts.bridge,fsroot))out.f_flags|=1; /* ST_RDONLY */
             if(!result && ng_guest_copy(pid,&out,a[1],sizeof(out),1)!=sizeof(out)) {
                 errno=EFAULT;result=-1;
             }
@@ -1409,7 +1411,7 @@ static long ng_static_request(int listener, struct seccomp_notif *q, unsigned *f
         if(ng_step_path(job,pid,a[0],path))return -1;
         volume_fd=ng_volume_at(job->mounts.bridge,pid,a[0],path);
         if(volume_fd<0 && *path=='/') {
-            int follow=nr!=SYS_renameat && nr!=SYS_renameat2 && nr!=SYS_unlinkat && nr!=SYS_linkat &&
+            int follow=nr!=SYS_readlinkat && nr!=SYS_renameat && nr!=SYS_renameat2 && nr!=SYS_unlinkat && nr!=SYS_linkat &&
                 !(nr==SYS_fchownat && (a[4]&AT_SYMLINK_NOFOLLOW)) &&
                 !(nr==SYS_openat && (a[2]&O_NOFOLLOW)) &&
                 !(nr==SYS_newfstatat && (a[3]&AT_SYMLINK_NOFOLLOW)) &&
@@ -1417,6 +1419,8 @@ static long ng_static_request(int listener, struct seccomp_notif *q, unsigned *f
             if(ng_image_resolve(mount_view->anchor-1,path,follow,job->mounts.bridge)) return -1;
             volume_fd=ng_volume_at(job->mounts.bridge,pid,a[0],path);
         }
+        if((nr==SYS_faccessat || nr==SYS_faccessat2) && (a[2]&W_OK) &&
+           ng_readonly_volume(job->mounts.bridge,volume_fd)){errno=EROFS;return -1;}
         if((nr==SYS_openat && (a[2]&(O_CREAT|O_TRUNC|O_ACCMODE|O_APPEND))) ||
            nr==SYS_renameat || nr==SYS_renameat2 || nr==SYS_unlinkat || nr==SYS_mkdirat || nr==SYS_fchownat || nr==SYS_linkat) {
             if(ng_readonly_volume(job->mounts.bridge,volume_fd)){errno=EROFS;return -1;}
@@ -1518,7 +1522,13 @@ static long ng_static_request(int listener, struct seccomp_notif *q, unsigned *f
             memcpy(path, dst, length + 1);
         }
         size_t cap = a[3] > sizeof(dst) ? sizeof(dst) : a[3];
-        int dir = ng_child_base(pid, a[0], path);
+        int dir;
+#ifndef NG_SCOPED_ABI
+        if(rooted && *path)
+            dir=ng_mount_parent(volume_fd>=0?volume_fd:mount_view->anchor-1,pid,a[0],path,1);
+        else
+#endif
+            dir=ng_child_base(pid,a[0],path);
         if (dir == -1) return -1;
         ssize_t length = readlinkat(dir, path, dst, cap);
         if (dir >= 0) ng_finish(dir, length);

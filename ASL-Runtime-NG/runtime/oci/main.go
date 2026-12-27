@@ -490,7 +490,7 @@ func imagePath(root, path string) (string, error) {
 	return base, nil
 }
 
-func imageCommand(root string, env, args []string) ([]string, error) {
+func imageCommand(root, cwd string, env, args []string) ([]string, error) {
 	path := "/usr/local/bin:/usr/bin:/bin"
 	for _, v := range env {
 		if strings.HasPrefix(v, "PATH=") {
@@ -500,13 +500,18 @@ func imageCommand(root string, env, args []string) ([]string, error) {
 	for depth := 0; depth < 5; depth++ {
 		name := args[0]
 		var choices []string
+		// Preserve .. until imagePath expands intermediate guest links.
 		if strings.Contains(name, "/") {
-			choices = []string{filepath.Join("/", name)}
+			if !filepath.IsAbs(name) {
+				name = cwd + "/" + name
+			}
+			choices = []string{name}
 		} else {
-			for _, dir := range filepath.SplitList(path) {
-				if filepath.IsAbs(dir) {
-					choices = append(choices, filepath.Join(dir, name))
+			for _, dir := range strings.Split(path, ":") {
+				if !filepath.IsAbs(dir) {
+					dir = cwd + "/" + dir
 				}
+				choices = append(choices, dir+"/"+name)
 			}
 		}
 		var file string
@@ -795,10 +800,7 @@ func (o options) inspect() (*job, error) {
 		return nil, fmt.Errorf("workdir: %w", e)
 	}
 	p.Cwd = cwd
-	if !filepath.IsAbs(p.Args[0]) && strings.Contains(p.Args[0], "/") {
-		p.Args[0] = filepath.Join(cwd, p.Args[0])
-	}
-	resolvedArgs, resolveErr := imageCommand(root, p.Env, p.Args)
+	resolvedArgs, resolveErr := imageCommand(root, p.Cwd, p.Env, p.Args)
 	if resolveErr != nil {
 		return nil, resolveErr
 	}
@@ -1175,13 +1177,14 @@ func (o options) inspect() (*job, error) {
 			strings.ContainsAny(m.Source+m.Destination, " \t\r\n\x00") || len(m.Destination) >= 128 || volumes >= 16 {
 			return nil, fmt.Errorf("unsupported volume %s %s at %s %v", m.Type, m.Source, m.Destination, m.Options)
 		}
+		kind := "V"
 		for _, flag := range m.Options {
 			if flag == "ro" || flag == "rro" {
-				return nil, errors.New("read-only volume unsupported")
+				kind = "O"
 			}
 		}
 		volumes++
-		plan.WriteString("V " + m.Destination + " " + m.Source + "\n")
+		plan.WriteString(kind + " " + m.Destination + " " + m.Source + "\n")
 	}
 	var manifest string
 	if plan.Len() > 0 {
@@ -1369,6 +1372,18 @@ func profile(port uint16, volume bool, network uint64, terminal, managed, pager 
 	)
 	filters := []syscall.SockFilter{{Code: load, K: 4}, {Code: equal, K: arch, Jt: 1},
 		{Code: ret, K: deny}, {Code: load, K: 0}}
+	// Container files expose mode bits, not the backing store's xattrs.
+	// Report the missing filesystem feature so metadata-aware tools can
+	// use chmod, without granting access to Android labels or NG metadata.
+	for _, nr := range []uint32{
+		syscall.SYS_GETXATTR, syscall.SYS_LGETXATTR, syscall.SYS_FGETXATTR,
+		syscall.SYS_LISTXATTR, syscall.SYS_LLISTXATTR, syscall.SYS_FLISTXATTR,
+		syscall.SYS_SETXATTR, syscall.SYS_LSETXATTR, syscall.SYS_FSETXATTR,
+		syscall.SYS_REMOVEXATTR, syscall.SYS_LREMOVEXATTR, syscall.SYS_FREMOVEXATTR,
+	} {
+		filters = append(filters, syscall.SockFilter{Code: equal, K: nr, Jf: 1},
+			syscall.SockFilter{Code: ret, K: 0x00050000 | uint32(syscall.EOPNOTSUPP)})
+	}
 	if managed {
 		for _, nr := range []uint32{syscall.SYS_CLOSE, syscall.SYS_DUP3} {
 			filters = append(filters, syscall.SockFilter{Code: equal, K: nr, Jf: 1}, syscall.SockFilter{Code: ret, K: 0x7ff00000}) // SECCOMP_RET_TRACE
@@ -1490,7 +1505,7 @@ func profile(port uint16, volume bool, network uint64, terminal, managed, pager 
 	if port == 0 && (terminal || volume) {
 		// Operations for supervised server jobs only. A missing tracer makes
 		// SECCOMP_RET_TRACE fail closed. No CLONE_PARENT or CLONE_UNTRACED.
-		for _, nr := range []uint32{syscall.SYS_SIGNALFD4, syscall.SYS_WAIT4, syscall.SYS_WAITID, syscall.SYS_GETPGID, syscall.SYS_GETSID, syscall.SYS_SETSID, syscall.SYS_UMASK, syscall.SYS_SETITIMER, syscall.SYS_RT_SIGSUSPEND, syscall.SYS_RT_SIGTIMEDWAIT, syscall.SYS_RT_SIGPENDING, syscall.SYS_CHDIR, syscall.SYS_DUP, syscall.SYS_DUP3, syscall.SYS_PREADV, syscall.SYS_PWRITEV, syscall.SYS_FLOCK} {
+		for _, nr := range []uint32{syscall.SYS_FCHDIR, syscall.SYS_SIGNALFD4, syscall.SYS_WAIT4, syscall.SYS_WAITID, syscall.SYS_GETPGID, syscall.SYS_GETSID, syscall.SYS_SETSID, syscall.SYS_UMASK, syscall.SYS_SETITIMER, syscall.SYS_RT_SIGSUSPEND, syscall.SYS_RT_SIGTIMEDWAIT, syscall.SYS_RT_SIGPENDING, syscall.SYS_CHDIR, syscall.SYS_DUP, syscall.SYS_DUP3, syscall.SYS_PREADV, syscall.SYS_PWRITEV, syscall.SYS_FLOCK} {
 			filters = append(filters, syscall.SockFilter{Code: equal, K: nr, Jf: 1}, syscall.SockFilter{Code: ret, K: permit})
 		}
 		// Allow an init child to lead its own group, never to regroup another task.

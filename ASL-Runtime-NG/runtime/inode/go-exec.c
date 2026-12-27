@@ -404,7 +404,7 @@ static int ng_job_plan(struct ng_guest_mount *view,int fs,const char *root,char 
         } else {
             char *target="/data",*volume=line;
             if(!legacy) {
-                if(!strchr("VKRFAST",*line)||line[1]!=' '||line[2]!='/')return -1;
+                if(!strchr("VOKRFAST",*line)||line[1]!=' '||line[2]!='/')return -1;
                 target=line+2;volume=strchr(target,' ');
                 if(!volume) return -1;
                 *volume++=0;
@@ -492,6 +492,7 @@ static int ng_job_plan(struct ng_guest_mount *view,int fs,const char *root,char 
                 size_t len=strspn(id,"abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789_.-");
                 if(!len || len>255 || !isalnum((unsigned char)*id) || strcmp(id+len,"/_data")) return -1;
             }
+            if(!legacy && *line=='O')b->volumes[b->nvol].readonly=1;
             int fd=ng_dir_beneath(fs,volume);
             if(fd<0) return -1;
             strcpy(b->volumes[b->nvol].target,target);
@@ -1021,6 +1022,20 @@ static int ng_go_events(pid_t root,int *status,int *done,int draining) {
                     current->socket_name.op=SYS_getsockopt;
                 }
                 break;
+            case SYS_fchdir: {
+                if(!current->job_root || !current->mounts.rooted)break;
+                // Only restore directories belonging to this image or a pinned volume.
+                int fd=(int)regs.regs[0];
+                char dot[]=".";
+                int root=ng_volume_at(current->mounts.bridge,tid,fd,dot);
+                int pin=fd<0?-1:ng_mount_parent(root>=0?root:current->mounts.anchor-1,tid,fd,dot,1);
+                if(pin<0){
+                    current->path_errno=fd<0?EBADF:errno;
+                    regs.regs[0]=(unsigned long)-1;
+                    changed=1;
+                }else close(pin);
+                break;
+            }
             case SYS_openat: case SYS_chdir: changed=ng_go_path(tid,&regs,&current->path_errno);break;
             case SYS_sendto:
                 if(current->job_root && current->mounts.rooted && regs.regs[4] && regs.regs[5]==sizeof(struct sockaddr_in6)){
