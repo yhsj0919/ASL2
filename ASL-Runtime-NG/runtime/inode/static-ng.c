@@ -108,6 +108,10 @@ static int ng_listener(int trace_go) {
         WATCH(getuid), WATCH(getgid), WATCH(geteuid), WATCH(getegid),
         WATCH(linkat), WATCH(unlinkat), WATCH(faccessat), WATCH(faccessat2),
         WATCH(getxattr), WATCH(fgetxattr), WATCH(setxattr), WATCH(fsetxattr),
+#if defined(SYS_fchmodat2) && !defined(NG_SCOPED_ABI)
+        BPF_JUMP(BPF_JMP|BPF_JEQ|BPF_K,SYS_fchmodat2,0,1),
+        BPF_STMT(BPF_RET|BPF_K,(trace_go && ng_mount_enabled)?SECCOMP_RET_USER_NOTIF:SECCOMP_RET_ALLOW),
+#endif
         WATCH(mkdirat), WATCH(fchownat), WATCH(fchmodat),
         WATCH(renameat), WATCH(renameat2), WATCH(fchmod), WATCH(fchown), WATCH(getcwd),
         WATCH(mknodat), WATCH(utimensat), WATCH(symlinkat),
@@ -740,6 +744,26 @@ static long ng_static_request(int listener, struct seccomp_notif *q, unsigned *f
         return 0;
     }
     if(job && !job->job_root) job=NULL;
+#ifdef SYS_fchmodat2
+    if(nr==SYS_fchmodat2) {
+        /* Go uses nofollow chmod when unpacking. Never apply guest modes
+         * directly to Android inodes. For other forms let libc/Go use
+         * the checked fchmodat and pinned proc-fd paths below. */
+        if(!rooted || job || a[3]!=AT_SYMLINK_NOFOLLOW) {errno=ENOSYS;return -1;}
+        char leaf[PATH_MAX];
+        if(ng_string(pid,a[1],leaf,sizeof(leaf)))return -1;
+        if(!*leaf){errno=ENOENT;return -1;}
+        int parent=ng_mount_parent(mount_view->anchor-1,pid,a[0],leaf,1);
+        if(parent<0)return -1;
+        int pin=ng_store_open(parent,leaf,O_RDONLY|O_CLOEXEC|O_NOFOLLOW|O_NONBLOCK|O_DIRECTORY);
+        ng_finish(parent,pin);
+        if(pin<0){
+            if(errno==ENOTDIR || errno==ELOOP)errno=ENOSYS;
+            return -1;
+        }
+        return ng_finish(pin,fchmod(pin,a[2]&07777));
+    }
+#endif
     if(nr==SYS_prctl) {
         struct ng_bridge *b=job?job->mounts.bridge:NULL;
         if(!b || a[0]!=NG_JOB_SHM || !b->server_mode) {errno=EPERM;return -1;}
@@ -882,6 +906,109 @@ static long ng_static_request(int listener, struct seccomp_notif *q, unsigned *f
             char requested[PATH_MAX];
             if(ng_string(pid,a[1],requested,sizeof(requested))) return -1;
             struct ng_bridge *b=job->mounts.bridge;
+            int mountinfo=!strcmp(requested,"/proc/self/mountinfo");
+            int mounts=mountinfo || !strcmp(requested,"/proc/self/mounts") || !strcmp(requested,"/proc/mounts");
+            if(b && (mounts || !strcmp(requested,"/sys/devices/system/cpu/possible") ||
+                     !strcmp(requested,"/sys/devices/system/cpu/online") ||
+                     !strcmp(requested,"/sys/devices/system/cpu/present") ||
+                     !strcmp(requested,"/proc/cpuinfo") || !strcmp(requested,"/proc/meminfo") ||
+                     !strcmp(requested,"/proc/sys/kernel/cap_last_cap"))){
+                if(a[2]&~(unsigned long)(O_CLOEXEC|O_NONBLOCK|O_LARGEFILE|O_NOFOLLOW|O_NOCTTY)){errno=EACCES;return -1;}
+                int ro;
+                if(mounts){
+                    int fd=ng_host_call(SYS_memfd_create,"ng-mounts",MFD_CLOEXEC|MFD_ALLOW_SEALING,0,0,0);
+                    if(fd<0)return -1;
+                    for(unsigned i=0;i<=b->nvol;i++){
+                        if(i && b->volumes[i-1].kind)continue;
+                        int pin=i?b->volumes[i-1].fd:mount_view->anchor-1;
+                        const char *name=i?b->volumes[i-1].target:"/";
+                        const char *mode=(i?b->volumes[i-1].readonly:!b->writable_image)?"ro":"rw";
+                        if(strpbrk(name," \t\n\\"))continue;
+                        struct stat st;struct statfs fs;
+                        if(ng_host_call(SYS_fstat,pin,&st,0,0,0) || ng_host_call(SYS_fstatfs,pin,&fs,0,0,0))
+                            return ng_finish(fd,-1);
+                        const char *type=(unsigned)fs.f_type==0xf2f52010?"f2fs":fs.f_type==0xef53?"ext4":"none";
+                        unsigned parent=0;size_t depth=0;
+                        for(unsigned k=0;i && k<b->nvol;k++){
+                            const char *dir=b->volumes[k].target;
+                            size_t n=strlen(dir);
+                            if(!b->volumes[k].kind && n>depth && !strncmp(name,dir,n) && name[n]=='/'){
+                                parent=k+1;depth=n;
+                            }
+                        }
+                        int rc=mountinfo?dprintf(fd,"%u %u %u:%u / %s %s - %s ng%u %s\n",
+                            i+1,i?parent+1:0,major(st.st_dev),minor(st.st_dev),name,mode,type,i,mode):
+                            dprintf(fd,"ng%u %s %s %s 0 0\n",i,name,type,mode);
+                        if(rc<0)return ng_finish(fd,-1);
+                    }
+                    if(fcntl(fd,F_ADD_SEALS,F_SEAL_SHRINK|F_SEAL_GROW|F_SEAL_WRITE|F_SEAL_SEAL)<0)return ng_finish(fd,-1);
+                    char label[64];
+                    snprintf(label,sizeof(label),"/proc/self/fd/%d",fd);
+                    ro=ng_store_open(AT_FDCWD,label,O_RDONLY|O_CLOEXEC);
+                    ng_finish(fd,ro);
+                }else if(!strcmp(requested,"/proc/sys/kernel/cap_last_cap")){
+                    /* PR_CAPBSET_READ distinguishes unsupported bits (EINVAL)
+                     * from supported bits absent from this task's bounding set. */
+                    int bit=0;
+                    for(;bit<64;bit++){
+                        if(ng_host_call(SYS_prctl,PR_CAPBSET_READ,bit,0,0,0)>=0)continue;
+                        if(!bit || errno!=EINVAL)return -1;
+                        break;
+                    }
+                    int fd=ng_host_call(SYS_memfd_create,"ng-cap-limit",MFD_CLOEXEC|MFD_ALLOW_SEALING,0,0,0);
+                    if(fd<0)return -1;
+                    if(dprintf(fd,"%d\n",bit-1)<0 ||
+                       fcntl(fd,F_ADD_SEALS,F_SEAL_SHRINK|F_SEAL_GROW|F_SEAL_WRITE|F_SEAL_SEAL)<0)return ng_finish(fd,-1);
+                    char label[64];
+                    snprintf(label,sizeof(label),"/proc/self/fd/%d",fd);
+                    ro=ng_store_open(AT_FDCWD,label,O_RDONLY|O_CLOEXEC);
+                    ng_finish(fd,ro);
+                }else ro=ng_store_open(AT_FDCWD,requested,O_RDONLY|O_NOFOLLOW|O_CLOEXEC);
+                if(ro<0)return -1;
+                struct seccomp_notif_addfd add={.id=q->id,.srcfd=ro,.newfd_flags=a[2]&O_CLOEXEC,
+                    .flags=SECCOMP_ADDFD_FLAG_SEND};
+                return ng_finish(ro,ioctl(listener,SECCOMP_IOCTL_NOTIF_ADDFD,&add));
+            }
+            /* Expose a read-only status snapshot only for live members of this job.
+             * Never reflect host UIDs, parent IDs or unrelated namespace data. */
+            if(b && !strncmp(requested,"/proc/",6)){
+                const char *id=requested+6;
+                size_t len=strspn(id,"0123456789");
+                int self=!strcmp(id,"self/status") || !strcmp(id,"thread-self/status");
+                if(self || (len && len<=9 && id[0]!='0' && !strcmp(id+len,"/status"))){
+                    struct ng_go_task *t=self?job:ng_go_task_of(atoi(id));
+                    if(!t || !t->job_root || t->mounts.bridge!=b){errno=ENOENT;return -1;}
+                    if(a[2]&~(unsigned long)(O_CLOEXEC|O_NONBLOCK|O_LARGEFILE|O_NOFOLLOW|O_NOCTTY)){errno=EACCES;return -1;}
+                    char label[64],buf[8192];
+                    snprintf(label,sizeof(label),"/proc/%d/status",t->tid);
+                    int src=ng_store_open(AT_FDCWD,label,O_RDONLY|O_CLOEXEC);
+                    if(src<0)return -1;
+                    ssize_t n=ng_host_call(SYS_read,src,buf,sizeof(buf)-1,0,0);
+                    ng_finish(src,n);
+                    if(n<=0)return -1;
+                    buf[n]=0;
+                    int fd=ng_host_call(SYS_memfd_create,"ng-status",MFD_CLOEXEC|MFD_ALLOW_SEALING,0,0,0);
+                    if(fd<0)return -1;
+                    char *save=NULL;
+                    for(char *line=strtok_r(buf,"\n",&save);line;line=strtok_r(NULL,"\n",&save)){
+                        if(strncmp(line,"State:",6) && strncmp(line,"Pid:",4) &&
+                           strncmp(line,"Threads:",8) && strncmp(line,"Vm",2) &&
+                           strncmp(line,"Cap",3) && strncmp(line,"Seccomp:",8) &&
+                           strncmp(line,"NoNewPrivs:",11))continue;
+                        if(dprintf(fd,"%s\n",line)<0)return ng_finish(fd,-1);
+                    }
+                    if(dprintf(fd,"Uid:\t%u\t%u\t%u\t%u\nGid:\t%u\t%u\t%u\t%u\n",
+                       t->ids.ruid,t->euid,t->ids.suid,t->euid,t->ids.rgid,t->egid,t->ids.sgid,t->egid)<0 ||
+                       fcntl(fd,F_ADD_SEALS,F_SEAL_SHRINK|F_SEAL_GROW|F_SEAL_WRITE|F_SEAL_SEAL)<0)return ng_finish(fd,-1);
+                    snprintf(label,sizeof(label),"/proc/self/fd/%d",fd);
+                    int ro=ng_store_open(AT_FDCWD,label,O_RDONLY|O_CLOEXEC);
+                    ng_finish(fd,ro);
+                    if(ro<0)return -1;
+                    struct seccomp_notif_addfd add={.id=q->id,.srcfd=ro,.newfd_flags=a[2]&O_CLOEXEC,
+                        .flags=SECCOMP_ADDFD_FLAG_SEND};
+                    return ng_finish(ro,ioctl(listener,SECCOMP_IOCTL_NOTIF_ADDFD,&add));
+                }
+            }
             /* Pin only a slave created by this job. An O_PATH reference
              * holds no live master and cannot suppress terminal hangup. */
             if(!strcmp(requested,"/dev/ptmx") || !strcmp(requested,"/dev/pts/ptmx")) {
@@ -1003,9 +1130,18 @@ static long ng_static_request(int listener, struct seccomp_notif *q, unsigned *f
              * labels, or a capability-writing operation. */
             if(strcmp(key,"security.capability")) {errno=ENOTSUP;return -1;}
         }
-        int dir=ng_child_base(pid,AT_FDCWD,path);
+        int dir;
+        if(job && nr==SYS_statfs){
+            if(ng_step_path(job,pid,AT_FDCWD,path))return -1;
+            int root=ng_volume_at(job->mounts.bridge,pid,AT_FDCWD,path);
+            if(root<0){
+                if(ng_image_resolve(mount_view->anchor-1,path,1,job->mounts.bridge))return -1;
+                root=ng_volume_at(job->mounts.bridge,pid,AT_FDCWD,path);
+            }
+            dir=ng_mount_child(root>=0?root:mount_view->anchor-1,pid,AT_FDCWD,path);
+        }else dir=ng_child_base(pid,AT_FDCWD,path);
         if(dir==-1) return -1;
-        int fd=openat(dir,path,O_CLOEXEC|O_PATH|(nr==SYS_statfs?0:O_NOFOLLOW));
+        int fd=openat(dir,path,O_CLOEXEC|O_PATH|((nr==SYS_statfs && !job)?0:O_NOFOLLOW));
         if(dir>=0) ng_finish(dir,fd);
         if(fd<0) return -1;
         if(nr==SYS_statfs) {

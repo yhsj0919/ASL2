@@ -69,7 +69,7 @@ static int ng_permit(const struct stat *st, int mode) {
     int group = getegid() == st->st_gid || ng_groups(0, NULL, st->st_gid, 1) == 1;
     unsigned shift = uid == st->st_uid ? 6 : group ? 3 : 0;
     if (mode & ~7) { errno = EINVAL; return -1; }
-    if (uid == 0 ? (!(mode & X_OK) || (st->st_mode & 0111))
+    if (uid == 0 ? (!(mode & X_OK) || S_ISDIR(st->st_mode) || (st->st_mode & 0111))
                  : (((st->st_mode >> shift) & mode) == (unsigned)mode)) return 0;
     errno = EACCES;
     return -1;
@@ -766,7 +766,10 @@ static int ng_mkdir_inherit(int dir,const char *path,mode_t mode) {
     struct ng_acl acl;
     int n=ng_parent_acl(dir,host,&acl);
     if(n<0) return -1;
-    if(!n && !geteuid()) return 1;
+    /* Guest root can traverse mode 000 directories. Keep the backing
+     * directory accessible to the Android UID and store the guest mode
+     * separately, as for non-root creators. */
+    if(!n && !geteuid() && (mode & 0700)==0700) return 1;
     if(!n && ng_apply_umask(&mode)) return -1;
     if(ng_host_call(SYS_mkdirat,dir,host,0700,0,0)) return -1;
     int fd=ng_store_open(dir,host,O_DIRECTORY|O_NOFOLLOW|O_CLOEXEC);

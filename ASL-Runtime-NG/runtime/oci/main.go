@@ -1474,13 +1474,16 @@ func profile(port uint16, volume bool, network uint64, terminal, managed, pager 
 	// skip the entire block without disturbing the accumulator.
 	const prSVEGetVL = 51 // Linux arm64 PR_SVE_GET_VL
 	filters = append(filters,
-		syscall.SockFilter{Code: equal, K: syscall.SYS_PRCTL, Jf: 8},
+		syscall.SockFilter{Code: equal, K: syscall.SYS_PRCTL, Jf: 10},
 		syscall.SockFilter{Code: load, K: 20},
-		syscall.SockFilter{Code: equal, K: 0, Jf: 4},
+		syscall.SockFilter{Code: equal, K: 0, Jf: 6},
 		syscall.SockFilter{Code: load, K: 16},
-		syscall.SockFilter{Code: equal, K: syscall.PR_SET_PDEATHSIG, Jt: 3},
-		syscall.SockFilter{Code: equal, K: 0x4e475348, Jt: 2}, // NG_JOB_SHM
-		syscall.SockFilter{Code: equal, K: prSVEGetVL, Jt: 1},
+		syscall.SockFilter{Code: equal, K: syscall.PR_SET_PDEATHSIG, Jt: 5},
+		syscall.SockFilter{Code: equal, K: 0x4e475348, Jt: 4}, // NG_JOB_SHM
+		syscall.SockFilter{Code: equal, K: prSVEGetVL, Jt: 3},
+		// Container init (e.g. tini) adopts orphan descendants via the kernel.
+		syscall.SockFilter{Code: equal, K: 36, Jt: 2}, // PR_SET_CHILD_SUBREAPER
+		syscall.SockFilter{Code: equal, K: 37, Jt: 1}, // PR_GET_CHILD_SUBREAPER
 		syscall.SockFilter{Code: ret, K: deny},
 		syscall.SockFilter{Code: ret, K: permit},
 	)
@@ -1490,6 +1493,15 @@ func profile(port uint16, volume bool, network uint64, terminal, managed, pager 
 		for _, nr := range []uint32{syscall.SYS_SIGNALFD4, syscall.SYS_WAIT4, syscall.SYS_WAITID, syscall.SYS_GETPGID, syscall.SYS_GETSID, syscall.SYS_SETSID, syscall.SYS_UMASK, syscall.SYS_SETITIMER, syscall.SYS_RT_SIGSUSPEND, syscall.SYS_RT_SIGTIMEDWAIT, syscall.SYS_RT_SIGPENDING, syscall.SYS_CHDIR, syscall.SYS_DUP, syscall.SYS_DUP3, syscall.SYS_PREADV, syscall.SYS_PWRITEV, syscall.SYS_FLOCK} {
 			filters = append(filters, syscall.SockFilter{Code: equal, K: nr, Jf: 1}, syscall.SockFilter{Code: ret, K: permit})
 		}
+		// Allow an init child to lead its own group, never to regroup another task.
+		filters = append(filters,
+			syscall.SockFilter{Code: equal, K: syscall.SYS_SETPGID, Jf: 6},
+			syscall.SockFilter{Code: load, K: 16},
+			syscall.SockFilter{Code: equal, K: 0, Jf: 2},
+			syscall.SockFilter{Code: load, K: 24},
+			syscall.SockFilter{Code: equal, K: 0, Jt: 1},
+			syscall.SockFilter{Code: ret, K: deny},
+			syscall.SockFilter{Code: ret, K: permit})
 		// Connected write only. No destination pointer can escape the route check.
 		filters = append(filters,
 			syscall.SockFilter{Code: equal, K: syscall.SYS_SENDTO, Jf: 5},
