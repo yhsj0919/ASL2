@@ -210,7 +210,7 @@ go build -trimpath -buildvcs=false -o ng-compose ASL-Runtime-NG/runtime/compose/
 
 在独立测试空间预置 ARM64 的 `ubuntu:24.04`，执行 `bash verify-linux-volume.sh`。脚本使用断网容器，检查相对 PATH、链接、工作目录恢复、跨卷移动及只读卷。每次创建两个临时卷并在退出时回收。预期输出 `NG-LINUX-OK`，中途对只读卷写入、删除和改权限报错是预期行为。此项使用 docker run，未验证旧版 Compose 导入转换。
 
-NG 的 OCI 组件和文件系统钩子需要配套更新。旧监督器缺少属性代理时返回 EOPNOTSUPP。新监督器支持普通文件和目录的 user.* 二进制属性、POSIX 访问 ACL 和目录默认 ACL。客体属性使用单独前缀，列表不返回宿主标签和 NG 内部属性。security.*、trusted.*、文件能力、特殊挂载的属性和所有镜像层的导入导出保真不在本轮通过范围内。
+NG 的 OCI 组件和文件系统钩子需要配套更新。旧监督器缺少属性代理时返回 EOPNOTSUPP。新监督器支持普通文件和目录的 user.* 二进制属性、POSIX 访问 ACL 和目录默认 ACL。客体属性使用单独前缀，列表不返回宿主标签和 NG 内部属性。security.*、trusted.* 和文件能力不在通用代理范围内。特殊挂载与镜像层的具体边界见下文。
 
 ### 原生 Docker 属性和嵌套挂载回归
 
@@ -221,3 +221,24 @@ NG 的 OCI 组件和文件系统钩子需要配套更新。旧监督器缺少属
 ## 镜像解包验收
 
 在独立验收空间运行 bash verify-dir-mode.sh 检查受限目录的导入与导出。Docker 面向共享宿主内核的 Linux 容器，不集成 Windows 虚拟机、QEMU 或 AVF。
+
+### Docker 29.9.3 的 NG 镜像属性适配
+
+原版 VFS 文件复制和 go-archive 的打包逻辑只主动读取特定属性。内核接口支持 user.* 并不能使它们自动进入 tar。用 NG 的 moby-overlay.py 在编译时覆盖 VFS 复制、差异检测和 PAX 归档三个入口。解包仍使用原有的 lsetxattr。使用未经适配的 dockerd 不能保证属性往返。
+
+独立验收使用 [Moby docker-v29.9.3 源码](https://codeload.github.com/moby/moby/tar.gz/refs/tags/docker-v29.9.3)，本次下载的 tar.gz SHA-256 为 cd6ce54e46ac19f5dd0b5226a9b292965ba542bc16bdf9edbbca946da8930b15，Go 1.27.5。以下命令从仓库根目录运行，MOBY 指向解压目录，OUT 指向外部构建目录，两者均用绝对路径。
+
+```sh
+python3 ASL-Runtime-NG/runtime/oci/moby-overlay.py "$MOBY" "$OUT/overlay"
+(
+  cd "$MOBY" || exit 1
+  GOOS=linux GOARCH=arm64 CGO_ENABLED=0 GOTOOLCHAIN=local GOPROXY=off go build \
+    -mod=vendor -buildvcs=false -trimpath -overlay "$OUT/overlay/overlay.json" \
+    -ldflags '-s -w -X github.com/moby/moby/v2/dockerversion.Version=29.9.3 -X github.com/moby/moby/v2/dockerversion.GitCommit=ng-attrs' \
+    -o "$OUT/dockerd-ng" ./cmd/dockerd
+)
+```
+
+只在独立验收空间停服后配套更新 dockerd、ng-oci 和监督器。编译 verify-attrs.c 并按前述位置存放。运行 bash verify-layer.sh、bash verify-propagation.sh 和 verify-build-restart.ps1。前两个脚本使用本地 ubuntu:24.04，创建并清理本轮测试资源。不要对生产引擎做中断测试。
+
+传播用例显式请求客体 SYS_ADMIN，只向当前 OCI 任务树提供目录绑定和传播操作。NG 使用已验证的目录 FD，不把这个能力授予 Android 进程。没有实现通用 SYS_ADMIN。默认容器仍拒绝挂载。测试使用已有卷根和已存在的空目标目录，最多 16 个挂载条目。跨客体、跨容器和 Android 挂载树的实时传播不在该实现内。

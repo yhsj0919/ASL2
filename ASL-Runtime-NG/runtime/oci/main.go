@@ -770,9 +770,17 @@ func (o options) inspect() (*job, error) {
 		return nil, errors.New("expected no-new-privileges job with absolute cwd without hooks")
 	}
 	// Docker defaults describe guest credentials only. Never install host capabilities.
-	for _, caps := range p.Capabilities {
+	mountAdmin := false
+	for kind, caps := range p.Capabilities {
 		for _, cap := range caps {
 			switch cap {
+			case "CAP_SYS_ADMIN":
+				if o.buildStep() {
+					return nil, errors.New("mount administration not available in build steps")
+				}
+				if strings.EqualFold(kind, "effective") {
+					mountAdmin = true
+				}
 			case "CAP_CHOWN", "CAP_DAC_OVERRIDE", "CAP_FSETID", "CAP_FOWNER", "CAP_MKNOD", "CAP_NET_RAW", "CAP_SETGID", "CAP_SETUID", "CAP_SETFCAP", "CAP_SETPCAP", "CAP_NET_BIND_SERVICE", "CAP_SYS_CHROOT", "CAP_KILL", "CAP_AUDIT_WRITE":
 			default:
 				return nil, fmt.Errorf("unsupported guest capability %s", cap)
@@ -1062,6 +1070,9 @@ func (o options) inspect() (*job, error) {
 		network |= 1 << 32
 	}
 	var plan strings.Builder
+	if mountAdmin {
+		plan.WriteString("M\n")
+	}
 	if o.buildStep() {
 		if len(p.User.AdditionalGids) > 32 {
 			return nil, errors.New("too many supplementary groups")
@@ -1353,8 +1364,8 @@ func (o options) create() error {
 	return child.Release()
 }
 
-// profile adds a real, inherited kernel filter on the exec thread. There
-// are no mount, namespace or ptrace calls. NG mediates process signals.
+// profile installs an inherited kernel filter. Namespace and ptrace calls
+// remain denied. Only jobs with the NG guest mount broker can bind directories.
 // The caller has only the shim's stdin, stdout and stderr after exec.
 func profile(port uint16, volume bool, network uint64, terminal, managed, pager bool) error {
 	ipv6 := uint32(syscall.AF_INET)
@@ -1372,6 +1383,12 @@ func profile(port uint16, volume bool, network uint64, terminal, managed, pager 
 	)
 	filters := []syscall.SockFilter{{Code: load, K: 4}, {Code: equal, K: arch, Jt: 1},
 		{Code: ret, K: deny}, {Code: load, K: 0}}
+	// Only the NG mount broker can opt this job into guest bind operations.
+	if v, _, e := syscall.RawSyscall(syscall.SYS_PRCTL, 0x4e475841, 2, 0); e == 0 && v == 2 {
+		for _, nr := range []uint32{syscall.SYS_MOUNT, syscall.SYS_UMOUNT2} {
+			filters = append(filters, syscall.SockFilter{Code: equal, K: nr, Jf: 1}, syscall.SockFilter{Code: ret, K: permit})
+		}
+	}
 	// Older supervisors cannot filter all attribute operations.
 	attrAction := uint32(0x00050000 | syscall.EOPNOTSUPP)
 	if version, _, err := syscall.RawSyscall(syscall.SYS_PRCTL, 0x4e475841, 0, 0); err == 0 && version == 1 {

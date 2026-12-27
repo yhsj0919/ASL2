@@ -63,6 +63,15 @@ class MountCheck {
      for(var f:new Path[]{top,inner})try{Files.writeString(f,"bad");throw new Exception("writable child");}
      catch(FileSystemException e){if(!e.getReason().contains("Read-only"))throw e;}
      Files.writeString(item,"cache");Files.writeString(sub,"tmpfs");
+     var attrs=Files.getFileAttributeView(sub,java.nio.file.attribute.UserDefinedFileAttributeView.class);
+     byte[] value={0,1,0,2};
+     attrs.write("probe",java.nio.ByteBuffer.wrap(value));
+     var restored=java.nio.ByteBuffer.allocate(value.length);
+     if(!attrs.list().contains("probe") || attrs.read("probe",restored)!=value.length ||
+        !java.util.Arrays.equals(value,restored.array()))throw new Exception("tmpfs attrs");
+     attrs.delete("probe");
+     if(attrs.list().contains("probe"))throw new Exception("tmpfs remove");
+     System.out.println("TMPFS-ATTR-OK");
      if(!Files.readString(sub.resolveSibling("../own")).equals("cache")||!Files.readString(sub).equals("tmpfs"))throw new Exception("nested data");
      try{Files.move(sub,item,StandardCopyOption.ATOMIC_MOVE);throw new Exception("nested move");}
      catch(AtomicMoveNotSupportedException expected){}
@@ -185,6 +194,13 @@ class MountCheck {
    if(!Files.getPosixFilePermissions(secret).equals(java.nio.file.attribute.PosixFilePermissions.fromString("r--------"))) throw new Exception("secret mode");
    System.out.println("SECRET-OK");
    if(!Files.isDirectory(Path.of("/ram")))throw new Exception("tmpfs root");
+   for(var pinned:new Path[]{one,secret}){
+      var attrs=Files.getFileAttributeView(pinned,java.nio.file.attribute.UserDefinedFileAttributeView.class);
+      if(!attrs.list().isEmpty())throw new Exception("private attributes exposed");
+      try{attrs.write("probe",java.nio.ByteBuffer.wrap(new byte[]{1}));throw new Exception("modified readonly attributes");}
+      catch(FileSystemException denied){if(!denied.getReason().contains("Read-only"))throw denied;}
+   }
+   System.out.println("PINNED-ATTR-OK");
    Files.createDirectory(Path.of("/ram/sub"));
    Files.writeString(Path.of("/ram/sub/data"),"ram-test");
    Files.move(Path.of("/ram/sub/data"),ram,StandardCopyOption.ATOMIC_MOVE);

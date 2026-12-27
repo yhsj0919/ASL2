@@ -8,14 +8,17 @@
 /* Shared only by tasks inheriting a pinned OCI root. The supervisor
  * handles creation, inheritance and exit on its single wait loop. */
 struct ng_cursor { struct ng_cursor *next; int fd; };
-struct ng_ram_file { struct ng_cursor *cursors; struct ng_ram_file *next; int fd; uid_t uid; gid_t gid; mode_t mode; int directory; char *link; char name[PATH_MAX]; };
+struct ng_ram_attr { struct ng_ram_attr *next; size_t size; char name[256]; char data[]; };
+struct ng_ram_file { struct ng_ram_attr *attrs; struct ng_cursor *cursors; struct ng_ram_file *next; int fd; uid_t uid; gid_t gid; mode_t mode; int directory; char *link; char name[PATH_MAX]; };
 static void ng_ram_free(struct ng_ram_file *f){
     while(f){struct ng_ram_file *next=f->next;while(f->cursors){struct ng_cursor *c=f->cursors;f->cursors=c->next;close(c->fd);free(c);}
+        while(f->attrs){struct ng_ram_attr *v=f->attrs;f->attrs=v->next;free(v);}
         close(f->fd);free(f->link);free(f);f=next;}
 }
 struct ng_listener {ino_t inode; unsigned port,seen; struct ng_listener *next;};
 struct ng_bridge {
-    int nested;
+    int nested,mount_admin;
+    unsigned mount_seq;
     unsigned ngroups,groups[32];
     struct ng_listener *listeners;
     unsigned server_mode,declared,binds_cap,binds6_cap,peers_cap,peers6_cap;
@@ -31,7 +34,7 @@ struct ng_bridge {
     pid_t leader;
     unsigned shm_seq;
     struct { int key, id, fd; size_t size; } shm[16];
-    struct { int fd,readonly; uint64_t quota,inodes; uid_t uid; gid_t gid; mode_t mode; char kind; struct ng_ram_file *files; char target[128]; } volumes[16];
+    struct { int fd,readonly,dynamic,peer,master; unsigned event; uint64_t quota,inodes; uid_t uid; gid_t gid; mode_t mode; char kind; struct ng_ram_file *files; char target[128]; } volumes[16];
     struct { unsigned ip; unsigned short guest,host; } *binds;
     struct { unsigned ip,dest; unsigned short guest,host; } *peers;
     char hosts[4096];

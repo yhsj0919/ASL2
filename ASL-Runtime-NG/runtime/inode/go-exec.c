@@ -360,6 +360,18 @@ static int ng_v6_route(pid_t tid,struct user_pt_regs *regs,struct ng_bridge *b,i
 denied6:
     regs->regs[arg]=0;*error=EACCES;return 1;
 }
+static int ng_local_mount(struct ng_go_task *,pid_t,int,const __u64 *);
+static void ng_order_mounts(struct ng_bridge *b){
+    // A nested mount shadows its parent regardless of OCI ordering.
+    for(unsigned i=1;i<b->nvol;i++){
+        __typeof__(b->volumes[0]) v=b->volumes[i];
+        unsigned j=i;
+        while(j && strlen(b->volumes[j-1].target)<strlen(v.target)){
+            b->volumes[j]=b->volumes[j-1];j--;
+        }
+        b->volumes[j]=v;
+    }
+}
 static int ng_job_plan(struct ng_guest_mount *view,int fs,const char *root,char *plan) {
     const char *split=strstr(root,"/vfs/dir/");
     if(!split && !ng_native_layer(root,0))return -1;
@@ -388,6 +400,9 @@ static int ng_job_plan(struct ng_guest_mount *view,int fs,const char *root,char 
             b->live_dir[b->network_count++]=fd;
         } else if(!legacy && !strcmp(line,"E")) {
             b->server_mode=1;
+        } else if(!legacy && !strcmp(line,"M")) {
+            if(b->build_step)return -1;
+            b->mount_admin=1;
         } else if(!legacy && !strcmp(line,"W")) {
             if(b->writable_image) return -1;
             b->writable_image=1;
@@ -500,15 +515,7 @@ static int ng_job_plan(struct ng_guest_mount *view,int fs,const char *root,char 
             b->volumes[b->nvol++].fd=fd;
         }
     }
-    // A nested mount shadows its parent regardless of OCI ordering.
-    for(unsigned i=1;i<b->nvol;i++){
-        __typeof__(b->volumes[0]) v=b->volumes[i];
-        unsigned j=i;
-        while(j && strlen(b->volumes[j-1].target)<strlen(v.target)){
-            b->volumes[j]=b->volumes[j-1];j--;
-        }
-        b->volumes[j]=v;
-    }
+    ng_order_mounts(b);
     b->declared=b->nbind;
     if(b->nbind)b->server_mode=1;
     return 0;
@@ -951,6 +958,9 @@ static int ng_go_events(pid_t root,int *status,int *done,int draining) {
                 if(!ptrace(PTRACE_GETREGSET,tid,(void*)NT_PRSTATUS,&view) &&
                    view.iov_len==sizeof(regs) && regs.regs[8]==(unsigned)info.si_syscall) {
                     int result=info.si_syscall==SYS_setns?ng_domain_select(tid,regs.regs[0],regs.regs[1]):
+                        current && current->job_root && current->mounts.rooted &&
+                        (info.si_syscall==SYS_mount || info.si_syscall==SYS_umount2)?
+                        ng_local_mount(current,tid,info.si_syscall,regs.regs):
                         ng_mount_op(&current->mounts,tid,info.si_syscall,
                                            regs.regs[0],regs.regs[1],regs.regs[3]);
                     regs.regs[0]=result<0?-(long)errno:result;

@@ -139,8 +139,8 @@ def verify_image(folder, distro):
     if "NESTED-OK" not in text:
         print(distro, "nested stdout missing before logcat; checking the independent next-step checkpoint")
     for marker in ("IMAGE PASS snapshot EROFS unmount", "IMAGE PASS activation SIGURG", "IMAGE PASS native snapshot EROFS unmount",
-                   "INTERRUPT-42", "RECOVERED-OK", "FILE-BIND-OK", "SECRET-OK", "DIR-CURSORS-OK", "DIR-LINKS-OK",
-                   "CROSS-PATH-OK", "MEMORY-OK", "SSH-SIGNED-OK", "SSH-LIST-OK", "STEP-CLEAN", "NESTED-CHECKPOINT", "TMPFS-QUOTA-OK", "FIRST-DIRTY-OK",
+                   "INTERRUPT-42", "RECOVERED-OK", "FILE-BIND-OK", "SECRET-OK", "PINNED-ATTR-OK", "DIR-CURSORS-OK", "DIR-LINKS-OK",
+                   "CROSS-PATH-OK", "MEMORY-OK", "SSH-SIGNED-OK", "SSH-LIST-OK", "STEP-CLEAN", "TMPFS-ATTR-OK", "NESTED-CHECKPOINT", "TMPFS-QUOTA-OK", "FIRST-DIRTY-OK",
                    "MMAP-BUDGET-OK", "PARALLEL-BUDGET-OK", "INODE-BUDGET-OK", "MULTIUSER-OK", "EXTRA-GROUP-OK",
                    "WORKDIR /sample/work", "COPY --chmod=0644 BuildWeb.java", "RUN --mount=type=bind",
                    "--mount=type=cache", "jdk.compiler/com.sun.tools.javac.Main", "WORKDIR-EROFS-CACHE-cli", "BUILD-DNS-TCP-OK",
@@ -152,7 +152,7 @@ def verify_image(folder, distro):
         require(index >= 0, distro + " missing " + marker)
         pos = index + len(marker)
     require("could not bind IPv6" not in text, distro + " IPv6 bind failed")
-    print(distro, "BuildKit, SIGURG, WORKDIR, file bind, secret DAC, SSH signature, native snapshot, nested mounts, tmpfs first dirty/concurrency/inodes/cursors/dirfd/symlinks, supplementary groups, retry, shared/private/locked cache, EXDEV, javac, DNS/TCP, Compose, HTTP and PostgreSQL IPv6 OK")
+    print(distro, "BuildKit, SIGURG, WORKDIR, file bind, secret DAC, SSH signature, native snapshot, nested mounts, pinned/tmpfs attributes, tmpfs first dirty/concurrency/inodes/cursors/dirfd/symlinks, supplementary groups, retry, shared/private/locked cache, EXDEV, javac, DNS/TCP, Compose, HTTP and PostgreSQL IPv6 OK")
 
 
 def verify_ports(folder, distro):
