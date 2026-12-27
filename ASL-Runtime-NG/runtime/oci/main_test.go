@@ -91,3 +91,44 @@ func TestImageCommand(t *testing.T) {
 		}
 	}
 }
+
+func TestDatagramAffinity(t *testing.T) {
+	listen := func() net.PacketConn {
+		c, err := net.ListenPacket("udp4", "127.0.0.1:0")
+		if err != nil {
+			t.Fatal(err)
+		}
+		t.Cleanup(func() { c.Close() })
+		c.SetDeadline(time.Now().Add(3 * time.Second))
+		return c
+	}
+	backend, front := listen(), listen()
+	go relayUDP(front, backend.LocalAddr().String())
+	clients := []net.PacketConn{listen(), listen()}
+	buf := make([]byte, 128)
+	peers := map[byte]net.Addr{}
+	for i, c := range clients {
+		if _, err := c.WriteTo([]byte{byte(i)}, front.LocalAddr()); err != nil {
+			t.Fatal(err)
+		}
+		n, a, err := backend.ReadFrom(buf)
+		if err != nil || n != 1 || buf[0] != byte(i) {
+			t.Fatalf("request %d: %d %v", i, n, err)
+		}
+		peers[byte(i)] = a
+	}
+	if peers[0].String() == peers[1].String() {
+		t.Fatal("shared upstream peer")
+	}
+	for _, id := range []byte{1, 0} {
+		if _, err := backend.WriteTo([]byte{id, 0, id}, peers[id]); err != nil {
+			t.Fatal(err)
+		}
+	}
+	for i, c := range clients {
+		n, src, err := c.ReadFrom(buf)
+		if err != nil || n != 3 || buf[0] != byte(i) || buf[2] != byte(i) || src.String() != front.LocalAddr().String() {
+			t.Fatalf("reply %d: %d %v", i, n, err)
+		}
+	}
+}

@@ -95,7 +95,152 @@ type config struct {
 		Namespaces  []struct{ Type, Path string }
 	}
 }
+type publication struct{ Proto, Address, Target string }
+
+// Reserve host endpoints synchronously. The relay owns only these sockets,
+// never the container's PTY, activation pipe or standard streams.
+func (j *job) publish(self string) error {
+	if len(j.Publish) == 0 {
+		return nil
+	}
+	null, err := os.OpenFile("/dev/null", os.O_RDWR, 0)
+	if err != nil {
+		return err
+	}
+	defer null.Close()
+	files := []*os.File{null, null, null}
+	for _, p := range j.Publish {
+		var file *os.File
+		if p.Proto == "tcp" {
+			l, e := net.Listen("tcp4", p.Address)
+			if e != nil {
+				return e
+			}
+			file, err = l.(*net.TCPListener).File()
+			l.Close()
+		} else {
+			l, e := net.ListenPacket("udp4", p.Address)
+			if e != nil {
+				return e
+			}
+			file, err = l.(*net.UDPConn).File()
+			l.Close()
+		}
+		if err != nil {
+			return err
+		}
+		defer file.Close()
+		files = append(files, file)
+	}
+	proc, err := os.StartProcess(self, []string{self, "__publish", j.Dir}, &os.ProcAttr{Files: files, Env: []string{"GOMAXPROCS=1"}, Sys: &syscall.SysProcAttr{Setsid: true}})
+	if err != nil {
+		return err
+	}
+	return proc.Release()
+}
+
+func relayTCP(l net.Listener, target string) {
+	slots := make(chan struct{}, 128)
+	for {
+		c, e := l.Accept()
+		if e != nil {
+			return
+		}
+		select {
+		case slots <- struct{}{}:
+		default:
+			c.Close()
+			continue
+		}
+		go func() {
+			defer func() { c.Close(); <-slots }()
+			b, e := net.DialTimeout("tcp4", target, 3*time.Second)
+			if e != nil {
+				return
+			}
+			defer b.Close()
+			done := make(chan struct{})
+			go func() { io.Copy(b, c); b.(*net.TCPConn).CloseWrite(); close(done) }()
+			io.Copy(c, b)
+			c.(*net.TCPConn).CloseWrite()
+			<-done
+		}()
+	}
+}
+
+// One connected backend per remote endpoint preserves datagram boundaries
+// and reply affinity. Expire idle peers and bound socket/memory use.
+func relayUDP(l net.PacketConn, target string) {
+	var mu sync.Mutex
+	peers := map[string]net.Conn{}
+	buf := make([]byte, 65535)
+	for {
+		n, from, e := l.ReadFrom(buf)
+		if e != nil {
+			return
+		}
+		key := from.String()
+		mu.Lock()
+		c := peers[key]
+		if c == nil && len(peers) < 128 {
+			c, e = net.Dial("udp4", target)
+			if e == nil {
+				peers[key] = c
+				go func() {
+					defer func() { mu.Lock(); delete(peers, key); mu.Unlock(); c.Close() }()
+					reply := make([]byte, 65535)
+					for {
+						m, err := c.Read(reply)
+						if err != nil {
+							return
+						}
+						l.WriteTo(reply[:m], from)
+					}
+				}()
+			}
+		}
+		if c != nil {
+			c.SetReadDeadline(time.Now().Add(30 * time.Second))
+			c.Write(buf[:n])
+		}
+		mu.Unlock()
+	}
+}
+
+func publishJob(dir string) error {
+	var j job
+	if e := load(filepath.Join(dir, "job.json"), &j); e != nil {
+		return e
+	}
+	for i, p := range j.Publish {
+		f := os.NewFile(uintptr(i+3), "published")
+		if p.Proto == "tcp" {
+			l, e := net.FileListener(f)
+			f.Close()
+			if e != nil {
+				return e
+			}
+			go relayTCP(l, p.Target)
+		} else {
+			l, e := net.FilePacketConn(f)
+			f.Close()
+			if e != nil {
+				return e
+			}
+			go relayUDP(l, p.Target)
+		}
+	}
+	for j.alive() {
+		time.Sleep(100 * time.Millisecond)
+	}
+	return nil
+}
+
 type job struct {
+	Publish                      []publication
+	BridgeName                   string
+	BridgeIP                     uint32
+	Ports                        map[uint16]uint16
 	Network                      uint64
 	Plan                         string
 	Writable                     bool
@@ -364,6 +509,10 @@ func (o options) inspect() (*job, error) {
 		}
 	}
 	var network uint64
+	var pubs []publication
+	var bridgeName string
+	var bridgeIP uint32
+	ports := map[uint16]uint16{}
 	if !hostNetwork && filepath.Base(o.id) == o.id {
 		var host struct {
 			NetworkMode  string
@@ -373,25 +522,86 @@ func (o options) inspect() (*job, error) {
 		if load(filepath.Join(engine, "containers", o.id, "hostconfig.json"), &host) == nil {
 			if host.NetworkMode == "default" || host.NetworkMode == "bridge" {
 				network |= 1 << 32
-				if len(host.PortBindings) > 0 {
+				if len(o.id) < 6 {
+					return nil, errors.New("short container id")
+				}
+				var config struct {
+					Name   string
+					Config struct{ ExposedPorts map[string]json.RawMessage }
+				}
+				if err := load(filepath.Join(engine, "containers", o.id, "config.v2.json"), &config); err != nil {
+					return nil, err
+				}
+				bridgeName = strings.TrimPrefix(config.Name, "/")
+				id, e := strconv.ParseUint(o.id[:6], 16, 24)
+				if e != nil {
+					return nil, e
+				}
+				bridgeIP = 0x7f000000 | uint32(id)
+				if bridgeIP <= 0x7f000001 {
+					return nil, errors.New("reserved bridge address")
+				}
+				var routes []string
+				for key := range host.PortBindings {
+					if config.Config.ExposedPorts == nil {
+						config.Config.ExposedPorts = map[string]json.RawMessage{}
+					}
+					config.Config.ExposedPorts[key] = nil
+				}
+				for key := range config.Config.ExposedPorts {
+					number, proto, _ := strings.Cut(key, "/")
+					guest, e := strconv.ParseUint(number, 10, 16)
+					if e != nil || guest == 0 || (proto != "tcp" && proto != "udp") {
+						return nil, errors.New("invalid IPv4 endpoint")
+					}
+					g := uint16(guest)
+					if _, ok := ports[g]; !ok {
+						h := g
+						if h < 1024 {
+							h += 64000
+						}
+						for _, used := range ports {
+							if h == used {
+								return nil, errors.New("bridge port collision")
+							}
+						}
+						ports[g] = h
+						routes = append(routes, fmt.Sprintf("B %d %d %d", bridgeIP, g, h))
+					}
+					for _, binding := range host.PortBindings[key] {
+						ip := binding.HostIP
+						if ip == "" {
+							ip = "0.0.0.0"
+						}
+						local, e := strconv.ParseUint(binding.HostPort, 10, 16)
+						if net.ParseIP(ip).To4() == nil || e != nil || local < 1024 {
+							return nil, errors.New("NG requires fixed unprivileged IPv4 host ports")
+						}
+						pubs = append(pubs, publication{proto, net.JoinHostPort(ip, binding.HostPort), fmt.Sprintf("127.%d.%d.%d:%d", byte(id>>16), byte(id>>8), byte(id), ports[g])})
+					}
+				}
+				entries, _ := os.ReadDir(filepath.Dir(o.path()))
+				for _, entry := range entries {
+					var other job
+					if !entry.IsDir() || load(filepath.Join(filepath.Dir(o.path()), entry.Name(), "job.json"), &other) != nil || other.BridgeIP == 0 || !other.alive() {
+						continue
+					}
+					if other.BridgeIP == bridgeIP {
+						return nil, errors.New("bridge address collision")
+					}
+					if other.BridgeName == "" || len(other.BridgeName) > 63 {
+						continue
+					}
+					for g, h := range other.Ports {
+						routes = append(routes, fmt.Sprintf("P %d %d %d %d %s", other.BridgeIP, g, other.BridgeIP, h, other.BridgeName))
+					}
+				}
+				if len(routes) > 0 {
 					if s.Annotations == nil {
 						s.Annotations = make(map[string]string)
 					}
 					if _, ok := s.Annotations["dev.asl.ng.routes"]; ok {
 						return nil, errors.New("conflicting published routes")
-					}
-					var routes []string
-					for key, bindings := range host.PortBindings {
-						number, proto, _ := strings.Cut(key, "/")
-						guest, e := strconv.ParseUint(number, 10, 16)
-						if e != nil || guest == 0 || proto != "tcp" || len(bindings) != 1 || bindings[0].HostIP != "127.0.0.1" {
-							return nil, errors.New("NG requires one explicit 127.0.0.1 TCP mapping per published port")
-						}
-						local, e := strconv.ParseUint(bindings[0].HostPort, 10, 16)
-						if e != nil || local < 1024 {
-							return nil, errors.New("NG expects a fixed unprivileged host port")
-						}
-						routes = append(routes, fmt.Sprintf("B %d %d %d", 0x7f000001, guest, local))
 					}
 					s.Annotations["dev.asl.ng.routes"] = strings.Join(routes, ";")
 				}
@@ -477,7 +687,7 @@ func (o options) inspect() (*job, error) {
 	if len(manifest) >= 16384 {
 		return nil, errors.New("NG job manifest too large")
 	}
-	return &job{Network: network, Plan: manifest, Writable: !s.Root.Readonly || volumes != 0, Port: uint16(port), Dir: o.path(), Bundle: o.bundle, ID: o.id, Root: root, Entry: name, Process: p}, nil
+	return &job{Publish: pubs, BridgeIP: bridgeIP, BridgeName: bridgeName, Ports: ports, Network: network, Plan: manifest, Writable: !s.Root.Readonly || volumes != 0, Port: uint16(port), Dir: o.path(), Bundle: o.bundle, ID: o.id, Root: root, Entry: name, Process: p}, nil
 }
 
 func born(pid int) string {
@@ -606,6 +816,9 @@ func (o options) create() error {
 		return e
 	}
 	if e = write(filepath.Join(j.Dir, "job.json"), data); e != nil {
+		return e
+	}
+	if e = j.publish(self); e != nil {
 		return e
 	}
 	if e = write(o.pidfile, []byte(strconv.Itoa(j.PID))); e != nil {
@@ -1037,6 +1250,12 @@ func (o options) run() error {
 	return errors.New("unsupported action: " + o.cmd)
 }
 func main() {
+	if len(os.Args) == 3 && os.Args[1] == "__publish" {
+		if publishJob(os.Args[2]) != nil {
+			os.Exit(126)
+		}
+		return
+	}
 	if len(os.Args) == 3 && os.Args[1] == "__serve" {
 		if err := serve(os.Args[2]); err != nil {
 			fmt.Fprintln(os.Stderr, "service:", err)
