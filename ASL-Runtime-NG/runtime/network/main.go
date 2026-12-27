@@ -408,6 +408,71 @@ func saveOwner() error {
 	}
 	return os.Rename(f.Name(), ownerFile)
 }
+
+// Called only after confirming that the recorded engine endpoints are dead.
+// Never descend into the image or delete arbitrary bundle contents.
+func recoverBuildSteps() {
+	const dir = "/var/lib/asl-docker/engine/buildkit/executor"
+	const records = "/run/asl-docker/build-steps"
+	for _, p := range []string{records, "/var/lib/asl-docker/engine", "/var/lib/asl-docker/engine/buildkit", dir} {
+		if st, e := os.Lstat(p); e != nil || !st.IsDir() {
+			return
+		}
+	}
+	entries, _ := os.ReadDir(records)
+	valid := regexp.MustCompile("^[a-z0-9]{25}$")
+	for _, entry := range entries {
+		id := entry.Name()
+		if !entry.Type().IsRegular() || !valid.MatchString(id) {
+			continue
+		}
+		record := filepath.Join(records, id)
+		bundle := filepath.Join(dir, id)
+		if st, e := os.Lstat(bundle); os.IsNotExist(e) {
+			os.Remove(record)
+			continue
+		} else if e != nil || !st.IsDir() {
+			continue
+		}
+		path := filepath.Join(bundle, "config.json")
+		if st, e := os.Lstat(path); e != nil || !st.Mode().IsRegular() {
+			continue
+		}
+		raw, e := os.ReadFile(path)
+		if e != nil {
+			continue
+		}
+		digest, e := os.ReadFile(record)
+		if e != nil || string(digest) != fmt.Sprintf("%x", sha256.Sum256(raw)) {
+			continue
+		}
+		var cfg struct {
+			Mounts []struct{ Source, Destination string }
+		}
+		if json.Unmarshal(raw, &cfg) != nil {
+			continue
+		}
+		root := filepath.Join(bundle, "rootfs")
+		if st, e := os.Lstat(root); e == nil {
+			if !st.IsDir() || os.Remove(root) != nil {
+				continue
+			}
+		} else if !os.IsNotExist(e) {
+			continue
+		}
+		for _, m := range cfg.Mounts {
+			if m.Destination == "/etc/hosts" && filepath.Dir(m.Source) == dir && valid.MatchString(strings.TrimPrefix(filepath.Base(m.Source), "hosts.")) && strings.HasPrefix(filepath.Base(m.Source), "hosts.") {
+				if st, e := os.Lstat(m.Source); e == nil && st.Mode().IsRegular() {
+					os.Remove(m.Source)
+				}
+			}
+		}
+		if os.Remove(path) == nil {
+			os.Remove(bundle)
+			os.Remove(record)
+		}
+	}
+}
 func recoverOwner() error {
 	data, e := os.ReadFile(ownerFile)
 	if os.IsNotExist(e) {
@@ -447,6 +512,7 @@ func recoverOwner() error {
 			return e
 		}
 	}
+	recoverBuildSteps()
 	return os.Remove(ownerFile)
 }
 func main() {

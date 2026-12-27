@@ -7,12 +7,15 @@
 #include <sched.h>
 /* Shared only by tasks inheriting a pinned OCI root. The supervisor
  * handles creation, inheritance and exit on its single wait loop. */
-struct ng_ram_file { struct ng_ram_file *next; int fd; uid_t uid; gid_t gid; mode_t mode; int directory; char *link; char name[PATH_MAX]; };
+struct ng_cursor { struct ng_cursor *next; int fd; };
+struct ng_ram_file { struct ng_cursor *cursors; struct ng_ram_file *next; int fd; uid_t uid; gid_t gid; mode_t mode; int directory; char *link; char name[PATH_MAX]; };
 static void ng_ram_free(struct ng_ram_file *f){
-    while(f){struct ng_ram_file *next=f->next;close(f->fd);free(f->link);free(f);f=next;}
+    while(f){struct ng_ram_file *next=f->next;while(f->cursors){struct ng_cursor *c=f->cursors;f->cursors=c->next;close(c->fd);free(c);}
+        close(f->fd);free(f->link);free(f);f=next;}
 }
 struct ng_listener {ino_t inode; unsigned port,seen; struct ng_listener *next;};
 struct ng_bridge {
+    unsigned ngroups,groups[32];
     struct ng_listener *listeners;
     unsigned server_mode,declared,binds_cap,binds6_cap,peers_cap,peers6_cap;
     unsigned refs, nvol, nbind, npeers;
@@ -27,7 +30,7 @@ struct ng_bridge {
     pid_t leader;
     unsigned shm_seq;
     struct { int key, id, fd; size_t size; } shm[16];
-    struct { int fd,readonly; uid_t uid; gid_t gid; mode_t mode; char kind; struct ng_ram_file *files; char target[128]; } volumes[16];
+    struct { int fd,readonly; uint64_t quota; uid_t uid; gid_t gid; mode_t mode; char kind; struct ng_ram_file *files; char target[128]; } volumes[16];
     struct { unsigned ip; unsigned short guest,host; } *binds;
     struct { unsigned ip,dest; unsigned short guest,host; } *peers;
     char hosts[4096];
@@ -291,6 +294,21 @@ static int ng_snapshot_path(pid_t tid,int dir,char *path,int write_access){
             }
         }
         errno=EROFS;return -1;
+    }
+    return 0;
+}
+static int ng_executor_pin(pid_t tid,int fd){
+    char ref[64],host[PATH_MAX];
+    snprintf(ref,sizeof(ref),"/proc/%d/fd/%d",tid,fd);
+    long len=ng_host_call(SYS_readlinkat,AT_FDCWD,ref,host,sizeof(host)-1,0);
+    if(len<=0||len>=sizeof(host)-1)return 0;
+    host[len]=0;
+    size_t n=strlen(g_ddnatv_root);
+    if(n && g_ddnatv_root[n-1]=='/')n--;
+    if(strncmp(host,g_ddnatv_root,n))return 0;
+    for(struct ng_snapshot *v=ng_snapshots;v;v=v->next){
+        size_t m=strlen(v->source);
+        if(v->writable && m && !strncmp(host+n,v->source,m) && host[n+m]=='/')return 1;
     }
     return 0;
 }

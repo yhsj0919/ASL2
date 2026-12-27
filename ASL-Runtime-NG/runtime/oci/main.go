@@ -564,12 +564,47 @@ func (o options) buildStep() bool {
 	return len(o.id) > 0 && strings.Trim(o.id, "abcdefghijklmnopqrstuvwxyz0123456789") == "" && o.cmd == "run" && o.bundle == buildDir+o.id
 }
 
+// A crash can leave an empty executor root and a config containing build
+// environment values. Only reclaim a journalled, unchanged NG executor.
+const stepJournal = "/run/asl-docker/build-steps"
+
+func trackStep(id string) (func(), error) {
+	if err := os.MkdirAll(stepJournal, 0700); err != nil {
+		return nil, err
+	}
+	raw, err := os.ReadFile(buildDir + id + "/config.json")
+	if err != nil {
+		return nil, err
+	}
+	path := stepJournal + "/" + id
+	file, err := os.OpenFile(path, os.O_CREATE|os.O_EXCL|os.O_WRONLY, 0600)
+	if err != nil {
+		return nil, err
+	}
+	cleanup := func() { os.Remove(path) }
+	_, err = fmt.Fprintf(file, "%x", sha256.Sum256(raw))
+	if err == nil {
+		err = file.Sync()
+	}
+	file.Close()
+	if err != nil {
+		cleanup()
+		return nil, err
+	}
+	return cleanup, nil
+}
+
 // A build's lease belongs to the supervisor, never to the executable layer.
 func (o options) superviseStep() error {
 	j, err := o.inspect()
 	if err != nil {
 		return err
 	}
+	done, err := trackStep(o.id)
+	if err != nil {
+		return err
+	}
+	defer done()
 	if !j.Managed {
 		return o.runStep()
 	}
@@ -963,6 +998,14 @@ func (o options) inspect() (*job, error) {
 		network |= 1 << 32
 	}
 	var plan strings.Builder
+	if o.buildStep() {
+		if len(p.User.AdditionalGids) > 32 {
+			return nil, errors.New("too many supplementary groups")
+		}
+		for _, id := range p.User.AdditionalGids {
+			fmt.Fprintf(&plan, "G %d\n", id)
+		}
+	}
 	if !s.Root.Readonly {
 		plan.WriteString("W\n")
 	}
@@ -996,6 +1039,15 @@ func (o options) inspect() (*job, error) {
 			if m.Type == "tmpfs" && !strings.HasPrefix(m.Destination, "/dev") {
 				kind = "T"
 				m.Source = "tmpfs"
+				for _, opt := range m.Options {
+					if strings.HasPrefix(opt, "size=") {
+						size, err := strconv.ParseUint(strings.TrimPrefix(opt, "size="), 10, 63)
+						if err != nil {
+							return nil, fmt.Errorf("invalid tmpfs size %q", opt)
+						}
+						m.Source = fmt.Sprintf("tmpfs:%d", size)
+					}
+				}
 			} else if strings.HasPrefix(m.Source, engine+"/tmp/buildkit-mount") {
 				kind = "F"
 			} else if strings.HasPrefix(m.Source, engine+"/tmp/buildkit-secrets") {

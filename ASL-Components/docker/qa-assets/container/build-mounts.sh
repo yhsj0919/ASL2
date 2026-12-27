@@ -1,8 +1,9 @@
 set -eu
 export NG_MARKER="test-$1"
 tag=localhost/$1
-trap 'docker image rm "$tag:mounts" "$tag:writer1" "$tag:writer2" >/dev/null 2>&1 || :;if [ -n "${agent:-}" ];then kill "$agent" 2>/dev/null || :;wait "$agent" || :;fi;rm -f Mountfile Retryfile "$sock.log" MountCheck.java "$sock"' EXIT
+trap 'docker image rm "$tag:mounts" "$tag:writer1" "$tag:writer2" >/dev/null 2>&1 || :;if [ -n "${agent:-}" ];then kill "$agent" 2>/dev/null || :;wait "$agent" || :;fi;rm -f TestPasswd TestGroup Mountfile Retryfile "$sock.log" MountCheck.java "$sock"' EXIT
 sock=/tmp/$1.sock
+if [ "$2" = resume ];then rm -f "$sock";fi
 /usr/local/bin/ng-bk-probe agent "$sock" &
 agent=$!
 for i in {1..50};do [ -S "$sock" ] && break;sleep .05;done
@@ -51,6 +52,21 @@ class MountCheck {
      }finally{Files.delete(lock);}
      return;
    }
+   if(args.length>0 && args[0].equals("quota")){
+     var block=new byte[65536];
+     Files.write(ram,block);
+     try(var ch=FileChannel.open(ram,StandardOpenOption.WRITE)){ch.write(java.nio.ByteBuffer.wrap(new byte[]{1}),0);}
+     var spill=ram.resolveSibling("spill");
+     try{Files.write(spill,new byte[]{1});throw new Exception("quota ignored");}
+     catch(java.io.IOException expected){if(!expected.getMessage().contains("No space"))throw expected;}
+     Files.delete(ram);Files.write(spill,block);
+     System.out.println("TMPFS-QUOTA-OK");return;
+   }
+   if(args.length>0 && args[0].equals("groups")){
+     if(!Files.readString(secret).startsWith("test-build-"))throw new Exception("supplementary group");
+     try{Files.readString(secret.resolveSibling("other"));throw new Exception("foreign gid");}catch(AccessDeniedException expected){}
+     System.out.println("EXTRA-GROUP-OK");return;
+   }
    if(args.length>0 && args[0].equals("user")){
      if(!Files.readString(secret).startsWith("test-build-") || (int)Files.getAttribute(secret,"unix:uid")!=1011)throw new Exception("uid");
      if(!Files.readString(secret.resolveSibling("group")).startsWith("test-build-"))throw new Exception("gid");
@@ -60,6 +76,19 @@ class MountCheck {
      try{Files.writeString(ram,"bad");throw new Exception("mode ignored");}catch(AccessDeniedException expected){}
      if((int)Files.getAttribute(ram,"unix:uid")!=1011)throw new Exception("owner");
      System.out.println("MULTIUSER-OK");return;
+   }
+   if(args.length>0 && args[0].equals("hold")){
+     Files.writeString(ram,"volatile");
+     Files.writeString(Path.of("/resume/host"),"checkpoint");
+     if(!Files.readString(secret).startsWith("test-build-"))throw new Exception("secret");
+     System.out.println("HOST-ARMED"); System.out.flush();Thread.sleep(90000);throw new Exception("no interruption");
+   }
+   if(args.length>0 && args[0].equals("resume")){
+     if(Files.exists(ram)||Files.exists(secret))throw new Exception("stale");
+     var checkpoint=Path.of("/resume/host");
+     System.out.println(Files.exists(checkpoint)&&Files.readString(checkpoint).equals("checkpoint")?"HOST-CACHE-HIT":"HOST-CACHE-COLD");
+     Files.writeString(checkpoint,"recovered");
+     System.out.println("HOST-RESUMED");return;
    }
    if(args.length>0 && args[0].equals("abort")){
      Files.writeString(ram,"abort");
@@ -106,6 +135,19 @@ class MountCheck {
    if(!Files.readString(Path.of("/ram/hop")).equals("ram-test")||!Files.readSymbolicLink(alias).toString().equals("item"))throw new Exception("links");
    Files.createSymbolicLink(Path.of("/ram/loop"),Path.of("loop"));
    try{Files.readString(Path.of("/ram/loop"));throw new Exception("loop");}catch(FileSystemException e){if(!e.getReason().contains("Too many"))throw e;}
+   var many=Files.createDirectory(Path.of("/ram/many"));
+   var expected=new java.util.HashSet<Path>();
+   for(int i=0;i<80;i++)expected.add(Files.createFile(many.resolve("x".repeat(200)+i)));
+   try(var first=Files.newDirectoryStream(many);var second=Files.newDirectoryStream(many)){
+     var a=first.iterator();var b=second.iterator();
+     var x=new java.util.HashSet<Path>();var y=new java.util.HashSet<Path>();
+     while(a.hasNext()||b.hasNext()){
+       if(a.hasNext()&&!x.add(a.next()))throw new Exception("first duplicate");
+       if(b.hasNext()&&!y.add(b.next()))throw new Exception("second duplicate");
+     }
+     if(!x.equals(expected)||!y.equals(expected))throw new Exception("cursor");
+   }
+   System.out.println("DIR-CURSORS-OK");
    System.out.println("DIR-LINKS-OK");
    if(!Files.readString(Path.of("/ram/../one")).equals(Files.readString(one)))throw new Exception("mount parent");
    if(!Files.readString(Path.of("../../one")).equals(Files.readString(one)))throw new Exception("relative");
@@ -152,6 +194,16 @@ echo "ENV QA_RECOVERY=$1" >>Mountfile
 cp Mountfile Retryfile
 echo 'RUN --mount=type=tmpfs,target=/ram --mount=type=secret,id=marker,required=true --mount=type=cache,id=RECOVERY,target=/resume,sharing=locked ["/usr/lib/jvm/java-21-openjdk-arm64/bin/java","MountCheck.java","abort"]' >> Retryfile
 sed -i "s/RECOVERY/$1-recover/g" Retryfile
+if [ "$2" = interrupt ];then
+    sed -i 's/"abort"/"hold"/' Retryfile
+    docker build --secret id=marker,env=NG_MARKER -f Retryfile .
+    exit 1
+fi
+if [ "$2" = resume ];then
+    sed 's/"abort"/"resume"/;s/--mount=type=secret,id=marker,required=true //' Retryfile > Hostfile
+    docker build -t "$tag:mounts" -f Hostfile .
+    rm -f Hostfile
+fi
 if docker build --secret id=marker,env=NG_MARKER -f Retryfile . >"$sock.log" 2>&1;then exit 1;fi
 if ! grep -q INTERRUPT-ARMED "$sock.log" || ! grep -q 'exit code: 42' "$sock.log";then tail -20 "$sock.log";exit 1;fi
 echo INTERRUPT-42
@@ -159,9 +211,17 @@ cat >>Mountfile <<'DOCKER'
 RUN --mount=type=tmpfs,target=/ram --mount=type=cache,id=RECOVERY,target=/resume,sharing=locked ["/usr/lib/jvm/java-21-openjdk-arm64/bin/java","MountCheck.java","retry"]
 RUN --mount=type=bind,source=MountCheck.java,target=/one --mount=type=tmpfs,target=/ram --mount=type=secret,id=marker,required=true --mount=type=ssh,required=true ["/usr/lib/jvm/java-21-openjdk-arm64/bin/java","MountCheck.java"]
 RUN ["/usr/lib/jvm/java-21-openjdk-arm64/bin/java","MountCheck.java","clean"]
+RUN --mount=type=tmpfs,target=/ram,size=65536 ["/usr/lib/jvm/java-21-openjdk-arm64/bin/java","MountCheck.java","quota"]
 USER 1011:1012
 RUN --mount=type=tmpfs,target=/ram --mount=type=secret,id=marker,uid=1011 --mount=type=secret,id=marker,target=/run/secrets/group,gid=1012,mode=0040 --mount=type=secret,id=marker,target=/run/secrets/other,uid=1013 ["/usr/lib/jvm/java-21-openjdk-arm64/bin/java","MountCheck.java","user"]
+USER 0:0
+COPY --chmod=0644 TestPasswd /etc/passwd
+COPY --chmod=0644 TestGroup /etc/group
+USER qauser
+RUN --mount=type=secret,id=marker,gid=2020,mode=0040 --mount=type=secret,id=marker,target=/run/secrets/other,gid=2021,mode=0040 ["/usr/lib/jvm/java-21-openjdk-arm64/bin/java","MountCheck.java","groups"]
 DOCKER
+echo 'qauser:x:1011:1012::/tmp:/bin/sh' >TestPasswd
+printf 'primary:x:1012:\nsupplement:x:2020:qauser\nforeign:x:2021:\n' >TestGroup
 sed -i "s/RECOVERY/$1-recover/g" Mountfile
 docker build -t "$tag:mounts" --secret id=marker,env=NG_MARKER --ssh default="$sock" -f Mountfile .
 cat >Mountfile <<'DOCKER'

@@ -110,9 +110,22 @@ def verify_web(folder, distro, local_only):
         print(distro, "outbound HTTP OK")
 
 
+def verify_restart(folder, distro, text):
+    before = (folder / f"host-{distro}.log").read_text(encoding="utf-8-sig")
+    armed = re.search(r"(\d+)\s+\d+ I NGDockerQA: IMAGE #\d+ [0-9.]+ HOST-ARMED", before)
+    resumed = re.search(r"(\d+)\s+\d+ I NGDockerQA: IMAGE #\d+ [0-9.]+ HOST-RESUMED", text)
+    cycle = re.search(r"id=(build-[a-f0-9]{10}-recover),", before)
+    require(armed and resumed and armed[1] != resumed[1], distro + " distinct host processes")
+    require(cycle and cycle[0] in text and "HOST-CACHE-HIT" in text and "HOST-CACHE-COLD" not in text,
+            distro + " cache checkpoint")
+    print(distro, "host restart and cache recovery OK")
+
+
 def verify_image(folder, distro):
     text = (folder / f"image-{distro}.log").read_text(encoding="utf-8-sig")
     require("TRIAL_ERROR" not in text and f"END {distro} image code=0" in text, distro + " image exit")
+    if "HOST-RESUMED" in text:
+        verify_restart(folder, distro, text)
     ids = re.search(r"IMAGE BUILT sha256:([0-9a-f]{64}) sha256:([0-9a-f]{64})", text)
     require(ids and ids.group(1) != ids.group(2), distro + " two distinct local images")
     pos = 0
@@ -124,8 +137,8 @@ def verify_image(folder, distro):
         require(len(re.findall(r"LOCKED-CACHE-EXDEV-" + str(count) + r"\b", text)) == 1,
                 distro + " concurrent cache writer " + str(count))
     for marker in ("IMAGE PASS snapshot EROFS unmount", "IMAGE PASS activation SIGURG",
-                   "INTERRUPT-42", "RECOVERED-OK", "FILE-BIND-OK", "SECRET-OK", "DIR-LINKS-OK",
-                   "CROSS-PATH-OK", "MEMORY-OK", "SSH-SIGNED-OK", "SSH-LIST-OK", "STEP-CLEAN", "MULTIUSER-OK",
+                   "INTERRUPT-42", "RECOVERED-OK", "FILE-BIND-OK", "SECRET-OK", "DIR-CURSORS-OK", "DIR-LINKS-OK",
+                   "CROSS-PATH-OK", "MEMORY-OK", "SSH-SIGNED-OK", "SSH-LIST-OK", "STEP-CLEAN", "TMPFS-QUOTA-OK", "MULTIUSER-OK", "EXTRA-GROUP-OK",
                    "WORKDIR /sample/work", "COPY --chmod=0644 BuildWeb.java", "RUN --mount=type=bind",
                    "--mount=type=cache", "jdk.compiler/com.sun.tools.javac.Main", "WORKDIR-EROFS-CACHE-cli", "BUILD-DNS-TCP-OK",
                    "naming to localhost/build-", "CLI-CLASS-cli", "COPY --chmod=0644 BuildWeb.java",
@@ -136,7 +149,7 @@ def verify_image(folder, distro):
         require(index >= 0, distro + " missing " + marker)
         pos = index + len(marker)
     require("could not bind IPv6" not in text, distro + " IPv6 bind failed")
-    print(distro, "BuildKit, SIGURG, WORKDIR, file bind, secret DAC, SSH signature, tmpfs dirfd/symlinks, retry, shared/private/locked cache, EXDEV, javac, DNS/TCP, Compose, HTTP and PostgreSQL IPv6 OK")
+    print(distro, "BuildKit, SIGURG, WORKDIR, file bind, secret DAC, SSH signature, tmpfs quota/cursors/dirfd/symlinks, supplementary groups, retry, shared/private/locked cache, EXDEV, javac, DNS/TCP, Compose, HTTP and PostgreSQL IPv6 OK")
 
 
 def verify_ports(folder, distro):
@@ -282,7 +295,11 @@ if __name__ == "__main__":
     cli.add_argument("--distro", choices=["ubuntu", "debian", "fedora"])
     args = cli.parse_args()
     for distro in ([args.distro] if args.distro else ["ubuntu", "debian", "fedora"]):
-        if args.tag == "image":
+        if args.tag == "image-restart":
+            verify_image(args.logs, distro)
+            require("HOST-RESUMED" in (args.logs / f"image-{distro}.log").read_text(encoding="utf-8-sig"),
+                    distro + " missing host restart")
+        elif args.tag == "image":
             verify_image(args.logs, distro)
         elif args.tag == "ports":
             verify_ports(args.logs, distro)

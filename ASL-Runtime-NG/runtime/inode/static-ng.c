@@ -91,6 +91,11 @@ static int ng_listener(int trace_go) {
         BPF_JUMP(BPF_JMP|BPF_JSET|BPF_K,O_PATH,0,1),
         BPF_STMT(BPF_RET|BPF_K,trace_go?SECCOMP_RET_TRACE:SECCOMP_RET_USER_NOTIF),
         BPF_STMT(BPF_RET|BPF_K,SECCOMP_RET_USER_NOTIF),
+#ifndef NG_SCOPED_ABI
+#define STEP_IO(x) BPF_JUMP(BPF_JMP|BPF_JEQ|BPF_K,SYS_##x,0,1), BPF_STMT(BPF_RET|BPF_K,(trace_go && ng_peer_view)?SECCOMP_RET_USER_NOTIF:SECCOMP_RET_ALLOW)
+        STEP_IO(write), STEP_IO(pwrite64), STEP_IO(writev), STEP_IO(pwritev), STEP_IO(fallocate),
+#undef STEP_IO
+#endif
         WATCH(newfstatat), WATCH(fstat), WATCH(statx), WATCH(readlinkat),
         WATCH(getresuid), WATCH(getresgid), WATCH(getgroups),
         WATCH(getuid), WATCH(getgid), WATCH(geteuid), WATCH(getegid),
@@ -204,21 +209,91 @@ static int ng_child_base(pid_t pid,int dir,char *path) {
 #ifndef NG_SCOPED_ABI
 /* Reconstruct the build guest's mount path before crossing a mount boundary.
  * Descriptor locality is checked against the image and every pinned directory. */
-static struct ng_ram_file *ng_step_fd(struct ng_bridge *b,pid_t pid,int fd,unsigned *index){
+static int ng_step_group(struct ng_go_task *job,gid_t gid){
+    if(job->egid==gid)return 1;
+    for(unsigned i=0;i<job->ids.ngroups;i++)if(job->ids.groups[i]==gid)return 1;
+    return 0;
+}
+/* The backing memfds share the mount budget. Count allocated blocks, not
+ * logical lengths: truncation and sparse holes consume no data pages. */
+static int ng_step_space(struct ng_bridge *b,unsigned ix,struct ng_ram_file *file,int pid,int nr,const __u64 *a){
+    uint64_t quota=b->volumes[ix].quota;
+    if(!quota || file->directory || file->link)return 0;
+    struct stat st;
+    if(ng_host_call(SYS_fstat,file->fd,&st,0,0,0))return -1;
+    uint64_t off=a[3],len=a[2];
+    if(nr==SYS_write || nr==SYS_writev || nr==SYS_pwrite64){
+        char path[80],info[512];
+        snprintf(path,sizeof(path),"/proc/%d/fdinfo/%d",pid,(int)a[0]);
+        int fd=ng_host_call(SYS_openat,AT_FDCWD,path,O_RDONLY|O_CLOEXEC,0,0);
+        if(fd<0)return -1;
+        long n=ng_host_call(SYS_read,fd,info,sizeof(info)-1,0,0);
+        close(fd);
+        if(n<=0){errno=EBADF;return -1;}
+        info[n]=0;
+        unsigned long long pos;unsigned flags;
+        if(sscanf(info,"pos: %llu flags: %o",&pos,&flags)!=2){errno=EIO;return -1;}
+        if((flags&O_ACCMODE)==O_RDONLY)return 0;
+        if(nr!=SYS_pwrite64)off=pos;
+        if(flags&O_APPEND)off=st.st_size;
+    }
+    if(nr==SYS_writev || nr==SYS_pwritev){
+        if(len>1024){errno=EINVAL;return -1;}
+        uint64_t total=0;
+        for(unsigned i=0;i<len;i++){
+            struct iovec vec;
+            if(ng_guest_copy(pid,&vec,a[1]+i*sizeof(vec),sizeof(vec),0)!=sizeof(vec)){errno=EFAULT;return -1;}
+            if(vec.iov_len>INT64_MAX-total){errno=EINVAL;return -1;}
+            total+=vec.iov_len;
+        }
+        len=total;
+    }
+    if(nr==SYS_fallocate){
+        if(a[1]&2 /* FALLOC_FL_PUNCH_HOLE */)return 0;
+        off=a[2];len=a[3];
+    }
+    if(!len || off>INT64_MAX || len>INT64_MAX-off)return 0;
+    uint64_t page=getpagesize(),limit=(quota+page-1)/page,used=0;
+    for(struct ng_ram_file *f=b->volumes[ix].files;f;f=f->next){
+        struct stat meta;
+        if(ng_host_call(SYS_fstat,f->fd,&meta,0,0,0))return -1;
+        used+=meta.st_blocks*512ULL/page;
+    }
+    uint64_t first=off/page,end=(off+len-1)/page+1;
+    uint64_t need=end-first;
+    for(uint64_t p=first;p<end;){
+        off_t data=lseek(file->fd,p*page,SEEK_DATA);
+        if(data<0 || (uint64_t)data/page>=end)break;
+        off_t hole=lseek(file->fd,data,SEEK_HOLE);
+        if(hole<=data)break;
+        p=((uint64_t)hole+page-1)/page;
+        need-=(p>end?end:p)-(uint64_t)data/page;
+    }
+    if(used+need>limit){errno=ENOSPC;return -1;}
+    return 0;
+}
+static struct ng_ram_file *ng_step_fd(struct ng_bridge *b,pid_t pid,int fd,unsigned *index,int *cursor){
     if(!b || fd<0)return NULL;
     char ref[64];struct stat st,own;
     snprintf(ref,sizeof(ref),"/proc/%d/fd/%d",pid,fd);
     if(ng_host_call(SYS_newfstatat,AT_FDCWD,ref,&st,0,0))return NULL;
     for(unsigned i=0;i<b->nvol;i++)
-        for(struct ng_ram_file *f=b->volumes[i].files;f;f=f->next)
+        for(struct ng_ram_file *f=b->volumes[i].files;f;f=f->next){
+            for(struct ng_cursor *c=f->cursors;c;c=c->next){
+                if(!ng_host_call(SYS_fstat,c->fd,&own,0,0,0)&&st.st_dev==own.st_dev&&st.st_ino==own.st_ino){
+                    if(cursor)*cursor=c->fd;
+                    *index=i;return f;
+                }
+            }
             if(!ng_host_call(SYS_fstat,f->fd,&own,0,0,0)&&st.st_dev==own.st_dev&&st.st_ino==own.st_ino){
                 *index=i;return f;
             }
+        }
     return NULL;
 }
-static long ng_step_entries(struct ng_ram_file *head,struct ng_ram_file *dir,int pid,uintptr_t out,size_t len){
+static long ng_step_entries(struct ng_ram_file *head,struct ng_ram_file *dir,int cursor,int pid,uintptr_t out,size_t len){
     if(!dir->directory){errno=ENOTDIR;return -1;}
-    off_t pos=lseek(dir->fd,0,SEEK_CUR);
+    off_t pos=lseek(cursor,0,SEEK_CUR);
     if(pos<0)return -1;
     size_t n=strlen(dir->name),used=0;
     off_t idx=0;
@@ -241,7 +316,7 @@ static long ng_step_entries(struct ng_ram_file *head,struct ng_ram_file *dir,int
         if(ng_guest_copy(pid,&item,out+used,item.len,1)!=item.len){errno=EFAULT;return -1;}
         used+=item.len;pos=idx;
     }
-    if(lseek(dir->fd,pos,SEEK_SET)<0)return -1;
+    if(lseek(cursor,pos,SEEK_SET)<0)return -1;
     return used;
 }
 /* Expand links before consuming "..". Re-enter the guest mount table
@@ -276,7 +351,7 @@ static int ng_step_links(struct ng_go_task *job,char *path,int follow){
                     if(v->kind=='T'){
                         for(struct ng_ram_file *f=v->files;f;f=f->next){
                             if(strcmp(f->name,base+n+1))continue;
-                            if(more && f->directory && job->euid && !(f->mode & (f->uid==job->euid?0100:f->gid==job->egid?0010:0001))){errno=EACCES;return -1;}
+                            if(more && f->directory && job->euid && !(f->mode & (f->uid==job->euid?0100:ng_step_group(job,f->gid)?0010:0001))){errno=EACCES;return -1;}
                             if(f->link)strcpy(target,f->link);
                             else if(more&&!f->directory){errno=ENOTDIR;return -1;}
                             break;
@@ -314,7 +389,7 @@ static int ng_step_path(struct ng_go_task *job,pid_t tid,int dir,char path[PATH_
     if(path[0]!='/'){
         char base[PATH_MAX],here[PATH_MAX],joined[PATH_MAX];
         unsigned ix;
-        struct ng_ram_file *d=ng_step_fd(b,tid,dir,&ix);
+        struct ng_ram_file *d=ng_step_fd(b,tid,dir,&ix,NULL);
         if(d){
             if(!d->directory){errno=ENOTDIR;return -1;}
             if(snprintf(joined,sizeof(joined),"%s/%s/%s",b->volumes[ix].target,d->name,path)>=PATH_MAX){errno=ENAMETOOLONG;return -1;}
@@ -359,10 +434,10 @@ static long ng_step_io(int listener,struct seccomp_notif *q,struct ng_go_task *j
     int nr=q->data.nr,pid=q->pid;
     const __u64 *a=q->data.args;
     if(b && (nr==SYS_getdents64 || nr==SYS_fstat || nr==SYS_fchmod)){
-        unsigned ix;
-        struct ng_ram_file *d=ng_step_fd(b,pid,a[0],&ix);
+        unsigned ix;int cursor=-1;
+        struct ng_ram_file *d=ng_step_fd(b,pid,a[0],&ix,&cursor);
         if(!d)return -2;
-        if(nr==SYS_getdents64)return ng_step_entries(b->volumes[ix].files,d,pid,a[1],a[2]);
+        if(nr==SYS_getdents64)return ng_step_entries(b->volumes[ix].files,d,cursor,pid,a[1],a[2]);
         if(nr==SYS_fchmod){
             if(job->euid && d->uid!=job->euid){errno=EPERM;return -1;}
             d->mode=a[1]&07777;return 0;
@@ -431,7 +506,7 @@ static long ng_step_io(int listener,struct seccomp_notif *q,struct ng_go_task *j
         file=*files;
         int mkdir=nr==SYS_mkdirat && ram>=0;
         if(parent){
-            int bits=(parent->mode>>(parent->uid==job->euid?6:parent->gid==job->egid?3:0))&7;
+            int bits=(parent->mode>>(parent->uid==job->euid?6:ng_step_group(job,parent->gid)?3:0))&7;
             int remove=nr==SYS_unlinkat||nr==SYS_renameat||nr==SYS_renameat2;
             if(!(bits&1) || ((remove||mkdir||sym||(!file&&nr==SYS_openat&&(a[2]&O_CREAT)))&&!(bits&2))){errno=EACCES;return -1;}
             if(remove && file && (parent->mode&01000) && job->euid!=parent->uid && job->euid!=file->uid){errno=EPERM;return -1;}
@@ -474,7 +549,7 @@ static long ng_step_io(int listener,struct seccomp_notif *q,struct ng_go_task *j
         st.st_gid=b->volumes[secret].gid;
     }
     if(job && job->euid && (secret>=0||ram>=0)){
-        int bits=(st.st_mode>>(job->euid==st.st_uid?6:job->egid==st.st_gid?3:0))&7;
+        int bits=(st.st_mode>>(job->euid==st.st_uid?6:ng_step_group(job,st.st_gid)?3:0))&7;
         int need=0;
         if(nr==SYS_openat && !created && !(a[2]&O_PATH))
             need=((a[2]&O_ACCMODE)==O_RDWR?6:(a[2]&O_ACCMODE)==O_WRONLY?2:4)|((a[2]&O_TRUNC)?2:0);
@@ -490,7 +565,14 @@ static long ng_step_io(int listener,struct seccomp_notif *q,struct ng_go_task *j
         if(directory && (a[2]&(O_ACCMODE|O_TRUNC))){errno=EISDIR;return -1;}
         if(!directory && (a[2]&O_DIRECTORY)){errno=ENOTDIR;return -1;}
         if(!directory && !S_ISREG(st.st_mode)){errno=ENXIO;return -1;}
-        if(directory)lseek(pin,0,SEEK_SET);
+        if(directory){
+            struct ng_cursor *c=calloc(1,sizeof(*c));
+            if(!c)return -1;
+            c->fd=ng_host_call(SYS_memfd_create,"ng-dir",MFD_CLOEXEC,0,0,0);
+            if(c->fd<0){free(c);return -1;}
+            c->next=file->cursors;file->cursors=c;
+            pin=c->fd;
+        }
         char name[64];snprintf(name,sizeof(name),"/proc/self/fd/%d",pin);
         int fd=(directory || (created && ram<0))?fcntl(pin,F_DUPFD_CLOEXEC,3):ng_host_call(SYS_openat,AT_FDCWD,name,(a[2]&~(O_NOFOLLOW|O_CREAT|O_EXCL))|O_CLOEXEC,0,0);
         if(fd<0)return -1;
@@ -597,6 +679,18 @@ static long ng_static_request(int listener, struct seccomp_notif *q, unsigned *f
     int rooted=mount_view && mount_view->rooted;
     if(nr==SYS_prctl && a[0]==NG_GUEST_EXEC_VIEW) return ng_job_prepare(pid,a);
     struct ng_go_task *job=rooted?ng_go_task_of(pid):NULL;
+    if(nr==SYS_write || nr==SYS_pwrite64 || nr==SYS_writev || nr==SYS_pwritev || nr==SYS_fallocate){
+        struct ng_bridge *b=job?job->mounts.bridge:NULL;
+        if(b && b->build_step){
+            for(unsigned i=0;i<b->nvol;i++)if(b->volumes[i].quota){
+                unsigned ix;
+                struct ng_ram_file *f=ng_step_fd(b,pid,a[0],&ix,NULL);
+                if(f && ng_step_space(b,ix,f,pid,nr,a))return -1;
+                break;
+            }
+        }
+        *flags=SECCOMP_USER_NOTIF_FLAG_CONTINUE;return 0;
+    }
     if((!rooted && ng_snapshots) || (job && job->mounts.bridge && job->mounts.bridge->build_step)){
         long rc=ng_step_io(listener,q,job);
         if(rc!=-2)return rc;
@@ -1349,7 +1443,7 @@ static long ng_static_request(int listener, struct seccomp_notif *q, unsigned *f
             snprintf(dst,sizeof(dst),"/proc/%d/fd/%.10s",pid,suffix+4);
             /* BuildKit reopens its O_PATH pin through its own procfs table. */
             if(!rooted && ng_snapshots && strtoul(suffix+4,NULL,10)<=INT_MAX &&
-               ng_snapshot_fd(pid,atoi(suffix+4))){
+               (ng_snapshot_fd(pid,atoi(suffix+4)) || ng_executor_pin(pid,atoi(suffix+4)))){
                 if(a[2]&(O_ACCMODE|O_CREAT|O_TRUNC)){errno=EROFS;return -1;}
                 *flags=SECCOMP_USER_NOTIF_FLAG_CONTINUE;
                 return 0;

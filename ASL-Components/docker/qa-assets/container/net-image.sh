@@ -5,7 +5,13 @@ export BUILDKIT_PROGRESS=plain
 if [ -x /usr/local/bin/ng-bk-probe ]; then NG_MOUNT_VIEW=private NG_PEER_VIEW=tree NG_NETLINK_MODE=loopback /usr/local/bin/ng-bk-probe; fi
 p="build-$2"
 work="/home/$1/$p"
-mkdir "$work"
+if [ "${5:-}" = resume ]; then
+    test -d "$work" && test ! -L "$work" && test "$(cat "$work/.cycle")" = "$2" || exit 1
+    rm -f "$work/.cycle"
+else
+    mkdir "$work"
+    if [ "${5:-}" = interrupt ]; then echo "$2" >"$work/.cycle"; fi
+fi
 cd "$work"
 export COMPOSE_PROJECT_NAME="$p" NG_TEST_PASSWORD="ng-$2-$RANDOM-$RANDOM"
 tag=localhost/$p
@@ -89,7 +95,7 @@ RUN --mount=type=bind,source=.,target=/context --mount=type=cache,target=/cache 
 USER 1000:1000
 ENTRYPOINT ["/usr/lib/jvm/java-21-openjdk-arm64/bin/java","-Djava.net.preferIPv4Stack=true","-cp","/sample:/sample/jdbc.jar","BuildWeb"]
 DOCKER
-bash -c "$4" mounts "$p"
+bash -c "$4" mounts "$p" "${5:-normal}"
 docker build -t "$tag:cli" .
 docker run --pull never --rm "$tag:cli" check | grep CLI-CLASS-cli
 docker compose build

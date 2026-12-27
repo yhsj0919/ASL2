@@ -2,6 +2,15 @@
 
 ## 本机 Dockerfile 构建
 
+强停恢复专测需要先同步 NG hook、ng-oci、ng-network、ng-bk-probe 和独立包。仅对 dev.asl.ng.acceptance 使用，关闭其中其他任务后运行。脚本会强停整个验收包，不影响正式包。每个发行版单独运行一轮，Distro 取 ubuntu、debian 或 fedora。
+
+```powershell
+.\verify-build-restart.ps1 -Serial $serial -Logs $logs -Distro ubuntu
+python -B verify.py $logs image-restart
+```
+
+第二行用于三轮全部结束后统一复核。每轮分别保存中断前和重启后的日志，检查 PID 变化、相同缓存 ID、检查点命中、原执行目录消失和后续服务可用。VFS 每轮会新增数 GiB 构建缓存，运行前检查可用空间。
+
 NG 使用同一个 `ng-compose` 二进制提供两个入口。安装到 `/usr/local/bin/docker` 和 `/usr/local/lib/docker/cli-plugins/docker-compose`，相应的原版程序保存在 `/usr/local/libexec/ng-upstream/docker` 和 `/usr/local/libexec/ng-upstream/docker-compose`。独立验收安装流程见 [trial.sh](qa-assets/container/trial.sh)。已有空间升级要保留原版程序，不能把适配入口自身再次复制到上游目录。
 
 同步更新 NG hook、ng-oci、ng-network、ng-compose 和独立包。ng-compose 的两个安装位置都要更新。适用范围是本机受管 Docker 29.9.3、VFS、默认 Docker 构建器与可信项目。ASL 页面无需转换 Dockerfile。

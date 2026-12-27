@@ -46,11 +46,14 @@ class ContainerTrialActivity : Activity() {
                             val api = LocalDocker(space)
                             if (test == "packet" || test == "ports" || test == "image") {
                                 val script = assets.open("container/net-$test.sh").bufferedReader().use { it.readText().replace("\r","") }
-                                val id = java.util.UUID.randomUUID().toString().take(10)
+                                val cycle = if (test == "image") intent.getStringExtra("cycle") else null
+                                if (cycle != null) require(cycle.matches(Regex("[a-f0-9]{10}")))
+                                val id = cycle ?: java.util.UUID.randomUUID().toString().take(10)
                                 val argv = mutableListOf("/usr/bin/bash","-c",script,test,account.name(),id)
                                 if (test == "image") {
                                     argv.add(assets.open("container/native-pg.yaml").bufferedReader().use { it.readText().replace("\r","") })
                                     argv.add(assets.open("container/build-mounts.sh").bufferedReader().use { it.readText().replace("\r","") })
+                                    argv.add(if (cycle == null) "normal" else if (intent.getBooleanExtra("interrupt", false)) "interrupt" else "resume")
                                 }
                                 space.startCommand(argv,mapOf("LC_ALL" to "C")).use {
                                     it.input().close()

@@ -374,7 +374,10 @@ static int ng_job_plan(struct ng_guest_mount *view,int fs,const char *root,char 
     for(char *line=strtok_r(plan+(legacy?0:4),"\n",&save);line;line=strtok_r(NULL,"\n",&save)) {
         unsigned ip,dest,g,h;
         char name[64],tail;
-        if(!legacy && !strncmp(line,"N ",2)) {
+        if(!legacy && sscanf(line,"G %u%c",&g,&tail)==1){
+            if(!b->build_step || b->ngroups>=32 || g==UINT_MAX)return -1;
+            b->groups[b->ngroups++]=g;
+        } else if(!legacy && !strncmp(line,"N ",2)) {
             if(b->network_count>=8 || strlen(line+2)!=64 || strspn(line+2,"abcdef0123456789")!=64) return -1;
             char path[PATH_MAX];
             if(snprintf(path,sizeof(path),"%.*s/ng-live/%s",(int)(split-root),root,line+2)>=(int)sizeof(path)) return -1;
@@ -440,10 +443,16 @@ static int ng_job_plan(struct ng_guest_mount *view,int fs,const char *root,char 
                     pin=ng_store_open(fs,alias+1,O_PATH|O_NOFOLLOW|O_CLOEXEC);
                     struct stat st;
                     if(pin>=0 && (ng_host_call(SYS_fstat,pin,&st,0,0,0)||!S_ISSOCK(st.st_mode)))return ng_finish(pin,-1);
-                }else if(strcmp(volume,"tmpfs"))return -1;
+                }else if(strcmp(volume,"tmpfs") && (strncmp(volume,"tmpfs:",6) || !isdigit(volume[6])))return -1;
                 if(pin<0 && *line!='T')return -1;
                 if(*line=='S' && fcntl(pin,F_ADD_SEALS,F_SEAL_WRITE|F_SEAL_GROW|F_SEAL_SHRINK)<0)return ng_finish(pin,-1);
                 unsigned index=b->nvol++;
+                if(*line=='T' && !strncmp(volume,"tmpfs:",6)){
+                    char *end;
+                    unsigned long long bytes=strtoull(volume+6,&end,10);
+                    if(*end || bytes>INT64_MAX)return -1;
+                    b->volumes[index].quota=bytes;
+                }
                 b->volumes[index].kind=*line;
                 b->volumes[index].readonly=*line!='T';
                 b->volumes[index].fd=pin;
@@ -504,6 +513,10 @@ static int ng_job_prepare(pid_t tid,const __u64 *args) {
     t->job_root=strdup(root);
     if(!t->job_root) {ng_mount_release(&t->mounts);return ng_finish(anchor,-1);}
     t->euid=args[2]; t->egid=args[3];
+    if(t->mounts.bridge && t->mounts.bridge->build_step){
+        t->ids.ngroups=t->mounts.bridge->ngroups;
+        memcpy(t->ids.groups,t->mounts.bridge->groups,sizeof(t->ids.groups));
+    }
     t->ids.ruid=t->ids.suid=t->euid;
     t->ids.rgid=t->ids.sgid=t->egid;
     t->loopback_port=args[4];
