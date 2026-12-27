@@ -423,10 +423,11 @@ static int ng_go_events(pid_t root,int *status,int *done,int draining) {
                     if(!ptrace(PTRACE_SETREGSET,tid,(void*)NT_PRSTATUS,&iov)) signal=0;
                 }
             }
-            /* Static glibc probes robust lists at TLS startup. Preserve
+            /* glibc probes robust lists and libuv probes io_uring at startup. Preserve
              * Android's refusal and report the unsupported ABI to libc. */
             if(!ptrace(PTRACE_GETSIGINFO,tid,NULL,&info) &&
-               info.si_code==1 && (info.si_syscall==SYS_set_robust_list || info.si_syscall==SYS_rseq)) {
+               info.si_code==1 && (info.si_syscall==SYS_set_robust_list || info.si_syscall==SYS_rseq ||
+                 (current->job_root && current->mounts.rooted && info.si_syscall==425 /* io_uring_setup */))) {
                 struct user_pt_regs regs;
                 struct iovec iov={&regs,sizeof(regs)};
                 if(!ptrace(PTRACE_GETREGSET,tid,(void*)NT_PRSTATUS,&iov) &&

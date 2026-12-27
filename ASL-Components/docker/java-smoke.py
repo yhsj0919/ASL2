@@ -23,7 +23,7 @@ def put(out, name, data, mode=0o644):
     out.addfile(entry, io.BytesIO(data))
 
 
-def layer(path, package, system, web=False, bridge=None):
+def layer(path, package, system, web=False, bridge=None, pg=None):
     if checksum(package) != SHA:
         raise ValueError("unexpected JRE")
     with tarfile.open(path, "w", format=tarfile.GNU_FORMAT) as out:
@@ -46,6 +46,15 @@ def layer(path, package, system, web=False, bridge=None):
                 put(out, dest + lib, src.extractfile(info).read(), 0o755)
         with tempfile.TemporaryDirectory(dir=path.parent) as tmp:
             if web:
+                if pg:
+                    put(out, "sample/jdbc.jar", (pg / "jdbc.jar").read_bytes())
+                    put(out, "sample/node", (pg / "node_modules/node-linux-arm64/bin/node").read_bytes(), 0o755)
+                    put(out, "sample/server.mjs", (Path(__file__).with_name("qa") / "server.mjs").read_bytes())
+                    for item in (pg / "node_modules/@electric-sql").rglob("*"):
+                        if item.is_file():
+                            put(out, "sample/" + item.relative_to(pg).as_posix(), item.read_bytes())
+                    for folder in ("audit", "store"):
+                        put(out, folder + "/.keep", b"")
                 if bridge:
                     put(out, "sample/database", (bridge / "database").read_bytes(), 0o755)
                     put(out, "lib/aarch64-linux-gnu/libsqlite3.so.0", (bridge / "libsqlite3.so.0").read_bytes(), 0o755)
@@ -65,10 +74,10 @@ def layer(path, package, system, web=False, bridge=None):
             put(out, "sample/NgCheck.class", source.with_suffix(".class").read_bytes())
 
 
-def build(deb, rootfs, output, *, web=False, bridge=None):
+def build(deb, rootfs, output, *, web=False, bridge=None, pg=None):
     with tempfile.TemporaryDirectory(dir=output.parent) as tmp:
         payload = Path(tmp) / "layer.tar"
-        layer(payload, deb, rootfs, web, bridge)
+        layer(payload, deb, rootfs, web, bridge, pg)
         metadata = {
             "architecture": "arm64", "os": "linux",
             "config": {"Entrypoint": ["/usr/lib/jvm/java-21-openjdk-arm64/bin/java"],
@@ -82,6 +91,9 @@ def build(deb, rootfs, output, *, web=False, bridge=None):
         tag = "localhost/asl-ng-web:1" if web else TAG
         if bridge:
             tag = "localhost/asl-ng-bridge:1"
+        if pg:
+            tag = "localhost/asl-ng-pg:1"
+            metadata["config"]["Cmd"][2] = "/sample:/sample/jdbc.jar"
         manifest = [{"Config": "config.json", "RepoTags": [tag], "Layers": ["layer.tar"]}]
         with tarfile.open(output, "x") as outer:
             put(outer, "manifest.json", json.dumps(manifest).encode())
@@ -95,5 +107,6 @@ def build(deb, rootfs, output, *, web=False, bridge=None):
 
 if __name__ == "__main__":
     bridge = Path(sys.argv[2]) if sys.argv[1:2] == ["--bridge"] else None
-    web = bool(bridge) or sys.argv[1:2] == ["--web"]
-    build(*(Path(p) for p in sys.argv[3 if bridge else 2 if web else 1:]), web=web, bridge=bridge)
+    pg = Path(sys.argv[2]) if sys.argv[1:2] == ["--pg"] else None
+    web = bool(bridge or pg) or sys.argv[1:2] == ["--web"]
+    build(*(Path(p) for p in sys.argv[3 if bridge or pg else 2 if web else 1:]), web=web, bridge=bridge, pg=pg)

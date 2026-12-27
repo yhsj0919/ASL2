@@ -1,5 +1,25 @@
 # 玄戒本机 Docker 兼容验收
 
+
+## 终端原始 Compose 文件与 PostgreSQL
+
+最终镜像归档 SHA256 为 `19d04df3767757bdb5468024181fa77df00872cce4965b351d369ae959eaefd5`。三份日志均通过 verify.py 的 pg 检查。
+
+| 发行版 | 真机结束时间 | 公网 HTTP | JDBC 读回及双端口 | 项目剩余卷 |
+| --- | --- | --- | --- | --- |
+| Ubuntu 26.04 | 09:24:19 | 200 | 通过 | 0 |
+| Debian 13 | 09:24:53 | 200 | 通过 | 0 |
+| Fedora 43 | 09:25:26 | 200 | 通过 | 0 |
+
+命令入口在 [NG Compose 插件](../runtime/compose/main.go)。Docker CLI 加载它，插件用独立存放的上游 Compose 解析原始 YAML、变量和项目名。NG 读取标准化结果，为同网络服务建立路由，再通过内存管道交还上游 Compose。卷仍由本机 Docker 管理。此路径不调用 ASL 的预览或配置转换，ASL 验收入口仅启动本机引擎、导入离线镜像、运行 bash 和检查结果。
+
+- [测试配置](../../ASL-Components/docker/qa-assets/container/pg.yaml) 使用共享 YAML 锚点、runtime ng、用户 1000、只读镜像、固定 TCP 端口和三份命名卷。命令用空间内的管理用户执行，未测试普通用户直接访问引擎套接字。每次命令前后校验原文件。
+- 独立 Web 容器用 OpenJDK 21 和 JDBC 42.7.7 连接 db:5432，创建表并用预编译语句插入随机 UUID。安卓从 18763 和 18764 访问同一 Web 实例，容器解析 example.com 并发送 HTTP HEAD。网络由 NG 在本机回环地址实现，没有创建宿主内核网桥。
+- 独立数据库容器使用 Node 22.16.0、PGlite 0.6.4 的 PostgreSQL 19.0 和 pglite-socket 0.3.5。NG 把 Android 拒绝的 io_uring_setup 探测映射为 ENOSYS，让 libuv 使用常规 I/O。首次直接使用数据目录时，WAL 文件 chmod 返回 EPERM。现在只允许在固定可写卷内通过已打开的文件描述符处理 fchmodat 和 utimensat。保留镜像只读限制，排除符号链接和多硬链接文件。启动握手改用十秒上限并检测进程退出。
+- 执行 down 保留卷，再 up。两个容器 ID 和 Web 启动标识都必须变化。确认 PG_VERSION 已存在、SQL 读回 UUID、/data 与 /audit 内容一致。没有使用快照、手动复制数据或复用旧进程。最后 down -v，核对项目卷数量由 3 到 3 再到 0。
+- 单进程 PostgreSQL 走真实 SQL 和 PostgreSQL 协议。原生 ARM64 PostgreSQL 16.9 仅在临时编译环境完成构建和 initdb，尚未通过 NG 容器多进程验收。仍需补齐受控 fork、子进程信号与共享内存。未覆盖 stock postgres 镜像、崩溃断电恢复和多客户端并发。仅用于独立可信测试。
+
+[镜像构建和日志复核方法](../../ASL-Components/docker/README.md)。
 2026-12-27，玄戒 M367FC，Android 17 / SDK 37，ARM64。机上只使用独立包 `dev.asl.ng.acceptance` 的 Ubuntu 26.04 测试空间 51、Debian 13 与 Fedora 43 测试空间。未修改旧 ASL 或正式环境，不要求 Android root。三个系统复用同一套上游二进制和同一批离线镜像。
 
 ## 第三轮 · Compose 网桥和多卷

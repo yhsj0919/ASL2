@@ -22,11 +22,22 @@ internal object WebTrial {
         }
     }
 
-    fun run(space: LinuxSpace, template: String, name: String? = null, isolated: Boolean = false) = ServerSocket(0, 1, InetAddress.getByName("127.0.0.1")).use { server ->
+    fun run(space: LinuxSpace, template: String, name: String? = null, isolated: Boolean = false, terminal: Boolean = false, postgres: Boolean = false) = ServerSocket(0, 1, InetAddress.getByName("127.0.0.1")).use { server ->
         val yaml = template.replace("QA_CALLBACK_PORT: \"0\"", "QA_CALLBACK_PORT: \"${server.localPort}\"")
         val project = name ?: "qa" + UUID.randomUUID().toString().replace("-", "")
         fun compose(action: String): String {
-            val script = """
+            val script = if (terminal) """
+                set -eu
+                export PATH=/usr/local/bin:/usr/bin:/bin HOME=/root DOCKER_HOST=unix:///run/docker.sock
+                cd /tmp
+                umask 077
+                work=$(mktemp -d)
+                trap 'rm -f "${'$'}work/compose.yaml"; rmdir "${'$'}work"' EXIT
+                cat > "${'$'}work/compose.yaml" <<'END'
+            """.trimIndent() + "\n" + yaml.trimEnd() + "\nEND\n" + """
+                (cd "${'$'}work" && before=$(cksum compose.yaml) &&
+                    timeout 60 docker compose -p $project $action && test "$(cksum compose.yaml)" = "${'$'}before")
+            """.trimIndent() else """
                 set -eu
                 export PATH=/usr/local/bin:/usr/bin:/bin HOME=/root
                 cd /
@@ -59,7 +70,13 @@ internal object WebTrial {
             val id = compose("ps -q web")
             check(id.matches(Regex("[0-9a-f]{12,64}")))
             repeat(120) {
-                try { return id to request("health") }
+                try {
+                    val health = request("health")
+                    if (postgres && !compose("logs --tail 10 db").contains("Ready for JDBC")) {
+                        check(it < 8) { "PostgreSQL startup failed" }
+                        Thread.sleep(1000)
+                    } else return id to health
+                }
                 catch (ex: java.net.ConnectException) {
                     if (it % 20 == 19) {
                         Log.i("NGDockerQA", ex.message.orEmpty())
@@ -73,7 +90,7 @@ internal object WebTrial {
         }
         try {
             val first = start()
-            val outbound = if (name == null) runCatching { request("outbound") } else null
+            val outbound = if (postgres) Result.success(request("outbound")) else if (name == null) runCatching { request("outbound") } else null
             outbound?.onSuccess { Log.i("NGDockerQA", "WEB_OUTBOUND $it") }
             kotlinx.coroutines.runBlocking {
                 val api = LocalDocker(space)
@@ -92,11 +109,14 @@ internal object WebTrial {
                     check(request("isolation") == "name absent, IP denied")
                     Log.i("NGDockerQA","BRIDGE_SPLIT_OK")
                 } else {
-                    check(request("database", value) == value)
-                    compose("logs --tail 8 db")
+                    try { check(request("database", value) == value) }
+                    finally { if (postgres) compose("logs --tail 22 web") }
+                    if (postgres) check(compose("logs --tail 8 db").contains("New cluster"))
+                    else compose("logs --tail 8 db")
                     compose("down --timeout 3")
                     checkVolumes(true)
                     val after = start()
+                    if (postgres) check(compose("logs --tail 8 db").contains("Existing cluster"))
                     check(first.first != after.first && first.second != after.second && dbId() != before)
                     check(request("database") == "$value|web-$value|audit-$value")
                     Log.i("NGDockerQA","BRIDGE_RECREATE_OK")

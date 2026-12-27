@@ -18,14 +18,14 @@ class ContainerTrialActivity : Activity() {
         val test = intent.getStringExtra("test")
         if (packageName != "dev.asl.ng.acceptance" || distribution == null || test == null ||
             distribution !in setOf("ubuntu", "debian", "fedora") ||
-            test !in setOf("bridge", "web", "client", "linux-languages", "rootless", "engine", "native-uid", "setup-uid", "reset-uid", "caps", "repeat",
+            test !in setOf("cli", "pg", "bridge", "web", "client", "linux-languages", "rootless", "engine", "native-uid", "setup-uid", "reset-uid", "caps", "repeat",
                 "cleanup", "cleanup-engine", "cleanup-uid", "ui-install", "ui-config", "ui-seed", "ui-clean", "ui-check") ||
             !File(cacheDir, "allow-container-$distribution-$test").delete()
         ) {
             finish()
             return
         }
-        if (test == "web" || test == "bridge") {
+        if (test in setOf("web", "bridge", "cli", "pg")) {
             try {
                 startForegroundService(android.content.Intent(this, WebTrialService::class.java))
             } catch (e: IllegalStateException) {
@@ -39,11 +39,22 @@ class ContainerTrialActivity : Activity() {
                     else LinuxSpace.distribution(this, distribution)
                 val account = checkNotNull(SpaceAccounts(space).selected())
                 check(account.name() == if (distribution == "ubuntu") "ngfusionqa" else "nguserqa")
-                if (test == "web" || test == "bridge") {
+                if (test in setOf("web", "bridge", "cli", "pg")) {
                     kotlinx.coroutines.runBlocking {
                         SpaceEngine.start(space, account.name())
                         try {
                             val api = LocalDocker(space)
+                            if (test == "cli" || test == "pg") {
+                                val sample = if (test == "cli") "bridge" else "pg"
+                                val yaml = assets.open("container/$sample.yaml").bufferedReader().use { it.readText() }
+                                val project = "asl-" + java.util.UUID.randomUUID().toString().replace("-", "").take(16)
+                                if (test == "pg") {
+                                    val root = if (distribution == "ubuntu") "ubuntu-root-51" else "ng-$distribution"
+                                    api.loadImage(api.inspect()) { File(filesDir, "$root/tmp/pg.tar").inputStream() }
+                                }
+                                WebTrial.run(space, yaml, project, terminal = true, postgres = test == "pg")
+                                return@runBlocking
+                            }
                             val state = api.inspect()
                             val root = if (distribution == "ubuntu") "ubuntu-root-51" else "ng-$distribution"
                             api.loadImage(state) { File(filesDir, "$root/tmp/$test.tar").inputStream() }
@@ -172,7 +183,7 @@ class ContainerTrialActivity : Activity() {
             } catch (e: Exception) {
                 Log.e(tag, "TRIAL_ERROR $distribution $test", e)
             } finally {
-                if (test == "web" || test == "bridge") stopService(android.content.Intent(this, WebTrialService::class.java))
+                if (test in setOf("web", "bridge", "cli", "pg")) stopService(android.content.Intent(this, WebTrialService::class.java))
                 runOnUiThread { finish() }
             }
         }, "ng-container-qa").start()

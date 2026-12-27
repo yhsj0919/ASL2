@@ -13,10 +13,24 @@ if [ "$1" = ui-install ]; then
         [ ! -L "$path" ] || exit 72
         mkdir -p "$path"
     done
-    for file in docker dockerd ctr containerd containerd-shim-runc-v2 runc docker-proxy docker-compose docker-buildx ng-oci; do
+    for path in /usr/local/libexec /usr/local/libexec/ng-upstream; do
+        [ ! -L "$path" ] || exit 72
+        mkdir -p "$path"
+    done
+    for file in docker dockerd ctr containerd containerd-shim-runc-v2 runc docker-proxy docker-compose docker-buildx ng-oci ng-compose; do
         target=/usr/local/bin/$file
-        case "$file" in docker-compose|docker-buildx) target=/usr/local/lib/docker/cli-plugins/$file ;; esac
+        case "$file" in
+            docker-compose) target=/usr/local/libexec/ng-upstream/docker-compose ;;
+            docker-buildx) target=/usr/local/lib/docker/cli-plugins/$file ;;
+            ng-compose) target=/usr/local/lib/docker/cli-plugins/docker-compose ;;
+        esac
         [ -f "bin/$file" ] && [ ! -L "bin/$file" ] && [ ! -L "$target" ] || exit 72
+        if [ "$file" = ng-compose ] && [ -f "$target" ] && cmp -s "$target" bin/docker-compose; then
+            stage=$(mktemp /usr/local/lib/docker/cli-plugins/.ng-compose.XXXXXX)
+            cp bin/ng-compose "$stage"
+            chmod 755 "$stage"
+            mv -f "$stage" "$target"
+        fi
         if [ ! -e "$target" ]; then
             cp --no-clobber "bin/$file" "$target"
             chmod 755 "$target"

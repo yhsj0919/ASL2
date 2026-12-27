@@ -464,7 +464,7 @@ func profile(port uint16, volume bool, network uint64) error {
 			syscall.SockFilter{Code: ret, K: permit})
 	}
 	if volume {
-		for _, nr := range []uint32{syscall.SYS_PWRITE64, syscall.SYS_FTRUNCATE, syscall.SYS_UNLINKAT, syscall.SYS_MKDIRAT, syscall.SYS_RENAMEAT, 276, syscall.SYS_FSYNC, syscall.SYS_FDATASYNC} {
+		for _, nr := range []uint32{syscall.SYS_FCHMODAT, syscall.SYS_UTIMENSAT, syscall.SYS_PWRITE64, syscall.SYS_FTRUNCATE, syscall.SYS_UNLINKAT, syscall.SYS_MKDIRAT, syscall.SYS_RENAMEAT, 276, syscall.SYS_FSYNC, syscall.SYS_FDATASYNC} {
 			filters = append(filters, syscall.SockFilter{Code: equal, K: nr, Jf: 1}, syscall.SockFilter{Code: ret, K: permit})
 		}
 	}
@@ -710,13 +710,18 @@ func (o options) run() error {
 		if e := write(filepath.Join(j.Dir, "start"), []byte(j.Born)); e != nil {
 			return e
 		}
-		for i := 0; i < 250; i++ {
+		// Cold starts can compete with another service compiling WASM.
+		deadline := time.Now().Add(10 * time.Second)
+		for time.Now().Before(deadline) {
 			if _, e := os.Stat(filepath.Join(j.Dir, "started")); e == nil {
 				return nil
 			}
-			time.Sleep(5 * time.Millisecond)
+			if !j.alive() {
+				return errors.New("process exited during activation")
+			}
+			time.Sleep(15 * time.Millisecond)
 		}
-		return errors.New("activation failed")
+		return errors.New("activation timeout")
 	case "state":
 		status := "stopped"
 		if j.alive() {

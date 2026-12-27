@@ -22,6 +22,27 @@ public final class VolumeWeb {
     }
 
     private static String db(String value) throws IOException {
+        if (System.getenv("PG_JDBC") != null) {
+            try (var conn = java.sql.DriverManager.getConnection(
+                    "jdbc:postgresql://db:5432/postgres?sslmode=disable&connectTimeout=4&socketTimeout=10", "postgres", "");
+                 var stmt = conn.createStatement()) {
+                System.out.println("PostgreSQL " + conn.getMetaData().getDatabaseProductVersion());
+                if (value != null) {
+                    stmt.execute("CREATE TABLE trial (id uuid primary key)");
+                    try (var insert = conn.prepareStatement("INSERT INTO trial VALUES (?)")) {
+                        insert.setObject(1, UUID.fromString(value));
+                        insert.executeUpdate();
+                    }
+                }
+                try (var rows = stmt.executeQuery("SELECT id FROM trial")) {
+                    if (!rows.next()) throw new IOException("no committed row");
+                    return rows.getString(1);
+                }
+            } catch (java.sql.SQLException ex) {
+                ex.printStackTrace();
+                throw new IOException(ex);
+            }
+        }
         try (Socket socket = new Socket()) {
             socket.connect(new InetSocketAddress("db", 19442), 3000);
             socket.setSoTimeout(4000);

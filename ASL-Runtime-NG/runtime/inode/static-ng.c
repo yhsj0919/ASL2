@@ -229,6 +229,35 @@ static long ng_static_request(int listener, struct seccomp_notif *q, unsigned *f
     struct ng_go_task *job=rooted?ng_go_task_of(pid):NULL;
     if(job && !job->job_root) job=NULL;
     if(job) {
+        /* Named-volume metadata. Resolve once under the pinned volume and
+         * operate on that inode only. Never chmod the mountpoint or image. */
+        if(nr==SYS_fchmodat || nr==SYS_utimensat) {
+            char name[PATH_MAX];
+            if(!a[1]) {errno=ENOTSUP;return -1;}
+            if(ng_string(pid,a[1],name,sizeof(name))) return -1;
+            int root=ng_bridge_volume(job->mounts.bridge,name);
+            if(root<0 || !strcmp(name,"/")) {errno=EROFS;return -1;}
+            int dir=ng_mount_child(root,pid,a[0],name);
+            if(dir<0) return -1;
+            if(!strcmp(name,".")) {errno=EINVAL;return ng_finish(dir,-1);}
+            int target=ng_host_call(SYS_openat,dir,name,O_RDONLY|O_NOFOLLOW|O_NONBLOCK|O_CLOEXEC,0,0);
+            ng_finish(dir,target);
+            if(target<0) return -1;
+            struct stat st;
+            if(ng_host_call(SYS_fstat,target,&st,0,0,0)) return ng_finish(target,-1);
+            if((!S_ISREG(st.st_mode) && !S_ISDIR(st.st_mode)) ||
+               (S_ISREG(st.st_mode) && st.st_nlink!=1)) {
+                errno=EPERM;return ng_finish(target,-1);
+            }
+            if(nr==SYS_fchmodat)
+                return ng_finish(target,ng_host_call(SYS_fchmod,target,a[2]&0777,0,0,0));
+            if(a[3]&~(unsigned long)AT_SYMLINK_NOFOLLOW) {errno=EINVAL;return ng_finish(target,-1);}
+            struct timespec times[2];
+            if(a[2] && ng_guest_copy(pid,times,a[2],sizeof(times),0)!=sizeof(times)) {
+                errno=EFAULT;return ng_finish(target,-1);
+            }
+            return ng_finish(target,ng_host_call(SYS_utimensat,target,NULL,a[2]?times:NULL,0,0));
+        }
         if(nr==SYS_getuid || nr==SYS_geteuid) return job->euid;
         if(nr==SYS_getgid || nr==SYS_getegid) return job->egid;
         if(nr==SYS_getgroups) return 0;

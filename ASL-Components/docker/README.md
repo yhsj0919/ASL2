@@ -1,5 +1,29 @@
 # ASL 的本机 Docker 组件
 
+
+## 终端直接运行 Compose
+
+在独立空间安装 ng-compose、ng-oci 和上游 Docker 工具，启动本机引擎。安装脚本把原版插件保存在 /usr/local/libexec/ng-upstream/docker-compose。进入放有 [pg.yaml](qa-assets/container/pg.yaml) 的目录，已导入对应本地镜像后执行以下命令。
+
+```sh
+export DOCKER_HOST=unix:///run/docker.sock
+docker compose -p trial -f pg.yaml up -d
+docker compose -p trial -f pg.yaml ps
+docker compose -p trial -f pg.yaml logs db
+docker compose -p trial -f pg.yaml down
+```
+
+原文件也可以命名为 compose.yaml，省略 -f。NG 插件用上游 config 读取项目，在内存中生成路由，再交给原版 Compose 执行。没有 ASL 界面转换。只验证本机固定 TCP 端口、同网服务名、命名卷和单实例 runtime ng。交互式附加、构建、远端上下文和任意第三方配置未验收。特殊网络、混合模式和冲突端口会报错。ng-compose 的 -f - 输入保留上游行为，以兼容已准备好的配置。
+
+独立测试镜像使用 OpenJDK 21、PostgreSQL JDBC 42.7.7 和单进程 PGlite。把 JDBC 驱动放在 $PG/jdbc.jar，SHA1 为 67f8093e8d8104c74bbf588392ac3229803f5d17。构建机上 $PG 是专用空目录。ARM64 Node 只作为镜像文件，构建机不用执行。
+
+```sh
+npm install --prefix "$PG" --ignore-scripts --legacy-peer-deps --force node-linux-arm64@22.16.0 @electric-sql/pglite@0.6.4 @electric-sql/pglite-socket@0.3.5
+python3 ASL-Components/docker/java-smoke.py --pg "$PG" "$D/openjdk21-arm64.deb" "$D/ubuntu.tar.gz" "$D/pg.tar"
+python3 ASL-Components/docker/verify.py "$D" pg
+```
+
+最后一条在运行独立包 pg 用例后执行。把 pg.tar 放到测试空间 /tmp，按 web 用例方式授权 pg，保留 pg-ubuntu.log、pg-debian.log、pg-fedora.log。用例在空间内通过 bash 启动 CLI，每次检查 compose.yaml 校验和。仅使用随机测试项目，结束时删除本项目卷。
 [玄戒验收结果与能力边界](../../ASL-Runtime-NG/docs/玄戒Docker兼容验收.md) · [NG OCI 接口](../../ASL-Runtime-NG/runtime/oci/main.go) · [可运行的 Compose 配置](qa-assets/container/compose.yaml)
 
 ## 分工
@@ -16,6 +40,7 @@
 D=/path/to/disposable-build
 python3 ASL-Components/docker/prepare.py "$D" "$D/bin.tar"
 export GOOS=linux GOARCH=arm64 CGO_ENABLED=0 GOPROXY=off
+go build -trimpath -buildvcs=false -o "$D/ng-compose" ASL-Runtime-NG/runtime/compose/main.go
 go build -trimpath -buildvcs=false -ldflags='-s -w -buildid=' -o "$D/ng-oci" ASL-Runtime-NG/runtime/oci/main.go
 go build -trimpath -buildvcs=false -ldflags='-s -w -buildid=' -o "$D/netcheck" ASL-Components/docker/qa/netcheck.go
 go build -trimpath -buildvcs=false -ldflags='-s -w -buildid=' -o "$D/ng-go" ASL-Components/docker/qa/hello.go
@@ -27,7 +52,7 @@ python3 ASL-Components/docker/languages.py "$D" "$D/languages.tar" "$D/ubuntu.ta
 
 - 使用 Go 1.27.5、Android NDK 29.0.14206865、支持 `--release 17` 的 javac 和 Ubuntu 26.04 ARM64 镜像。生成归档要求目标不存在。BusyBox 与 JRE 的 Debian 下载地址及摘要固定在各脚本内。Java 测试从 Debian 包提取 JVM，编译独立测试类。镜像只为执行该类准备，未打包完整 JDK 和所有 Java 配置。
 - [多语言构建脚本](qa/build-languages.sh) 在一次性 ARM64 构建环境执行，构建目录映射到 `/qa`，先放入 [Lua 5.4.8 源码](https://www.lua.org/ftp/)。从同一 Ubuntu 测试空间的 `/usr/bin` 复制 python3.14、perl 和解析后的 libexpat.so.1，在空间根目录打包 `usr/lib/python3.14` 为 stdlib.tar。脚本只挑选启动所需的标准库，未测试 pip 或第三方扩展。
-- 将 bin.tar 的程序和 netcheck、ng-oci 放到一次性测试空间的 `/tmp/ng-container16/bin`，四份样例归档放上一级。只在独立包预设测试空间使用 [验收入口](../../ASL2/app/src/acceptance/kotlin/dev/asl/ng/ContainerTrialActivity.kt)。每项需要由验收端在 cache 目录创建一次性同名授权标记。独立包以外不应安装验收入口。
+- 将 bin.tar 的程序和 netcheck、ng-oci 和 ng-compose 放到一次性测试空间的 `/tmp/ng-container16/bin`，四份样例归档放上一级。只在独立包预设测试空间使用 [验收入口](../../ASL2/app/src/acceptance/kotlin/dev/asl/ng/ContainerTrialActivity.kt)。每项需要由验收端在 cache 目录创建一次性同名授权标记。独立包以外不应安装验收入口。
 - 运行 `client`、`caps`、`rootless`、`repeat`、`engine`。普通 Ubuntu 另有 `linux-languages`。将 NGDockerQA 的日志分别保存为 `发行版-批次-用例.log`。使用 `python3 ASL-Components/docker/verify.py 目录 客户端批次 引擎批次` 核对内部命令、服务回应和预期拒绝。应用组件另测 `ui-install`、`ui-config`。后者需要独立、空闲的引擎，加载本地镜像，解析项目，启停服务并请求 HTTP，再移除项目。验收后分别执行 `cleanup` 和 `cleanup-engine`，仅移除本轮准备的测试材料。
 - 安装在测试空间的 CLI、dockerd、containerd、containerd-shim-runc-v2、ctr、runc、docker-proxy 和 ng-oci 位于 `/usr/local/bin`，Compose 与 Buildx 放在 `/usr/local/lib/docker/cli-plugins`。只有验收包提供受限试装用例。正常用户界面不从未知来源下载可执行文件。
 
