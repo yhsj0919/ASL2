@@ -10,7 +10,7 @@
 | 运行目录 | WORKDIR /sample/work，COPY 相对目标，Java 从工作目录读文件。普通容器继承该工作目录，镜像内查找链接 | 仍需绝对 OCI cwd。相对 PATH 目录、深层链接、跨挂载 cwd、复杂 shell 脚本未逐项覆盖 |
 | 受限目录解包 | Ubuntu 26.04，verify-dir-mode.sh 验证父目录 0000、子目录 0555 导入及导出，dockurr/windows ARM64 各层拉取成功 | 仅覆盖已测解包路径，fchmodat2 其他形式依赖调用方回退 |
 | 容器 init 与进程信息 | tini -s 使用内核子回收与自身进程组。容器读同任务树 status，容器外 /proc/1/status 返回 ENOENT。只读 mountinfo、mounts 和 statfs 支持查询普通卷 | 部分字段与文件系统类型，未覆盖所有虚拟挂载。CPU 拓扑仍不全 |
-| ARM64 虚拟化 | verify-arm64-boot.sh firmware 以镜像内 QEMU 11.1 TCG 启动 UEFI，QMP running，TianoCore 画面确认 | 未直接获得 KVM。AVF 测试和容器 QEMU 是独立路径。上游 WebSocket 初始化、find 工作目录恢复仍受限 |
+| ARM64 虚拟化（已终止） | 历史实验 以镜像内 QEMU 11.1 TCG 启动 UEFI，QMP running，TianoCore 画面确认 | 未直接获得 KVM。AVF 测试和容器 QEMU 是独立路径。上游 WebSocket 初始化、find 工作目录恢复仍受限 |
 | 构建挂载 | 同一 RUN 同时绑定上下文目录并挂载 cache。javac 读取绑定源，Java 对只读挂载新建文件得到 EROFS。CLI 写缓存、Compose 校验内容完全相同 | 完整构建使用本地 VFS。每作业最多 16 个卷，目标短于 128 字节，构建允许目录下嵌套，拒绝重复目标和以文件为父挂载，点开头、空白及特殊路径受限。以下分项沿用这些限制。 |
 | 文件 bind | 按 [BuildKit 子路径处理](https://github.com/moby/buildkit/blob/master/executor/oci/spec_linux.go#L306-L345) 保留只读文件引用，核对源码内容与写入拒绝 | 限本机 VFS。未验 rw、复杂符号链接或其他快照后端 |
 | secret 与用户 | USER 1011:1012 的属主和主组权限、具名 qauser 的附加组 2020 读取 0040 成功，组 2021 被拒。支持通过受管的可写快照 FD 只读重开账户文件 | NG 构建作业最多 32 个附加组。未覆盖 ACL、所有 FD 接口或镜像层取证，仅用合成凭据 |

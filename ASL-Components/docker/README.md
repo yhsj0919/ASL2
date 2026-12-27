@@ -206,8 +206,6 @@ go build -trimpath -buildvcs=false -o ng-compose ASL-Runtime-NG/runtime/compose/
 
 双栈和重启使用 `dual` 用例及 [net-dual.sh](qa-assets/container/net-dual.sh)，镜像同上。该用例会停止自己的测试容器并重启当前空间的 Docker 引擎，只能在独立验收空间执行。测试使用 172.30.80.0/24 到 172.30.82.0/24，以及 fd42:81::/64 和 fd42:82::/64。按进程保存 dual-ubuntu.log、dual-debian.log 和 dual-fedora.log，运行 `python verify.py 日志目录 dual`。
 
-## ARM64 镜像与启动验收
+## 镜像解包验收
 
-仅在独立验收空间运行。先用 bash verify-dir-mode.sh 检查受限目录的导入与导出。拉取 dockurr/windows ARM64 后，bash verify-arm64-boot.sh firmware 使用固定摘要和隔离网络运行镜像内的 QEMU，不开启端口，不传入宿主 KVM。脚本以 QMP 查询运行状态并把 PPM 截图写入 ng-tiny11-test 命名卷。
-
-安装介质由测试者单独准备，放在该卷根目录的 tiny11.iso。bash verify-arm64-boot.sh tiny11 会先校验镜像内定义的 SHA-256，再只读挂载光盘。根据截图判断引导阶段，不能把 QMP running 算作 Windows 安装成功。脚本直接启动镜像内的 QEMU，与默认入口的 Web 服务验收分开。
+在独立验收空间运行 bash verify-dir-mode.sh 检查受限目录的导入与导出。Docker 面向共享宿主内核的 Linux 容器，不集成 Windows 虚拟机、QEMU 或 AVF。
