@@ -4,17 +4,17 @@
 
 NG 使用同一个 `ng-compose` 二进制提供两个入口。安装到 `/usr/local/bin/docker` 和 `/usr/local/lib/docker/cli-plugins/docker-compose`，相应的原版程序保存在 `/usr/local/libexec/ng-upstream/docker` 和 `/usr/local/libexec/ng-upstream/docker-compose`。独立验收安装流程见 [trial.sh](qa-assets/container/trial.sh)。已有空间升级要保留原版程序，不能把适配入口自身再次复制到上游目录。
 
-CLI 和 Compose 继承上游构建器选择。NG 不再注入 DOCKER_BUILDKIT=0。已覆盖 Docker 29.9.3 本地 VFS 的 BuildKit 只读上下文、COPY --chmod、ARG、ENV 和镜像导出。当前示例用 Java 21 源文件模式在启动时编译。Dockerfile 中的 RUN 仍受执行器网桥和可写 rootfs 挂载限制，不能直接替代旧版所有构建。
+Docker 29.9.3 和 Compose 沿用上游构建器选择。NG 的 VFS 快照支持 BuildKit 只读上下文及执行器可写 rootfs。更新时须同步 NG hook 和 ng-oci。SpaceEngine 只给 dockerd 设置私有运行时搜索目录，系统 runc 保持原样。仅在可信工作负载使用。
 
-验收前执行 `GOOS=linux GOARCH=arm64 CGO_ENABLED=0 go build -o ng-bk-probe qa-assets/container/snapshot.go`，在独立空间安装到 /usr/local/bin/ng-bk-probe。日志校验要求读回快照、三种写操作被拒绝、卸载后恢复原目录。可另设 NG_QA_BUILD_RUN=1 在脚本中复测离线 RUN，此项仍待通过。
-
-在带 Dockerfile 和 compose.yaml 的项目目录中可直接执行以下命令。
+需要联网时明确选择 host。Compose 在对应服务的 build 下设置 network: host，仅影响构建。NG 对构建提供 IPv4 出站和客体 DNS。它没有提供完整宿主网络命名空间。离线步骤使用 RUN --network=none。默认 Docker 网桥未启用，未指定网络的 RUN 仍可能报 network bridge not found。当前构建步骤沿用 NG OCI 可运行程序范围，工作目录须为 /。
 
 ```sh
-docker build -t local-web:dev .
-docker compose build
+docker build --network=host -t local-web:dev .
+docker compose build --no-cache
 docker compose up -d --no-build
 ```
+
+验收前执行 `GOOS=linux GOARCH=arm64 CGO_ENABLED=0 go build -o ng-bk-probe qa-assets/container/snapshot.go`，在独立空间安装到 /usr/local/bin/ng-bk-probe。脚本核对只读挂载、SIGURG 中断激活、两次构建阶段 javac 和 DNS/TCP。构建时连接 example.com 的 443 端口，不发送业务数据。
 
 独立包用例 `image` 使用本地 `localhost/asl-ng-jdbc:1` 和 `postgres:16-bookworm`。见 [Java 源码、Dockerfile 和构建脚本](qa-assets/container/net-image.sh) 及 [基础 Compose 配置](qa-assets/container/native-pg.yaml)。需空闲的宿主回环端口 18763 和 18764。每轮生成独立项目和标签，清理仅针对本轮资源。按进程保存 image-ubuntu.log、image-debian.log、image-fedora.log，执行 `python verify.py 日志目录 image`。
 

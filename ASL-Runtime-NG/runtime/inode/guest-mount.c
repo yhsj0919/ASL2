@@ -150,7 +150,7 @@ static int ng_engine_stat(pid_t tid) {
 }
 struct ng_snapshot {
     struct ng_snapshot *next;
-    int fd;
+    int fd, writable;
     char target[PATH_MAX];
     char source[PATH_MAX];
 };
@@ -164,9 +164,17 @@ static int ng_snapshot_mount(pid_t tid,int op,uintptr_t src,uintptr_t dst,unsign
     if(op!=SYS_mount && op!=SYS_umount2)return -2;
     if(ng_string(tid,op==SYS_mount?dst:src,path,sizeof(path)))return -1;
     const char *prefix="/var/lib/asl-docker/engine/tmp/buildkit-mount";
-    if(strncmp(path,prefix,strlen(prefix)))return -2;
-    char *suffix=path+strlen(prefix);
-    if(!*suffix || suffix[strspn(suffix,"0123456789")])return -2;
+    const char *executor="/var/lib/asl-docker/engine/buildkit/executor/";
+    int writable=!strncmp(path,executor,strlen(executor));
+    if(writable){
+        const char *id=path+strlen(executor);
+        size_t n=strspn(id,"0123456789abcdefghijklmnopqrstuvwxyz");
+        if(!n || strcmp(id+n,"/rootfs"))return -2;
+    }else{
+        if(strncmp(path,prefix,strlen(prefix)))return -2;
+        char *suffix=path+strlen(prefix);
+        if(!*suffix || suffix[strspn(suffix,"0123456789")])return -2;
+    }
     struct ng_snapshot **at=&ng_snapshots;
     while(*at && strcmp((*at)->target,path))at=&(*at)->next;
     if(op==SYS_umount2){
@@ -174,10 +182,10 @@ static int ng_snapshot_mount(pid_t tid,int op,uintptr_t src,uintptr_t dst,unsign
         ng_snapshot_remove(at);return 0;
     }
     if(*at){
-        if((flags&~MS_REC)==(MS_REMOUNT|MS_RDONLY|MS_BIND))return 0;
+        if((flags&~MS_REC)==(MS_REMOUNT|MS_RDONLY|MS_BIND)){(*at)->writable=0;return 0;}
         errno=EBUSY;return -1;
     }
-    if((flags&~MS_REC)!=(MS_BIND|MS_RDONLY))return -2;
+    if((flags&~MS_REC)!=(writable?MS_BIND:(MS_BIND|MS_RDONLY)))return -2;
     if(ng_string(tid,src,source,sizeof(source)))return -1;
     const char *base="/var/lib/asl-docker/engine/vfs/dir/";
     if(strncmp(source,base,strlen(base)))return -2;
@@ -193,7 +201,7 @@ static int ng_snapshot_mount(pid_t tid,int op,uintptr_t src,uintptr_t dst,unsign
     if(fd<0)return -1;
     struct ng_snapshot *v=calloc(1,sizeof(*v));
     if(!v)return ng_finish(fd,-1);
-    v->fd=fd;strcpy(v->source,source);strcpy(v->target,path);
+    v->writable=writable;v->fd=fd;strcpy(v->source,source);strcpy(v->target,path);
     v->next=ng_snapshots;ng_snapshots=v;
     return 0;
 }
@@ -211,6 +219,7 @@ static int ng_snapshot_path(pid_t tid,int dir,char *path,int write_access){
     }
     for(struct ng_snapshot *v=ng_snapshots;v;v=v->next){
         if(*path!='/'){
+            if(v->writable)continue;
             size_t n=strlen(g_ddnatv_root);
             if(strncmp(host,g_ddnatv_root,n))continue;
             const char *sub=host+n;
@@ -220,7 +229,7 @@ static int ng_snapshot_path(pid_t tid,int dir,char *path,int write_access){
         }else{
             size_t n=strlen(v->target);
             if(strncmp(path,v->target,n)||(path[n]&&path[n]!='/'))continue;
-            if(!write_access){
+            if(!write_access || v->writable){
                 if(ng_mount_location(v->fd,host))return -1;
                 size_t rootlen=strlen(g_ddnatv_root);
                 if(rootlen && g_ddnatv_root[rootlen-1]=='/')rootlen--;

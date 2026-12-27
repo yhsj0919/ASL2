@@ -557,12 +557,59 @@ func imageCommand(root string, env, args []string) ([]string, error) {
 	return nil, syscall.ELOOP
 }
 
+// Only a local BuildKit executor bundle may enter the synchronous run path.
+const buildDir = "/var/lib/asl-docker/engine/buildkit/executor/"
+
+func (o options) buildStep() bool {
+	return len(o.id) > 0 && strings.Trim(o.id, "abcdefghijklmnopqrstuvwxyz0123456789") == "" && o.cmd == "run" && o.bundle == buildDir+o.id
+}
+func (o options) runStep() error {
+	j, err := o.inspect()
+	if err != nil {
+		return err
+	}
+	if err = os.Chdir(j.Root); err != nil {
+		return err
+	}
+	if err = j.bindGuest(); err != nil {
+		return err
+	}
+	if err = profile(0, j.Writable, j.Network, false, false); err != nil {
+		return err
+	}
+	return syscall.Exec(j.Entry, j.Process.Args, j.Process.Env)
+}
+
 func (o options) inspect() (*job, error) {
 	var s config
 	if err := load(filepath.Join(o.bundle, "config.json"), &s); err != nil {
 		return nil, err
 	}
 	p := s.Process
+	if o.buildStep() {
+		if s.Root.Path != o.bundle+"/rootfs" && s.Root.Path != "rootfs" {
+			return nil, fmt.Errorf("unexpected build root %s", s.Root.Path)
+		}
+		// Resolve the supervisor-pinned writable snapshot through the caller FD table.
+		const oPath = 0x200000
+		pin, err := syscall.Open(o.bundle+"/rootfs", oPath|syscall.O_DIRECTORY|syscall.O_CLOEXEC, 0)
+		if err != nil {
+			return nil, err
+		}
+		defer syscall.Close(pin)
+		root, err := os.Readlink(fmt.Sprintf("/proc/self/fd/%d", pin))
+		if err != nil {
+			return nil, err
+		}
+		const prefix = "/var/lib/asl-docker/engine/vfs/dir/"
+		if !strings.HasPrefix(root, prefix) || filepath.Dir(root) != strings.TrimSuffix(prefix, "/") {
+			return nil, fmt.Errorf("unexpected VFS pin %s", root)
+		}
+		s.Root.Path = root
+		// profile() enforces PR_SET_NO_NEW_PRIVS before executing the layer.
+		p.NoNewPrivileges = true
+		s.Annotations = nil
+	}
 	if p.Terminal != (o.console != "") {
 		return nil, errors.New("terminal and console socket must be specified together")
 	}
@@ -586,6 +633,9 @@ func (o options) inspect() (*job, error) {
 	hostNetwork := true
 	for _, ns := range s.Linux.Namespaces {
 		if ns.Type == "network" {
+			if o.buildStep() && ns.Path != "" {
+				return nil, errors.New("joining an existing build network is unsupported")
+			}
 			hostNetwork = false
 		}
 		if ns.Path != "" && ns.Type != "network" {
@@ -672,6 +722,9 @@ func (o options) inspect() (*job, error) {
 		}
 	}
 	var network uint64
+	if o.buildStep() && hostNetwork {
+		network = 1 << 32
+	}
 	var pubs []publication
 	var bridgeName string
 	var memberships map[string][]string
@@ -680,7 +733,7 @@ func (o options) inspect() (*job, error) {
 	live := map[string][]string{}
 	var bridgeIP uint32
 	ports := map[uint16]uint16{}
-	if !hostNetwork && filepath.Base(o.id) == o.id {
+	if !hostNetwork && !o.buildStep() && filepath.Base(o.id) == o.id {
 		var host struct {
 			NetworkMode     string
 			PublishAllPorts bool
@@ -1504,6 +1557,19 @@ func main() {
 		return
 	}
 	o := parse(os.Args[1:])
+	if filepath.Base(os.Args[0]) == "runc" {
+		if o.buildStep() {
+			if err := o.runStep(); err != nil {
+				fmt.Fprintln(os.Stderr, "NG build:", err)
+				os.Exit(1)
+			}
+			return
+		}
+		if err := syscall.Exec("/usr/local/bin/runc", os.Args, os.Environ()); err != nil {
+			fmt.Fprintln(os.Stderr, err)
+			os.Exit(1)
+		}
+	}
 	if e := o.run(); e != nil {
 		if filepath.IsAbs(o.log) {
 			if f, err := os.OpenFile(o.log, os.O_CREATE|os.O_APPEND|os.O_WRONLY, 0600); err == nil {

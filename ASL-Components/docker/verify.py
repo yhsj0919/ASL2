@@ -117,15 +117,16 @@ def verify_image(folder, distro):
     require(ids and ids.group(1) != ids.group(2), distro + " two distinct local images")
     pos = 0
     require("Running in " not in text and "legacy builder" not in text, distro + " unexpected classic builder")
-    for marker in ("IMAGE PASS snapshot EROFS unmount", "COPY --chmod=0644 BuildWeb.java",
+    for marker in ("IMAGE PASS snapshot EROFS unmount", "IMAGE PASS activation SIGURG",
+                   "COPY --chmod=0644 BuildWeb.java", "jdk.compiler/com.sun.tools.javac.Main", "BUILD-DNS-TCP-OK",
                    "naming to localhost/build-", "CLI-CLASS-cli", "COPY --chmod=0644 BuildWeb.java",
-                   "naming to localhost/build-",
+                   "jdk.compiler/com.sun.tools.javac.Main", "BUILD-DNS-TCP-OK", "naming to localhost/build-",
                    "IMAGE BUILT sha256:", "IMAGE compose-postgres-1", "IMAGE compose-postgres-2",
                    "IMAGE PASS java-build"):
         index = text.find(marker, pos)
         require(index >= 0, distro + " missing " + marker)
         pos = index + len(marker)
-    print(distro, "BuildKit snapshot, CLI, Compose, HTTP and PostgreSQL OK")
+    print(distro, "BuildKit snapshot, SIGURG, RUN javac, DNS/TCP, CLI, Compose, HTTP and PostgreSQL OK")
 
 
 def verify_ports(folder, distro):

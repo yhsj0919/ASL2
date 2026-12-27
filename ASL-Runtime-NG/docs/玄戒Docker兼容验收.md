@@ -1,4 +1,13 @@
 # 玄戒本机 Docker 兼容验收
+## 2026-12-27 BuildKit 执行器与激活回滚
+
+- Ubuntu 26.04 先测 RUN --network=none。绑定 VFS 可写层后，原版 runc 在 cgroup.freeze 被拒。BuildKit 独立查找 runc，不使用普通容器的默认运行时设置。现在只给 dockerd 增加私有运行时目录，NG OCI 识别本地 executor/<步骤 ID>/rootfs，核对 O_PATH 引用指向的 VFS 层，执行同一套身份绑定、权限限制、系统调用过滤及 exec。系统 runc 和 Docker 二进制保持原样。无宿主构建 cgroup，相关统计按缺失处理。
+- 只允许指定执行器目录使用可写绑定。上下文仍只读，重挂只允许降到只读。没有创建 Android 内核挂载。此兼容视图用于可信本地构建，不承诺内核级隔离。
+- Ubuntu 离线步骤编译 Java 21 成功，按类名启动。联网验收用 docker build --network=host 和 Compose build.network: host，Compose 另加 --no-cache。第一条 RUN 在 /sample 生成 BuildWeb.class，第二条 RUN 用编译好的类解析 example.com 并连接 TCP 443。启动镜像时以 1000:1000 执行 BuildWeb 类，检查 Compose 实际镜像和两次数据库写入。连接测试不涵盖 TLS 或完整软件包下载。
+- 三套空间均完成两次 PostgreSQL 写入。日志中均有 IPv6 通配地址绑定权限提示，本次仅验收 IPv4 业务。
+- 默认引擎配置 --bridge=none，未指定网络的 RUN 仍可能找不到 bridge。不能自动放宽隔离改用 host。host 在此覆盖了 NG 的出站通路。其他 WORKDIR、特权构建、自定义挂载和完整 cgroup 统计未覆盖。
+- 偶发激活 EPERM 的一条可复现路径是 Go 线程在 NG_GUEST_EXEC_VIEW 期间收到 SIGURG。监督器此前先修改线程状态，若 seccomp 回执失效，重试会撞上已绑定的 anchor 或非零 euid。用 500 条路由扩大时间窗口，定向发送 20 次 SIGURG。修复前 Ubuntu 报 interrupted activation: operation not permitted。现对发送失败的首次激活回滚身份、挂载、网络和 FD，再允许正常重试。已有绑定和真实权限错误仍拒绝。该对照不能证明历史上每次失败都由同一原因造成。
+
 ## 2026-12-27 BuildKit 本地 VFS 只读快照
 
 使用独立包 dev.asl.ng.acceptance。Docker CLI 不再为本机构建注入 DOCKER_BUILDKIT=0。验收脚本清除构建器环境覆盖，用原版 Docker 及 Compose 默认选择，核对 BuildKit 的 COPY --chmod、两次命名和两个不同的镜像 ID。

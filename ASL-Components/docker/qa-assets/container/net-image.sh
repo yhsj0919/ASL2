@@ -18,7 +18,7 @@ cleanup(){
     rmdir "$work" || :
 }
 trap cleanup EXIT
-printf '%s\n' "$3" | sed -e "s|localhost/asl-ng-jdbc:1|$tag:compose|" -e '/^  web:$/a\    build:\n      context: .\n      args:\n        ORIGIN: compose' > compose.yaml
+printf '%s\n' "$3" | sed -e "s|localhost/asl-ng-jdbc:1|$tag:compose|" -e '/^  web:$/a\    build:\n      context: .\n      network: host\n      args:\n        ORIGIN: compose' > compose.yaml
 printf 'compose.yaml\n' >.dockerignore
 cat > BuildWeb.java <<'JAVA'
 import com.sun.net.httpserver.HttpServer;
@@ -28,6 +28,13 @@ import java.nio.charset.StandardCharsets;
 
 public class BuildWeb {
     public static void main(String[] args) throws Exception {
+        if (args.length > 0 && args[0].equals("network")) {
+            try (var socket = new java.net.Socket()) {
+                socket.connect(new InetSocketAddress("example.com",443),10000);
+                System.out.println("BUILD-DNS-TCP-OK");
+            }
+            return;
+        }
         if (args.length > 0) {
             System.out.println("CLI-CLASS-" + System.getenv("ORIGIN"));
             return;
@@ -60,19 +67,16 @@ cat > Dockerfile <<'DOCKER'
 FROM localhost/asl-ng-jdbc:1
 USER 0:0
 COPY --chmod=0644 BuildWeb.java /sample/BuildWeb.java
+RUN ["/usr/lib/jvm/java-21-openjdk-arm64/bin/java", "-m", "jdk.compiler/com.sun.tools.javac.Main", "-d", "/sample", "/sample/BuildWeb.java"]
 ARG ORIGIN=cli
+RUN ["/usr/lib/jvm/java-21-openjdk-arm64/bin/java", "-Djava.net.preferIPv4Stack=true", "-cp", "/sample", "BuildWeb", "network"]
 ENV ORIGIN=$ORIGIN
 USER 1000:1000
-ENTRYPOINT ["/usr/lib/jvm/java-21-openjdk-arm64/bin/java","-Djava.net.preferIPv4Stack=true","-cp","/sample/jdbc.jar","/sample/BuildWeb.java"]
+ENTRYPOINT ["/usr/lib/jvm/java-21-openjdk-arm64/bin/java","-Djava.net.preferIPv4Stack=true","-cp","/sample:/sample/jdbc.jar","BuildWeb"]
 DOCKER
-# Optional executor regression. No fallback to the classic builder.
-if [ "${NG_QA_BUILD_RUN:-0}" = 1 ]; then
-    sed -i '/^COPY /a RUN --network=none ["/usr/lib/jvm/java-21-openjdk-arm64/bin/java", "-m", "jdk.compiler/com.sun.tools.javac.Main", "-d", "/sample", "/sample/BuildWeb.java"]' Dockerfile
-    sed -i 's|"/sample/jdbc.jar","/sample/BuildWeb.java"|"/sample:/sample/jdbc.jar","BuildWeb"|' Dockerfile
-fi
-docker build -t "$tag:cli" .
+docker build --network=host -t "$tag:cli" .
 docker run --pull never --rm "$tag:cli" check | grep CLI-CLASS-cli
-docker compose build
+docker compose build --no-cache
 cli=$(docker image inspect -f '{{.Id}}' "$tag:cli")
 built=$(docker image inspect -f '{{.Id}}' "$tag:compose")
 test "$cli" != "$built"

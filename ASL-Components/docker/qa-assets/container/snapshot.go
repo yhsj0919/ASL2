@@ -4,7 +4,11 @@ import (
 	"errors"
 	"fmt"
 	"os"
+	"runtime"
+	"strings"
 	"syscall"
+	"time"
+	"unsafe"
 )
 
 func must(err error) {
@@ -45,4 +49,44 @@ func main() {
 		panic("unmount")
 	}
 	fmt.Println("PASS snapshot EROFS unmount")
+	interruptActivation(src)
+}
+
+// Exercise a restarted seccomp notification during view construction.
+// No exec, socket or published port is required. The private tree exits here.
+func interruptActivation(root string) {
+	runtime.LockOSThread()
+	var plan strings.Builder
+	plan.WriteString("NG2\nW\n")
+	for i := 0; i < 500; i++ {
+		fmt.Fprintf(&plan, "B 2130706433 %d %d\n", 2000+i, 3000+i)
+	}
+	path, _ := syscall.BytePtrFromString(root)
+	data, _ := syscall.BytePtrFromString(plan.String())
+	pid, tid := os.Getpid(), syscall.Gettid()
+	ready := make(chan struct{})
+	done := make(chan error, 1)
+	go func() {
+		runtime.LockOSThread()
+		close(ready)
+		for i := 0; i < 20; i++ {
+			until := time.Now().Add(100 * time.Microsecond)
+			for time.Now().Before(until) {
+			}
+			if e := syscall.Tgkill(pid, tid, syscall.SIGURG); e != nil {
+				done <- e
+				return
+			}
+		}
+		done <- nil
+	}()
+	<-ready
+	_, _, e := syscall.RawSyscall6(syscall.SYS_PRCTL, 0x4e474556, uintptr(unsafe.Pointer(path)), 1000, 1000, 1<<34, uintptr(unsafe.Pointer(data)))
+	runtime.KeepAlive(path)
+	runtime.KeepAlive(data)
+	must(<-done)
+	if e != 0 {
+		panic("interrupted activation: " + e.Error())
+	}
+	fmt.Println("PASS activation SIGURG")
 }

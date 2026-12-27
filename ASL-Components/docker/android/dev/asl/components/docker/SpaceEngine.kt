@@ -127,10 +127,22 @@ object SpaceEngine {
         done
         if ! grep -q 'successfully booted' containerd.log; then echo ASL-ENGINE-CTR; exit 1; fi
         extra=()
+        engine_path="${'$'}PATH"
         if [ -f /usr/local/bin/ng-oci ] && [ -x /usr/local/bin/ng-oci ] && [ ! -L /usr/local/bin/ng-oci ]; then
+            # BuildKit looks up runc independently of Docker's default runtime.
+            # Keep this adapter private to dockerd and leave the distro binary intact.
+            [ ! -L build-bin ] || exit 1
+            mkdir -p build-bin
+            if [ -L build-bin/runc ] || [ ! -x build-bin/runc ] || ! cmp -s /usr/local/bin/ng-oci build-bin/runc; then
+                stage=${'$'}(mktemp build-bin/.runc.XXXXXX)
+                cp /usr/local/bin/ng-oci "${'$'}stage"
+                chmod 755 "${'$'}stage"
+                mv -fT "${'$'}stage" build-bin/runc
+            fi
+            engine_path="/run/asl-docker/build-bin:${'$'}PATH"
             extra+=(--add-runtime=ng=/usr/local/bin/ng-oci --default-runtime=ng --no-new-privileges)
         fi
-        dockerd "${'$'}{extra[@]}" --config-file "${'$'}run/daemon.json" --containerd="${'$'}run/ctr.sock" --host=unix://${'$'}endpoint \
+        PATH="${'$'}engine_path" dockerd "${'$'}{extra[@]}" --config-file "${'$'}run/daemon.json" --containerd="${'$'}run/ctr.sock" --host=unix://${'$'}endpoint \
             --group="${'$'}1" --data-root="${'$'}data/engine" --exec-root="${'$'}run/exec" --pidfile="${'$'}run/docker.pid" \
             --storage-driver=vfs --bridge=none --iptables=false --ip6tables=false --ip-forward=false \
             --ip-masq=false >engine.log 2>&1 &

@@ -989,6 +989,10 @@ static long ng_static_request(int listener, struct seccomp_notif *q, unsigned *f
                 data = openat(base, path, a[2]|(rooted?O_NOFOLLOW:0), a[3]);
         }
 #ifndef NG_SCOPED_ABI
+        /* NG build jobs have no host cgroup. Its counters are absent. */
+        if(data<0 && errno==EACCES && ng_mount_enabled && !rooted &&
+           !strncmp(path,"/sys/fs/cgroup/docker/buildkit/",sizeof("/sys/fs/cgroup/docker/buildkit/")-1) &&
+           !strstr(path,"/../"))errno=ENOENT;
         /* PSI is optional. Do not expose inaccessible host PSI as a guest capability. */
         if(data<0 && errno==EACCES && ng_mount_enabled && !rooted &&
            (!strcmp(path,"/proc/pressure/cpu") || !strcmp(path,"/proc/pressure/io") ||
@@ -1156,6 +1160,15 @@ static void ng_static_serve(int listener,pid_t child,const char *executable,int 
             }
         }
 #endif
+#ifndef NG_SCOPED_ABI
+        /* Go can interrupt a seccomp notification with SIGURG and retry
+         * prctl. Roll back undelivered activation before servicing a retry. */
+        struct ng_go_task previous,*activating=NULL;
+        if(q.data.nr==SYS_prctl && q.data.args[0]==NG_GUEST_EXEC_VIEW){
+            activating=ng_go_task_of(q.pid);
+            if(activating)previous=*activating;
+        }
+#endif
         long result=ng_static_request(listener,&q,&reply.flags,executable);
 #ifndef NG_SCOPED_ABI
         if(prior>=0) {
@@ -1171,7 +1184,15 @@ static void ng_static_serve(int listener,pid_t child,const char *executable,int 
         if(result>=0 && (q.data.nr==SYS_openat || q.data.nr==SYS_socket) && !reply.flags) continue;
         if(result<0) reply.error=-errno;
         else reply.val=result;
-        while(ioctl(listener,SECCOMP_IOCTL_NOTIF_SEND,&reply)<0 && errno==EINTR) {}
+        int sent;
+        do sent=ioctl(listener,SECCOMP_IOCTL_NOTIF_SEND,&reply);while(sent<0 && errno==EINTR);
+#ifndef NG_SCOPED_ABI
+        if(sent<0 && activating && result==0) {
+            ng_mount_release(&activating->mounts);
+            free(activating->job_root);
+            *activating=previous;
+        }
+#endif
     }
     if(listener>=0) close(listener);
 #ifndef NG_SCOPED_ABI
