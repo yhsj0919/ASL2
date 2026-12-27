@@ -18,14 +18,14 @@ class ContainerTrialActivity : Activity() {
         val test = intent.getStringExtra("test")
         if (packageName != "dev.asl.ng.acceptance" || distribution == null || test == null ||
             distribution !in setOf("ubuntu", "debian", "fedora") ||
-            test !in setOf("lan", "noble", "cli", "pg", "native-pg", "bridge", "web", "client", "linux-languages", "rootless", "engine", "native-uid", "setup-uid", "reset-uid", "caps", "repeat",
+            test !in setOf("live", "lan", "noble", "cli", "pg", "native-pg", "bridge", "web", "client", "linux-languages", "rootless", "engine", "native-uid", "setup-uid", "reset-uid", "caps", "repeat",
                 "cleanup", "cleanup-engine", "cleanup-uid", "ui-install", "ui-config", "ui-seed", "ui-clean", "ui-check") ||
             !File(cacheDir, "allow-container-$distribution-$test").delete()
         ) {
             finish()
             return
         }
-        if (test in setOf("lan", "noble", "web", "bridge", "cli", "pg", "native-pg")) {
+        if (test in setOf("live", "lan", "noble", "web", "bridge", "cli", "pg", "native-pg")) {
             try {
                 startForegroundService(android.content.Intent(this, WebTrialService::class.java))
             } catch (e: IllegalStateException) {
@@ -39,12 +39,91 @@ class ContainerTrialActivity : Activity() {
                     else LinuxSpace.distribution(this, distribution)
                 val account = checkNotNull(SpaceAccounts(space).selected())
                 check(account.name() == if (distribution == "ubuntu") "ngfusionqa" else "nguserqa")
-                if (test in setOf("lan", "noble", "web", "bridge", "cli", "pg", "native-pg")) {
+                if (test in setOf("live", "lan", "noble", "web", "bridge", "cli", "pg", "native-pg")) {
                     kotlinx.coroutines.runBlocking {
                         SpaceEngine.start(space, account.name())
                         try {
                             val api = LocalDocker(space)
-                            if (test == "lan") {
+                            if (test == "live") {
+                                val name="ng-"+java.util.UUID.randomUUID().toString().take(8)
+                                val script="""
+                                    set -eu
+                                    export PATH=/usr/local/bin:/usr/bin:/bin HOME=/root DOCKER_HOST=unix:///run/docker.sock
+                                    work=$(mktemp -d /tmp/ng-live.XXXXXXXX)
+                                    trap 'cat "${'$'}work/client" "${'$'}work"/server* 2>/dev/null || :; docker rm -f $name-client $name-svc >/dev/null 2>&1 || :; docker network rm $name-net >/dev/null 2>&1 || :; rm -f "${'$'}work/client" "${'$'}work/server1" "${'$'}work/server2"; rmdir "${'$'}work"' EXIT
+                                    docker network create -d bridge $name-net
+                                    docker network inspect $name-net --format '{{.Name}}'
+                                    docker run --rm --pull never --name $name-client --network $name-net ubuntu:24.04 bash -ec '
+                                        echo CLIENT-START
+                                        for n in 1 2; do
+                                            for i in {1..180}; do
+                                                if { read -t 5 value < /dev/tcp/$name-svc/18081; } 2>/dev/null; then
+                                                    test "${'$'}value" = "$name-${'$'}n"
+                                                    echo CLIENT-OK-${'$'}n
+                                                    break
+                                                fi
+                                                sleep 1
+                                            done
+                                            test "${'$'}{value:-}" = "$name-${'$'}n"
+                                        done' >"${'$'}work/client" 2>&1 &
+                                    client=${'$'}!
+                                    for i in {1..40}; do grep -q CLIENT-START "${'$'}work/client" && break; sleep .25; done
+                                    grep CLIENT-START "${'$'}work/client"
+                                    port= udp=
+                                    for n in 1 2; do
+                                        docker run --rm --pull never --name $name-svc --network $name-net -t -p "127.0.0.1:${'$'}port:18080/tcp" -p "127.0.0.1:${'$'}udp:18080/udp" --expose 18081 ubuntu:24.04 bash -ec "
+                                            apt-get update -qq
+                                            apt-get install -y -qq netcat-traditional
+                                            echo $name-${'$'}n | nc.traditional -n -l -p 18081 -w 10
+                                            echo $name-${'$'}n | nc.traditional -n -l -p 18080 -w 10
+                                            echo $name-${'$'}n | nc.traditional -u -n -l -p 18080 -w 2
+                                        " >"${'$'}work/server${'$'}n" 2>&1 &
+                                        server=${'$'}!
+                                        for i in {1..120}; do
+                                            kill -0 "${'$'}server" || exit 1
+                                            grep -q CLIENT-OK-${'$'}n "${'$'}work/client" && break
+                                            sleep 1
+                                        done
+                                        grep CLIENT-OK-${'$'}n "${'$'}work/client"
+                                        tcpAddr=$(docker port $name-svc 18080/tcp)
+                                        udpAddr=$(docker port $name-svc 18080/udp)
+                                        echo "round=${'$'}n tcp=${'$'}tcpAddr udp=${'$'}udpAddr"
+                                        if [ "${'$'}n" = 2 ]; then test "${'$'}tcpAddr" = "127.0.0.1:${'$'}port"; test "${'$'}udpAddr" = "127.0.0.1:${'$'}udp"; fi
+                                        port=${'$'}{tcpAddr##*:}
+                                        udp=${'$'}{udpAddr##*:}
+                                        echo "CHECK ${'$'}port ${'$'}udp $name-${'$'}n"
+                                        wait "${'$'}server"
+                                    done
+                                    wait "${'$'}client"
+                                    docker network rm $name-net
+                                """.trimIndent()
+                                space.startCommand(listOf("/usr/bin/bash","-c",script),mapOf("LC_ALL" to "C")).use {
+                                    it.input().close()
+                                    it.output().bufferedReader().forEachLine { line ->
+                                        if (!line.contains("Reading database")) Log.i(tag,"LIVE $line")
+                                        if (line.startsWith("CHECK ")) {
+                                            val (_,tcp,udp,marker)=line.split(" ")
+                                            java.net.Socket("127.0.0.1",tcp.toInt()).use { sock ->
+                                                sock.soTimeout=3000
+                                                sock.shutdownOutput()
+                                                check(sock.getInputStream().bufferedReader().readLine()==marker)
+                                            }
+                                            Thread.sleep(500)
+                                            java.net.DatagramSocket().use { sock ->
+                                                sock.soTimeout=4000
+                                                sock.connect(java.net.InetAddress.getByName("127.0.0.1"),udp.toInt())
+                                                sock.send(java.net.DatagramPacket(byteArrayOf(65,10),2))
+                                                val pkt=java.net.DatagramPacket(ByteArray(128),128)
+                                                sock.receive(pkt)
+                                                check(String(pkt.data,0,pkt.length).trim()==marker)
+                                            }
+                                            Log.i(tag,"LIVE verified $marker")
+                                        }
+                                    }
+                                    check(it.await().succeeded())
+                                }
+                                return@runBlocking
+                            } else if (test == "lan") {
                                 val ip = checkNotNull(intent.getStringExtra("address"))
                                 check(android.util.Patterns.IP_ADDRESS.matcher(ip).matches() && ':' !in ip)
                                 val port = java.net.ServerSocket(0).use { it.localPort }

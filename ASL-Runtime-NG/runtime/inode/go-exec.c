@@ -90,6 +90,41 @@ static void ng_go_peer(pid_t tid,struct ng_name_call *call,long result) {
 
 /* NG's voluntary, one-way restriction for a new guest executable.
  * Pin the root before exec. Publish it only on PTRACE_EVENT_EXEC. */
+#include <dirent.h>
+// Only read atomically published records below the pinned network directory.
+// Refresh on lookup and connect so a running client observes replacements.
+static void ng_live_peers(struct ng_bridge *b) {
+    if(!b || !b->live_dir) return;
+    b->npeers=0;
+    b->hosts[0]=0;
+    int fd=ng_host_call(SYS_openat,b->live_dir-1,".",O_RDONLY|O_DIRECTORY|O_CLOEXEC,0,0);
+    if(fd<0) return;
+    DIR *dir=fdopendir(fd);
+    if(!dir) {close(fd);return;}
+    struct dirent *ent;
+    size_t len=0;
+    while(b->npeers<64 && (ent=readdir(dir))) {
+        if(ent->d_name[0]=='.') continue;
+        int f=ng_host_call(SYS_openat,fd,ent->d_name,O_RDONLY|O_NOFOLLOW|O_NONBLOCK|O_CLOEXEC,0,0);
+        if(f<0) continue;
+        char buf[4096],name[64],*save=NULL;
+        ssize_t n=read(f,buf,sizeof(buf)-1);
+        close(f);
+        if(n<=0) continue;
+        buf[n]=0;
+        for(char *line=strtok_r(buf,"\n",&save);line && b->npeers<64;line=strtok_r(NULL,"\n",&save)) {
+            unsigned ip,g,h;
+            if(sscanf(line,"%u %u %u %63[a-zA-Z0-9_.-]",&ip,&g,&h,name)!=4 ||
+               ip>>24!=127 || !g || g>65535 || h<1024 || h>65535) continue;
+            if(len+82>=sizeof(b->hosts)) break;
+            unsigned i=b->npeers++;
+            b->peers[i].ip=b->peers[i].dest=ip;
+            b->peers[i].guest=g;b->peers[i].host=h;
+            len+=snprintf(b->hosts+len,sizeof(b->hosts)-len,"127.%u.%u.%u %s\n",(ip>>16)&255,(ip>>8)&255,ip&255,name);
+        }
+    }
+    closedir(dir);
+}
 static int ng_job_plan(struct ng_guest_mount *view,int fs,const char *root,char *plan) {
     const char *split=strstr(root,"/vfs/dir/");
     if(!split) return -1;
@@ -102,7 +137,14 @@ static int ng_job_plan(struct ng_guest_mount *view,int fs,const char *root,char 
     for(char *line=strtok_r(plan+(legacy?0:4),"\n",&save);line;line=strtok_r(NULL,"\n",&save)) {
         unsigned ip,dest,g,h;
         char name[64],tail;
-        if(!legacy && !strcmp(line,"W")) {
+        if(!legacy && !strncmp(line,"N ",2)) {
+            if(b->live_dir || strlen(line+2)!=64 || strspn(line+2,"abcdef0123456789")!=64) return -1;
+            char path[PATH_MAX];
+            if(snprintf(path,sizeof(path),"%.*s/ng-live/%s",(int)(split-root),root,line+2)>=(int)sizeof(path)) return -1;
+            int fd=ng_dir_beneath(fs,path);
+            if(fd<0) return -1;
+            b->live_dir=fd+1;
+        } else if(!legacy && !strcmp(line,"W")) {
             if(b->writable_image) return -1;
             b->writable_image=1;
         } else if(!legacy && sscanf(line,"B %u %u %u%c",&ip,&g,&h,&tail)==3) {
@@ -673,6 +715,7 @@ static int ng_go_events(pid_t root,int *status,int *done,int draining) {
                         struct ng_bridge *b=current->mounts.bridge;
                         unsigned ip=ntohl(dest.sin_addr.s_addr),port=ntohs(dest.sin_port),to=INADDR_LOOPBACK,h=0;
                         if(regs.regs[8]==SYS_connect) {
+                            if(ip>>24==127 && ip!=INADDR_LOOPBACK) ng_live_peers(b);
                             if(b) for(unsigned i=0;i<b->npeers;i++) {
                                 if(b->peers[i].ip==ip && b->peers[i].guest==port) {
                                     to=b->peers[i].dest;h=b->peers[i].host;break;

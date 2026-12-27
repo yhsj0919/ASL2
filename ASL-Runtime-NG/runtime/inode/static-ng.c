@@ -431,7 +431,8 @@ static long ng_static_request(int listener, struct seccomp_notif *q, unsigned *f
                 }
                 errno=ENOENT;return -1;
             }
-            if(b && b->npeers && !strcmp(requested,"/etc/hosts")) {
+            if(b && (b->npeers || b->live_dir) && !strcmp(requested,"/etc/hosts")) {
+                ng_live_peers(b);
                 if(a[2]&(O_ACCMODE|O_CREAT|O_TRUNC|O_APPEND)) {errno=EROFS;return -1;}
                 int fd=ng_host_call(SYS_memfd_create,"ng-hosts",MFD_CLOEXEC|MFD_ALLOW_SEALING,0,0,0);
                 if(fd<0) return -1;

@@ -105,7 +105,11 @@ object SpaceEngine {
         printf 'version = 3\n' > containerd.toml
         ctr=
         engine=
+        gateway=
+        endpoint=/run/docker.sock
+        if [ -x /usr/local/bin/ng-network ] && [ -x /usr/local/bin/ng-oci ]; then endpoint=/run/asl-docker/daemon.sock; fi
         close_service() {
+            if [ -n "${'$'}gateway" ]; then kill "${'$'}gateway" 2>/dev/null || :; wait "${'$'}gateway" || :; fi
             if [ -n "${'$'}engine" ]; then kill "${'$'}engine" 2>/dev/null || :; wait "${'$'}engine" || :; fi
             if [ -n "${'$'}ctr" ]; then kill "${'$'}ctr" 2>/dev/null || :; wait "${'$'}ctr" || :; fi
         }
@@ -123,7 +127,7 @@ object SpaceEngine {
         if [ -f /usr/local/bin/ng-oci ] && [ -x /usr/local/bin/ng-oci ] && [ ! -L /usr/local/bin/ng-oci ]; then
             extra+=(--add-runtime=ng=/usr/local/bin/ng-oci --default-runtime=ng --no-new-privileges)
         fi
-        dockerd "${'$'}{extra[@]}" --config-file "${'$'}run/daemon.json" --containerd="${'$'}run/ctr.sock" --host=unix:///run/docker.sock \
+        dockerd "${'$'}{extra[@]}" --config-file "${'$'}run/daemon.json" --containerd="${'$'}run/ctr.sock" --host=unix://${'$'}endpoint \
             --group="${'$'}1" --data-root="${'$'}data/engine" --exec-root="${'$'}run/exec" --pidfile="${'$'}run/docker.pid" \
             --storage-driver=vfs --bridge=none --iptables=false --ip6tables=false --ip-forward=false \
             --ip-masq=false >engine.log 2>&1 &
@@ -133,6 +137,17 @@ object SpaceEngine {
             sleep .05
         done
         if ! grep -q 'API listen' engine.log; then echo ASL-ENGINE-API; exit 1; fi
+        if [ "${'$'}endpoint" != /run/docker.sock ]; then
+            /usr/local/bin/ng-network >network.log 2>&1 &
+            gateway=${'$'}!
+            for _ in {1..100}; do
+                if [ -S /run/docker.sock ]; then break; fi
+                kill -0 "${'$'}gateway" || exit 1
+                sleep .05
+            done
+            chgrp "${'$'}1" /run/docker.sock
+            chmod 660 /run/docker.sock
+        fi
         echo ASL-ENGINE-READY
         while kill -0 "${'$'}engine" "${'$'}ctr" 2>/dev/null; do
             rc=0

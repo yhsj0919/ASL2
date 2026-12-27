@@ -121,3 +121,15 @@ python3 ASL-Components/docker/java-smoke.py --web "$D/openjdk21-arm64.deb" "$D/u
 验收专用短时前台服务仅在用户发起的本轮导入和重建期间运行。安卓可能限制休眠中普通后台进程的出站访问。不要把一次前台验收推断为永久后台联网。锁屏策略不做修改。服务和对应权限只在独立验收包中声明。
 
 每个发行版单独保存当次 NGDockerQA 日志为 web-ubuntu.log、web-debian.log、web-fedora.log。在本目录执行 `python verify.py 日志目录 web`，分别核对两个容器 ID、主进程采样、卷生命周期、HTTP 读写、回连、公网响应和最终状态。`web-local` 仅用于本机诊断。回连随机端口由验收入口注入。
+## NG 用户态网络组件
+
+在仓库根目录设置 `CGO_ENABLED=0`、`GOOS=linux`、`GOARCH=arm64` 后执行以下命令。
+
+```sh
+go build -trimpath -buildvcs=false -o ng-network ASL-Runtime-NG/runtime/network/main.go
+go build -trimpath -buildvcs=false -o ng-oci ASL-Runtime-NG/runtime/oci/main.go
+```
+
+将两份可执行文件配套放入测试空间的 `/usr/local/bin`，使用同一提交的 NG 监督器。SpaceEngine 在两个文件都可执行时启动本地网络适配服务。Docker 客户端仍连接 `/run/docker.sock`，守护进程使用 `/run/asl-docker/daemon.sock`。仅限可信空间使用，避免向其他设备开放 Docker API。
+
+用独立验收包运行 ContainerTrialActivity 的 `live` 用例。预先导入官方 ARM64 Ubuntu 24.04 镜像，允许访问 Ubuntu 软件源。测试使用随机命名的网络并在结束时删除。具体范围见 [玄戒本机 Docker 兼容验收](../../ASL-Runtime-NG/docs/玄戒Docker兼容验收.md)。
