@@ -1,7 +1,7 @@
 //go:build linux && arm64
 
 // Command ng-oci is NG's opt-in Docker runtime for trusted,
-// non-interactive Linux/arm64 jobs on a local NG space.
+// Linux/arm64 jobs on a local NG space.
 package main
 
 import (
@@ -24,8 +24,8 @@ import (
 )
 
 type options struct {
-	cmd, id, root, bundle, pidfile, log string
-	args                                []string
+	cmd, id, root, bundle, pidfile, log, console string
+	args                                         []string
 }
 
 func parse(args []string) (o options) {
@@ -47,6 +47,8 @@ func parse(args []string) (o options) {
 				o.bundle = value
 			case "--pid-file":
 				o.pidfile = value
+			case "--console-socket":
+				o.console = value
 			}
 		default:
 			if strings.HasPrefix(arg, "-") {
@@ -252,22 +254,31 @@ func (o options) inspect() (*job, error) {
 		return nil, err
 	}
 	p := s.Process
-	if len(p.Args) == 0 || p.Terminal || p.Cwd != "/" || !p.NoNewPrivileges || !s.Root.Readonly || len(s.Hooks) > 0 {
-		return nil, errors.New("only read-only non-interactive no-new-privileges jobs at / are supported")
+	if p.Terminal != (o.console != "") {
+		return nil, errors.New("terminal and console socket must be specified together")
 	}
+	if len(p.Args) == 0 || p.Cwd != "/" || !p.NoNewPrivileges || len(s.Hooks) > 0 {
+		return nil, errors.New("expected no-new-privileges job at / without hooks")
+	}
+	// Docker defaults describe guest credentials only. Never install host capabilities.
 	for _, caps := range p.Capabilities {
-		if len(caps) > 0 {
-			return nil, errors.New("requires --cap-drop ALL")
+		for _, cap := range caps {
+			switch cap {
+			case "CAP_CHOWN", "CAP_DAC_OVERRIDE", "CAP_FSETID", "CAP_FOWNER", "CAP_MKNOD", "CAP_NET_RAW", "CAP_SETGID", "CAP_SETUID", "CAP_SETFCAP", "CAP_SETPCAP", "CAP_NET_BIND_SERVICE", "CAP_SYS_CHROOT", "CAP_KILL", "CAP_AUDIT_WRITE":
+			default:
+				return nil, fmt.Errorf("unsupported guest capability %s", cap)
+			}
 		}
-	}
-	if p.User.UID == 0 || p.User.GID == 0 {
-		return nil, errors.New("a non-root UID and GID are required")
 	}
 	root := s.Root.Path
 	if !filepath.IsAbs(root) || filepath.Clean(root) != root || !strings.Contains(root, "/vfs/dir/") {
 		return nil, errors.New("a local VFS root is required")
 	}
+	hostNetwork := true
 	for _, ns := range s.Linux.Namespaces {
+		if ns.Type == "network" {
+			hostNetwork = false
+		}
 		if ns.Path != "" && ns.Type != "network" {
 			return nil, errors.New("joining an existing namespace is unsupported")
 		}
@@ -352,6 +363,16 @@ func (o options) inspect() (*job, error) {
 		}
 	}
 	var network uint64
+	if !hostNetwork && p.Terminal && filepath.Base(o.id) == o.id {
+		var host struct{ NetworkMode string }
+		engine, _, _ := strings.Cut(root, "/vfs/dir/")
+		if load(filepath.Join(engine, "containers", o.id, "hostconfig.json"), &host) == nil {
+			hostNetwork = host.NetworkMode == "default" || host.NetworkMode == "bridge"
+		}
+	}
+	if hostNetwork && p.Terminal {
+		network |= 1 << 32
+	}
 	if mapping, ok := s.Annotations["dev.asl.ng.publish"]; ok {
 		host, guest, found := strings.Cut(mapping, ":")
 		h, e1 := strconv.ParseUint(host, 10, 16)
@@ -371,6 +392,9 @@ func (o options) inspect() (*job, error) {
 		network |= 1 << 32
 	}
 	var plan strings.Builder
+	if !s.Root.Readonly {
+		plan.WriteString("W\n")
+	}
 	var volumes int
 	if routes, ok := s.Annotations["dev.asl.ng.routes"]; ok {
 		if port != 0 || uint32(network) != 0 {
@@ -402,12 +426,13 @@ func (o options) inspect() (*job, error) {
 		if m.Destination == "/etc/hosts" || m.Destination == "/etc/hostname" || m.Destination == "/etc/resolv.conf" {
 			continue
 		}
+		home := strings.HasPrefix(m.Source, "/home/") && strings.Count(m.Source, "/") >= 3 && !strings.Contains(m.Source, "/.")
+		named := filepath.Dir(filepath.Dir(m.Source)) == filepath.Join(engine, "volumes") && filepath.Base(m.Source) == "_data"
 		if m.Type != "bind" || filepath.Clean(m.Source) != m.Source ||
-			filepath.Dir(filepath.Dir(m.Source)) != filepath.Join(engine, "volumes") ||
-			filepath.Base(m.Source) != "_data" || !filepath.IsAbs(m.Destination) ||
+			(!home && !named) || !filepath.IsAbs(m.Destination) ||
 			filepath.Clean(m.Destination) != m.Destination || m.Destination == "/" ||
 			strings.ContainsAny(m.Source+m.Destination, " \t\r\n\x00") || len(m.Destination) >= 128 || volumes >= 16 {
-			return nil, errors.New("expected local named volumes at distinct absolute paths")
+			return nil, errors.New("expected local named volumes or guest home subdirectories at distinct absolute paths")
 		}
 		for _, flag := range m.Options {
 			if flag == "ro" || flag == "rro" {
@@ -424,7 +449,7 @@ func (o options) inspect() (*job, error) {
 	if len(manifest) >= 16384 {
 		return nil, errors.New("NG job manifest too large")
 	}
-	return &job{Network: network, Plan: manifest, Writable: volumes != 0, Port: uint16(port), Dir: o.path(), Bundle: o.bundle, ID: o.id, Root: root, Entry: name, Process: p}, nil
+	return &job{Network: network, Plan: manifest, Writable: !s.Root.Readonly || volumes != 0, Port: uint16(port), Dir: o.path(), Bundle: o.bundle, ID: o.id, Root: root, Entry: name, Process: p}, nil
 }
 
 func born(pid int) string {
@@ -449,6 +474,43 @@ func (j *job) cleanup() {
 	}
 	os.Remove(j.Dir)
 }
+
+// Pass the master to containerd. TIOCGPTPEER opens the matching slave
+// without looking up an Android devpts path in the guest.
+func sendConsole(path string) (*os.File, error) {
+	m, err := os.OpenFile("/dev/ptmx", os.O_RDWR|syscall.O_NOCTTY, 0)
+	if err != nil {
+		return nil, err
+	}
+	defer m.Close()
+	var unlock int32
+	if _, _, e := syscall.Syscall(syscall.SYS_IOCTL, m.Fd(), syscall.TIOCSPTLCK, uintptr(unsafe.Pointer(&unlock))); e != 0 {
+		return nil, e
+	}
+	fd, _, e := syscall.Syscall(syscall.SYS_IOCTL, m.Fd(), 0x5441, syscall.O_RDWR|syscall.O_NOCTTY|syscall.O_CLOEXEC)
+	if e != 0 {
+		return nil, e
+	}
+	slave := os.NewFile(fd, "pty-slave")
+	conn, err := net.DialTimeout("unix", path, 5*time.Second)
+	if err != nil {
+		slave.Close()
+		return nil, err
+	}
+	defer conn.Close()
+	conn.SetWriteDeadline(time.Now().Add(5 * time.Second))
+	data, rights := []byte(m.Name()), syscall.UnixRights(int(m.Fd()))
+	n, oob, err := conn.(*net.UnixConn).WriteMsgUnix(data, rights, nil)
+	if err == nil && (n != len(data) || oob != len(rights)) {
+		err = io.ErrShortWrite
+	}
+	if err != nil {
+		slave.Close()
+		return nil, err
+	}
+	return slave, nil
+}
+
 func (o options) create() error {
 	j, e := o.inspect()
 	if e != nil {
@@ -484,8 +546,24 @@ func (o options) create() error {
 	if e != nil {
 		return e
 	}
+	// A pinned activation directory identifies this job across the separate
+	// dockerd and containerd supervisors until the start gate opens.
+	activation, e := os.Open(j.Dir)
+	if e != nil {
+		return e
+	}
+	defer activation.Close()
+	files := []*os.File{os.Stdin, os.Stdout, os.Stderr, r, activation}
+	if j.Process.Terminal {
+		slave, err := sendConsole(o.console)
+		if err != nil {
+			return fmt.Errorf("console: %w", err)
+		}
+		defer slave.Close()
+		files[0], files[1], files[2] = slave, slave, slave
+	}
 	child, e = os.StartProcess(self, []string{self, "__init", j.Dir}, &os.ProcAttr{
-		Files: []*os.File{os.Stdin, os.Stdout, os.Stderr, r}, Env: []string{"GOMAXPROCS=1"}, Sys: &syscall.SysProcAttr{Setsid: true}})
+		Files: files, Env: []string{"GOMAXPROCS=1"}, Sys: &syscall.SysProcAttr{Setsid: true, Setctty: j.Process.Terminal}})
 	if e != nil {
 		return e
 	}
@@ -515,7 +593,7 @@ func (o options) create() error {
 // profile adds a real, inherited kernel filter on the exec thread. There
 // are no mount, namespace or ptrace calls. NG mediates process signals.
 // The caller has only the shim's stdin, stdout and stderr after exec.
-func profile(port uint16, volume bool, network uint64) error {
+func profile(port uint16, volume bool, network uint64, terminal bool) error {
 	runtime.LockOSThread()
 	const (
 		load   = 0x20
@@ -527,11 +605,19 @@ func profile(port uint16, volume bool, network uint64) error {
 	)
 	filters := []syscall.SockFilter{{Code: load, K: 4}, {Code: equal, K: arch, Jt: 1},
 		{Code: ret, K: deny}, {Code: load, K: 0}}
+	if terminal {
+		filters = append(filters, syscall.SockFilter{Code: equal, K: syscall.SYS_SETPGID, Jf: 1}, syscall.SockFilter{Code: ret, K: permit})
+		for _, request := range []uint32{syscall.TCGETS, syscall.TCSETS, 0x5403, 0x5404, syscall.TIOCGWINSZ, syscall.TIOCGPGRP, syscall.TIOCSPGRP} {
+			filters = append(filters, syscall.SockFilter{Code: equal, K: syscall.SYS_IOCTL, Jf: 4},
+				syscall.SockFilter{Code: load, K: 24}, syscall.SockFilter{Code: equal, K: request, Jf: 1},
+				syscall.SockFilter{Code: ret, K: permit}, syscall.SockFilter{Code: load, K: 0})
+		}
+	}
 	for _, nr := range []uint32{
 		syscall.SYS_READ, syscall.SYS_WRITE, syscall.SYS_READV, syscall.SYS_WRITEV,
 		syscall.SYS_PREAD64, syscall.SYS_LSEEK, syscall.SYS_CLOSE,
 		syscall.SYS_OPENAT, syscall.SYS_FSTAT, syscall.SYS_FSTATAT, syscall.SYS_READLINKAT,
-		syscall.SYS_FCNTL, syscall.SYS_GETCWD, syscall.SYS_FACCESSAT,
+		syscall.SYS_FCNTL, syscall.SYS_GETCWD, syscall.SYS_FACCESSAT, 439, // faccessat2
 		syscall.SYS_MMAP, syscall.SYS_MUNMAP, syscall.SYS_MPROTECT, syscall.SYS_MADVISE,
 		syscall.SYS_MREMAP, syscall.SYS_BRK, syscall.SYS_FUTEX, syscall.SYS_SET_TID_ADDRESS,
 		syscall.SYS_SET_ROBUST_LIST, syscall.SYS_RT_SIGACTION, syscall.SYS_RT_SIGPROCMASK,
@@ -540,6 +626,7 @@ func profile(port uint16, volume bool, network uint64) error {
 		syscall.SYS_SCHED_GETAFFINITY, syscall.SYS_SCHED_YIELD, syscall.SYS_GETRLIMIT,
 		syscall.SYS_GETPID, syscall.SYS_GETTID, syscall.SYS_GETPPID,
 		syscall.SYS_GETUID, syscall.SYS_GETGID, syscall.SYS_GETEUID, syscall.SYS_GETEGID,
+		syscall.SYS_SETRESUID,
 		syscall.SYS_GETRESUID, syscall.SYS_GETRESGID, syscall.SYS_GETGROUPS,
 		syscall.SYS_EXIT, syscall.SYS_EXIT_GROUP, syscall.SYS_EXECVE,
 		syscall.SYS_UNAME, syscall.SYS_GETRANDOM, syscall.SYS_PRLIMIT64,
@@ -590,6 +677,9 @@ func profile(port uint16, volume bool, network uint64) error {
 			syscall.SockFilter{Code: ret, K: permit})
 	}
 	if volume {
+		for _, nr := range []uint32{syscall.SYS_FCHOWNAT, syscall.SYS_FCHMOD, syscall.SYS_FCHOWN, syscall.SYS_LINKAT, syscall.SYS_SYMLINKAT} {
+			filters = append(filters, syscall.SockFilter{Code: equal, K: nr, Jf: 1}, syscall.SockFilter{Code: ret, K: permit})
+		}
 		for _, nr := range []uint32{syscall.SYS_FCHMODAT, syscall.SYS_UTIMENSAT, syscall.SYS_PWRITE64, syscall.SYS_FTRUNCATE, syscall.SYS_UNLINKAT, syscall.SYS_MKDIRAT, syscall.SYS_RENAMEAT, 276, syscall.SYS_FSYNC, syscall.SYS_FDATASYNC, syscall.SYS_SYNC_FILE_RANGE, syscall.SYS_MSYNC} {
 			filters = append(filters, syscall.SockFilter{Code: equal, K: nr, Jf: 1}, syscall.SockFilter{Code: ret, K: permit})
 		}
@@ -618,7 +708,7 @@ func profile(port uint16, volume bool, network uint64) error {
 		syscall.SockFilter{Code: ret, K: deny},
 		syscall.SockFilter{Code: ret, K: permit},
 	)
-	if port == 0 && volume && network&(1<<34) != 0 {
+	if port == 0 && (terminal || (volume && network&(1<<34) != 0)) {
 		// Operations for supervised server jobs only. A missing tracer makes
 		// SECCOMP_RET_TRACE fail closed. No CLONE_PARENT or CLONE_UNTRACED.
 		for _, nr := range []uint32{syscall.SYS_SIGNALFD4, syscall.SYS_WAIT4, syscall.SYS_WAITID, syscall.SYS_GETPGID, syscall.SYS_GETSID, syscall.SYS_SETSID, syscall.SYS_UMASK, syscall.SYS_SETITIMER, syscall.SYS_RT_SIGSUSPEND, syscall.SYS_RT_SIGTIMEDWAIT, syscall.SYS_RT_SIGPENDING, syscall.SYS_CHDIR, syscall.SYS_DUP, syscall.SYS_DUP3, syscall.SYS_PREADV, syscall.SYS_PWRITEV, syscall.SYS_FLOCK} {
@@ -778,7 +868,7 @@ func serve(dir string) error {
 	if e := j.bindGuest(); e != nil {
 		return e
 	}
-	if e := profile(j.Port, j.Writable, j.Network); e != nil {
+	if e := profile(j.Port, j.Writable, j.Network, j.Process.Terminal); e != nil {
 		return e
 	}
 	return syscall.Exec(j.Entry, j.Process.Args, j.Process.Env)
@@ -812,6 +902,9 @@ func initJob(dir string) error {
 		}
 		time.Sleep(5 * time.Millisecond)
 	}
+	if err := syscall.Close(4); err != nil {
+		return err
+	}
 	if j.Port != 0 {
 		return j.inetd()
 	}
@@ -824,7 +917,7 @@ func initJob(dir string) error {
 	if e = write(filepath.Join(dir, "started"), []byte("1")); e != nil {
 		return e
 	}
-	if e = profile(j.Port, j.Writable, j.Network); e != nil {
+	if e = profile(j.Port, j.Writable, j.Network, j.Process.Terminal); e != nil {
 		return fmt.Errorf("install offline profile: %w", e)
 	}
 	e = syscall.Exec(j.Entry, j.Process.Args, j.Process.Env)

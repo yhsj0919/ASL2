@@ -1,5 +1,38 @@
 # 玄戒本机 Docker 兼容验收
 
+## 2026-12-27 官方 Ubuntu 24.04 ARM64 交互容器
+
+在玄戒独立验收包 dev.asl.ng.acceptance 使用 Docker Official Images 的 library/ubuntu:24.04。ARM64 清单为 sha256:90aa95dc2dc1c90f4757324b71c82f19bcafc69e46b22ac44fa3aeef7541a563。按清单校验原始配置和层摘要，封装为 Docker 可加载归档。三个空间均从 Docker 页通过 Android 文件选择器导入下载目录中的 ng-ubuntu24-90aa95dc.tar。镜像内显示 Ubuntu 24.04.5 LTS。
+
+| 空间 | 默认网络交互 Bash 和客体 0:0 | 域名解析 | 挂载双向读写、退出重进 | 软件安装 |
+| --- | --- | --- | --- | --- |
+| Ubuntu 26.04 | 通过 | 通过 | 通过 | 官方源 apt update 和 apt install -y hello 通过 |
+| Debian 13 | 通过 | 通过 | 通过 | 短回归未重复安装 |
+| Fedora 43 | 通过 | 通过 | 通过 | 短回归未重复安装 |
+
+空间终端操作示例，目录须位于当前空间的 /home/用户名 下。主测分别使用 ngnoble25 和 noble-bind 核对软件及挂载，短回归使用 noble24。
+
+```sh
+mkdir -p "$HOME/noble-data"
+echo outside > "$HOME/noble-data/a"
+docker run -it --name noble24 -v "$HOME/noble-data:/data" ubuntu:24.04
+id
+cat /data/a
+echo inside >/data/b
+chmod 644 /data/b
+echo persisted >/root/keep
+getent ahostsv4 example.com
+exit
+cat "$HOME/noble-data/b"
+docker start -ai noble24
+cat /root/keep /data/b
+exit
+```
+
+Ubuntu 主测保留 _apt 降权及签名验证。重进后 hello 输出 Hello, world!，dpkg-query -W hello 返回 2.10-3build1。日志提示 posix_openpt 无法分配第二个 PTY，安装命令返回成功。Docker 提示 IPv4 forwarding 关闭，默认交互容器实际走 NG 的 IPv4 出站，已验证 DNS 和 HTTP 下载，未验证通用内核网桥。
+
+NG 的 OCI 运行时向 containerd 交接主 PTY，在容器进程内使用从端。独立包引擎在已安装 ng-oci 时设为默认运行时，开启 no-new-privileges。镜像写入限制在 VFS 层，另允许具名卷及指定的空间家目录子目录。新文件继承较严格的权限，容器 root 写入后显式 chmod 644 才验证空间普通用户读取。只运行可信镜像。客体身份、进程和文件视图不提供独立内核命名空间的安全保证，默认 capability 名称也不代表具备对应的 Android 权限。独立空间已更新配套 ng-oci，旧组件需同步更新。
+
 ## 原版 PostgreSQL 多进程服务
 
 2026-12-27 玄戒独立包按下表顺序执行。每轮均验证 db:5432、两个回环端口、三个不同的数据库后端 PID、强杀数据库后重建及已提交数据读回。五个卷在重建时保留，最后通过 down -v 清理。

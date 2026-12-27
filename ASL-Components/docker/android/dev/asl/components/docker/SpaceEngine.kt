@@ -121,7 +121,7 @@ object SpaceEngine {
         if ! grep -q 'successfully booted' containerd.log; then echo ASL-ENGINE-CTR; exit 1; fi
         extra=()
         if [ -f /usr/local/bin/ng-oci ] && [ -x /usr/local/bin/ng-oci ] && [ ! -L /usr/local/bin/ng-oci ]; then
-            extra+=(--add-runtime=ng=/usr/local/bin/ng-oci)
+            extra+=(--add-runtime=ng=/usr/local/bin/ng-oci --default-runtime=ng --no-new-privileges)
         fi
         dockerd "${'$'}{extra[@]}" --config-file "${'$'}run/daemon.json" --containerd="${'$'}run/ctr.sock" --host=unix:///run/docker.sock \
             --group="${'$'}1" --data-root="${'$'}data/engine" --exec-root="${'$'}run/exec" --pidfile="${'$'}run/docker.pid" \

@@ -47,6 +47,28 @@ static int ng_domain_source(const char *name) {
     size_t n=strspn(p,"0123456789");
     return n && n<=10 && !strcmp(p+n,"/ns/net") && ng_go_task_of(atoi(p));
 }
+/* containerd and dockerd run under separate supervisors. Only recognize
+ * a live OCI init holding its own space's activation directory on fd 4.
+ * No Android namespace descriptor is opened or passed to the guest. */
+static int ng_domain_activation(const char *origin,const char *dest) {
+    const char *prefix="/run/asl-docker/exec/runtime-runc/moby/ng-tasks/";
+    const char *net="/run/asl-docker/exec/netns/";
+    if(strncmp(dest,net,strlen(net)) || strchr(dest+strlen(net),'/') || strncmp(origin,"/proc/",6)) return 0;
+    size_t n=strspn(origin+6,"0123456789");
+    if(!n || n>9 || strcmp(origin+6+n,"/ns/net")) return 0;
+    char label[64],actual[PATH_MAX],local[PATH_MAX];
+    snprintf(label,sizeof(label),"/proc/%d/fd/4",atoi(origin+6));
+    ssize_t len=ng_host_call(SYS_readlinkat,AT_FDCWD,label,actual,sizeof(actual)-1,0);
+    if(len<=65 || len>=sizeof(actual)) return 0;
+    actual[len]=0;
+    const char *id=actual+len-64;
+    if(id[-1]!='/' || strspn(id,"0123456789abcdef")!=64) return 0;
+    snprintf(local,sizeof(local),"%s%s",prefix,id);
+    struct stat pinned,expected;
+    return !ng_host_call(SYS_newfstatat,AT_FDCWD,label,&pinned,0,0) &&
+        !lstat(local,&expected) && S_ISDIR(expected.st_mode) &&
+        pinned.st_dev==expected.st_dev && pinned.st_ino==expected.st_ino;
+}
 static int ng_domain_binding(pid_t tid,int op,uintptr_t src,uintptr_t dst,unsigned long flags) {
     if(!ng_nl_enabled || !ng_peer_view || geteuid() || (op!=SYS_mount && op!=SYS_umount2)) return -2;
     char name[PATH_MAX];
@@ -64,7 +86,7 @@ static int ng_domain_binding(pid_t tid,int op,uintptr_t src,uintptr_t dst,unsign
     if(flags!=MS_BIND) return -2;
     char origin[PATH_MAX];
     if(ng_string(tid,src,origin,sizeof(origin))) return -1;
-    if(!ng_domain_source(origin)) return -2;
+    if(!ng_domain_source(origin) && !ng_domain_activation(origin,name)) return -2;
     if(*at) {errno=EBUSY;return -1;}
     if(count>=64) {errno=ENOSPC;return -1;}
     if(name[0]!='/' || strstr(name,"/../") || !strncmp(name,"/proc/",6) ||

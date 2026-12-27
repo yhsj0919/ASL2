@@ -9,6 +9,7 @@
  * handles creation, inheritance and exit on its single wait loop. */
 struct ng_bridge {
     unsigned refs, nvol, nbind, npeers;
+    int writable_image;
     pid_t leader;
     unsigned shm_seq;
     struct { int key, id, fd; size_t size; } shm[16];

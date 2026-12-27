@@ -146,7 +146,8 @@ static void ng_nl_attr(struct ng_nl_buffer *out,struct nlmsghdr *h,unsigned type
     struct rtattr *attr=(void*)(out->data+out->used);
     attr->rta_type=type;attr->rta_len=RTA_LENGTH(n);
     memcpy(RTA_DATA(attr),value,n);
-    h->nlmsg_len=NLMSG_ALIGN(h->nlmsg_len)+attr->rta_len;
+    /* Include trailing alignment in the message, never in rta_len. */
+    h->nlmsg_len=NLMSG_ALIGN(h->nlmsg_len)+RTA_SPACE(n);
     out->used+=RTA_SPACE(n);
 }
 static void ng_nl_respond(struct ng_nl_port *ep,const struct nlmsghdr *in) {

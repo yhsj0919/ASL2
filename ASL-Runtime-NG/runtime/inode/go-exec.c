@@ -17,6 +17,9 @@ struct ng_go_task {
     pid_t tid;
     uid_t euid;
     gid_t egid;
+    struct {
+        unsigned ruid,suid,rgid,sgid,ngroups,groups[32];
+    } ids;
     char *image, *pending;
     int path_errno;
     int early_stop;
@@ -99,7 +102,10 @@ static int ng_job_plan(struct ng_guest_mount *view,int fs,const char *root,char 
     for(char *line=strtok_r(plan+(legacy?0:4),"\n",&save);line;line=strtok_r(NULL,"\n",&save)) {
         unsigned ip,dest,g,h;
         char name[64],tail;
-        if(!legacy && sscanf(line,"B %u %u %u%c",&ip,&g,&h,&tail)==3) {
+        if(!legacy && !strcmp(line,"W")) {
+            if(b->writable_image) return -1;
+            b->writable_image=1;
+        } else if(!legacy && sscanf(line,"B %u %u %u%c",&ip,&g,&h,&tail)==3) {
             if(b->nbind>=16 || ip>>24!=127 || g<1 || g>65535 || h<1024 || h>65535) return -1;
             unsigned i=b->nbind++;
             b->binds[i].ip=ip;b->binds[i].guest=g;b->binds[i].host=h;
@@ -119,16 +125,21 @@ static int ng_job_plan(struct ng_guest_mount *view,int fs,const char *root,char 
             }
             size_t n=strlen(target);
             if(b->nvol>=16 || n<2 || n>=128 || target[n-1]=='/' || strstr(target,"//") ||
-               strstr(target,"/.") || strncmp(volume,root,split-root) ||
-               strncmp(volume+(split-root),"/volumes/",9)) return -1;
+               strstr(target,"/.")) return -1;
             for(unsigned i=0;i<b->nvol;i++) {
                 const char *old=b->volumes[i].target;
                 size_t m=strlen(old),k=m<n?m:n;
                 if(!strncmp(old,target,k) && (m==n || old[k]=='/' || target[k]=='/')) return -1;
             }
-            const char *id=volume+(split-root)+9;
-            size_t len=strspn(id,"abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789_.-");
-            if(!len || len>255 || !isalnum((unsigned char)*id) || strcmp(id+len,"/_data")) return -1;
+            if(!strncmp(volume,"/home/",6)) {
+                const char *sub=strchr(volume+6,'/');
+                if(!sub || !sub[1] || strstr(volume,"/.") || strstr(volume,"//")) return -1;
+            } else {
+                if(strncmp(volume,root,split-root) || strncmp(volume+(split-root),"/volumes/",9)) return -1;
+                const char *id=volume+(split-root)+9;
+                size_t len=strspn(id,"abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789_.-");
+                if(!len || len>255 || !isalnum((unsigned char)*id) || strcmp(id+len,"/_data")) return -1;
+            }
             int fd=ng_dir_beneath(fs,volume);
             if(fd<0) return -1;
             strcpy(b->volumes[b->nvol].target,target);
@@ -140,7 +151,7 @@ static int ng_job_plan(struct ng_guest_mount *view,int fs,const char *root,char 
 static int ng_job_prepare(pid_t tid,const __u64 *args) {
     struct ng_go_task *t=ng_go_task_of(tid);
     if(!t || !ng_mount_enabled || !ng_peer_view || t->mounts.anchor || t->euid ||
-       !args[2] || !args[3] || args[2]>=UINT_MAX || args[3]>=UINT_MAX ||
+       args[2]>=UINT_MAX || args[3]>=UINT_MAX ||
        (args[4]>>35) || ((unsigned)args[4] &&
         ((unsigned short)args[4]<1024 || (unsigned short)(args[4]>>16)<1024))) {
         errno=EPERM;return -1;
@@ -148,6 +159,8 @@ static int ng_job_prepare(pid_t tid,const __u64 *args) {
     char root[PATH_MAX];
     if(ng_string(tid,args[1],root,sizeof(root))) return -1;
     if(root[0]!='/' || !root[1] || root[strlen(root)-1]=='/') {errno=EINVAL;return -1;}
+    const char *layer=strstr(root,"/vfs/dir/");
+    if(!layer || !layer[9] || layer[9]=='.' || strchr(layer+9,'/')) {errno=EINVAL;return -1;}
     int fs=ng_store_open(AT_FDCWD,g_ddnatv_root,O_RDONLY|O_DIRECTORY|O_NOFOLLOW|O_CLOEXEC);
     if(fs<0) return -1;
     int anchor=ng_dir_beneath(fs,root);
@@ -162,6 +175,8 @@ static int ng_job_prepare(pid_t tid,const __u64 *args) {
     t->job_root=strdup(root);
     if(!t->job_root) {ng_mount_release(&t->mounts);return ng_finish(anchor,-1);}
     t->euid=args[2]; t->egid=args[3];
+    t->ids.ruid=t->ids.suid=t->euid;
+    t->ids.rgid=t->ids.sgid=t->egid;
     t->loopback_port=args[4];
     t->published_port=args[4]>>16;
     t->outbound=(args[4]>>32)&1;
@@ -323,6 +338,8 @@ static int ng_translate_go_exec(pid_t pid,struct user_pt_regs *regs) {
         uintptr_t at=regs->sp-128;
         int prefix=0;
         for(int i=0;i<10;i++) {
+            if((i==3 || i==4) && !task->published_port &&
+               (!task->mounts.bridge || !task->mounts.bridge->nbind)) continue;
             if(i==6) {if(!*script){out[prefix++]=original[0];continue;} words[i]=program;}
             if(!words[i] || !*words[i]) continue;
             size_t len=strlen(words[i])+1;
@@ -474,6 +491,7 @@ static int ng_go_events(pid_t root,int *status,int *done,int draining) {
                     ng_go_tasks->loopback_port=t->loopback_port;
                     ng_go_tasks->published_port=t->published_port;
                     ng_go_tasks->outbound=t->outbound;
+                    ng_go_tasks->ids=t->ids;
                 }
                 if(stopped && ptrace(PTRACE_CONT,(pid_t)other,NULL,NULL)<0 && errno!=ESRCH) return -1;
             }
@@ -485,28 +503,57 @@ static int ng_go_events(pid_t root,int *status,int *done,int draining) {
          * All unrelated SIGSYS (including user signals) are delivered. */
         if(current && signal==SIGSYS) {
             siginfo_t info={0};
-            /* Already dropped the guest's real, effective and saved IDs
-             * together. A subsequent set*id may only select the same ID.
-             * Never apply a credential change to the Android process. */
+            /* Credential changes are scoped to the guest task. */
             if(current->job_root && current->mounts.rooted &&
                !ptrace(PTRACE_GETSIGINFO,tid,NULL,&info) && info.si_code==1 &&
                (info.si_syscall==SYS_setuid || info.si_syscall==SYS_setgid ||
                 info.si_syscall==SYS_setresuid || info.si_syscall==SYS_setresgid ||
                 info.si_syscall==SYS_setreuid || info.si_syscall==SYS_setregid ||
+                info.si_syscall==SYS_setfsuid || info.si_syscall==SYS_setfsgid ||
                 info.si_syscall==SYS_setgroups)) {
                 struct user_pt_regs regs;
                 struct iovec iov={&regs,sizeof(regs)};
                 if(!ptrace(PTRACE_GETREGSET,tid,(void*)NT_PRSTATUS,&iov) &&
                    iov.iov_len==sizeof(regs) && regs.regs[8]==(unsigned)info.si_syscall) {
                     int nr=info.si_syscall;
-                    unsigned id=(nr==SYS_setuid || nr==SYS_setreuid || nr==SYS_setresuid)
-                        ? current->euid : current->egid;
-                    int count=(nr==SYS_setuid || nr==SYS_setgid)?1:
-                        (nr==SYS_setreuid || nr==SYS_setregid)?2:3;
-                    int valid=nr!=SYS_setgroups;
-                    for(int i=0;i<count;i++)
-                        if((unsigned)regs.regs[i]!=id && (count==1 || (unsigned)regs.regs[i]!=UINT_MAX)) valid=0;
-                    regs.regs[0]=valid?0:-(long)EPERM;
+                    int user=nr==SYS_setuid || nr==SYS_setreuid || nr==SYS_setresuid;
+                    unsigned *r=user?&current->ids.ruid:&current->ids.rgid;
+                    unsigned *e=user?&current->euid:&current->egid;
+                    unsigned *s=user?&current->ids.suid:&current->ids.sgid;
+                    unsigned a=regs.regs[0],b=regs.regs[1],c=regs.regs[2];
+                    int privileged=current->euid==0,rc=0;
+                    /* Linux returns the previous filesystem ID even when
+                     * a requested change isn't permitted. This job pins
+                     * the filesystem identity to its effective IDs. */
+                    if(nr==SYS_setfsuid) regs.regs[0]=current->euid;
+                    else if(nr==SYS_setfsgid) regs.regs[0]=current->egid;
+                    else {
+                        if(nr==SYS_setgroups) {
+                            unsigned groups[32];
+                            if(!privileged) rc=-EPERM;
+                            else if(a>32) rc=-EINVAL;
+                            else if(a && ng_guest_copy(tid,groups,regs.regs[1],4*a,0)!=4*a) rc=-EFAULT;
+                            else {memcpy(current->ids.groups,groups,4*a);current->ids.ngroups=a;}
+                        } else if(nr==SYS_setuid || nr==SYS_setgid) {
+                            if(a==UINT_MAX) rc=-EINVAL;
+                            else if(privileged) *r=*e=*s=a;
+                            else if(a==*r || a==*s) *e=a;
+                            else rc=-EPERM;
+                        } else {
+                            int two=nr==SYS_setreuid || nr==SYS_setregid;
+                            if(two) c=UINT_MAX;
+                            if(!privileged && ((a!=UINT_MAX && a!=*r && a!=*e && (two || a!=*s)) ||
+                               (b!=UINT_MAX && b!=*r && b!=*e && b!=*s) ||
+                               (c!=UINT_MAX && c!=*r && c!=*e && c!=*s))) rc=-EPERM;
+                            else {
+                                if(two && (a!=UINT_MAX || (b!=UINT_MAX && b!=*r))) *s=b==UINT_MAX?*e:b;
+                                if(a!=UINT_MAX) *r=a;
+                                if(b!=UINT_MAX) *e=b;
+                                if(c!=UINT_MAX) *s=c;
+                            }
+                        }
+                        regs.regs[0]=rc;
+                    }
                     if(!ptrace(PTRACE_SETREGSET,tid,(void*)NT_PRSTATUS,&iov)) signal=0;
                 }
             }

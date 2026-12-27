@@ -944,7 +944,7 @@ public final class LinuxSpace {
         if (new File(root,"usr/lib64/libc.so.6").isFile()) env.put("LD_LIBRARY_PATH",base+"/usr/lib64:"+base+"/usr/lib");
         env.put("HOME", "/root");
         env.put("PWD", "/root");
-        env.put("PATH", "/usr/bin:/bin");
+        env.put("PATH", "/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin");
         env.put("LANG", guestLocale());
         env.put("TERM", "xterm-256color");
         env.put("PS1", "root:\\W# ");
