@@ -9,6 +9,11 @@ import java.nio.file.Files
 import java.nio.file.attribute.PosixFilePermissions
 
 class KdeDesktopActivity : FusionActivity() {
+    override fun onCreate(savedInstanceState: android.os.Bundle?) {
+        super.onCreate(savedInstanceState)
+        volumeControlStream = android.media.AudioManager.STREAM_MUSIC
+    }
+
     companion object {
         private val programs = listOf("startplasma-wayland", "kwin_wayland", "plasmashell", "systemsettings",
             "kwriteconfig6", "dbus-run-session", "pipewire", "wireplumber")
@@ -16,6 +21,14 @@ class KdeDesktopActivity : FusionActivity() {
         private val START = """
             set -eu
             unset WAYLAND_SOCKET DISPLAY XAUTHORITY GDK_BACKEND
+            export SHELL=/bin/bash
+            cd "${'$'}HOME"
+            # Scale only the nested output. Qt and GTK inherit it through Wayland.
+            unset QT_SCALE_FACTOR GDK_DPI_SCALE
+            mkdir -p "${'$'}XDG_RUNTIME_DIR/asl-bin"
+            printf '%s\n' '#!/bin/bash' 'exec /usr/bin/kwin_wayland_wrapper --scale "${'$'}ASL_KDE_SCALE" "${'$'}@"' > "${'$'}XDG_RUNTIME_DIR/asl-bin/kwin_wayland_wrapper"
+            chmod 700 "${'$'}XDG_RUNTIME_DIR/asl-bin/kwin_wayland_wrapper"
+            export PATH="${'$'}XDG_RUNTIME_DIR/asl-bin:${'$'}PATH"
             if [ ! -d /tmp/.X11-unix ]; then mkdir -m 1777 /tmp/.X11-unix; fi
             export LANG=zh_CN.UTF-8 LANGUAGE=zh_CN:zh LC_MESSAGES=zh_CN.UTF-8
             export XDG_SESSION_TYPE=wayland XDG_CURRENT_DESKTOP=KDE XDG_MENU_PREFIX=plasma-
@@ -32,6 +45,8 @@ class KdeDesktopActivity : FusionActivity() {
                 cat /run/ng-display/kde-data/applications/google-chrome.desktop > "${'$'}XDG_RUNTIME_DIR/kde-data/applications/google-chrome.desktop"
                 export XDG_DATA_DIRS="${'$'}XDG_RUNTIME_DIR/kde-data:${'$'}XDG_DATA_DIRS"
             fi
+            mkdir -p "${'$'}HOME/.local/share/asl-kde/konsole"
+            printf '[General]\nName=ASL\nCommand=/bin/bash --rcfile /opt/asl-kde/bashrc -i\nDirectory=%s\n' "${'$'}HOME" > "${'$'}HOME/.local/share/asl-kde/konsole/ASL.profile"
             /bin/bash /opt/asl-kde/update-launchers.sh ||
                 printf '%s\n' 'ASL: could not update Plasma panel launchers' >&2
             if [ -f /run/ng-display/kde-browser ]; then
@@ -87,7 +102,7 @@ class KdeDesktopActivity : FusionActivity() {
                     Files.copy(input, launcherUpdate, java.nio.file.StandardCopyOption.REPLACE_EXISTING)
                 }
                 Files.setPosixFilePermissions(launcherUpdate, fileMode)
-                for (asset in listOf("input.py", "input.desktop")) {
+                for (asset in listOf("input.py", "input.desktop", "bashrc")) {
                     val file = defaults.parent.resolve(asset)
                     activity.assets.open("kde/$asset").use { Files.copy(it, file, java.nio.file.StandardCopyOption.REPLACE_EXISTING) }
                     Files.setPosixFilePermissions(file, fileMode)
@@ -100,6 +115,7 @@ class KdeDesktopActivity : FusionActivity() {
                     Files.setPosixFilePermissions(settings, fileMode)
                 }
                 mapOf(
+                    "konsolerc" to "[Desktop Entry]\nDefaultProfile=ASL.profile\n",
                     "kwinrc" to "[Wayland]\nInputMethod=/opt/asl-kde/input.desktop\nVirtualKeyboardEnabled=true\nVirtualKeyboardMode=2\n",
                     "plasma-localerc" to "[Formats]\nLANG=zh_CN.UTF-8\n[Translations]\nLANGUAGE=zh_CN:zh\n",
                     "startkderc" to "[General]\nsystemdBoot[\$i]=false\n",

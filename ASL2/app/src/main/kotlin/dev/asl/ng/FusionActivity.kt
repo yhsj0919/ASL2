@@ -231,14 +231,31 @@ open class FusionActivity : WaylandActivity() {
     override fun sessionDpi() = displaySettings.dpi()
     protected open fun startsFullscreen() = intent.getBooleanExtra("startFullscreen", false)
 
+    private fun selectedGraphics(space: LinuxSpace) =
+        intent.getStringExtra("graphicsOverride")?.takeIf { it in setOf("g2", "manet", "software") }
+            ?: graphicsMode(this, space)
+
     private fun sessionEnvironment(space: LinuxSpace, session: File, requestVideo: Boolean): Map<String, String> {
         val environment = if (this is KdeDesktopActivity) mutableMapOf<String, String>().apply {
+            put("ASL_KDE_SCALE", (sessionDpi() / 96.0).coerceIn(0.5, 5.0).toString())
             x11Input?.let { put("ASL_KDE_INPUT", it.socketName) }
         } else FusionAppearance.environment(this, space, session).toMutableMap()
-        if (acceptance && (requestVideo || File(cacheDir, "qa-video-${space.id().distribution()}-${space.id().number()}").isFile)) {
-            val bridge = dev.asl.codec.VideoCodecBridge.open(this, session, space::guestPath)
-            videoBridge = bridge
-            environment.putAll(bridge.environment)
+        val graphics = selectedGraphics(space)
+        if (graphics == "software") {
+            environment["LIBGL_ALWAYS_SOFTWARE"] = "1"
+            environment["GALLIUM_DRIVER"] = "llvmpipe"
+            environment["MESA_LOADER_DRIVER_OVERRIDE"] = "swrast"
+            environment["VK_DRIVER_FILES"] = "/usr/share/vulkan/icd.d/lvp_icd.json"
+        }
+        if (requestVideo || graphics != "software") {
+            try {
+                val bridge = dev.asl.codec.VideoCodecBridge.open(this, session, space::guestPath)
+                videoBridge = bridge
+                environment.putAll(bridge.environment)
+            } catch (failure: IOException) {
+                if (requestVideo) throw failure
+                Log.w("NGFusion", "硬解设备不可用，保留应用默认解码", failure)
+            }
         }
         audioSpace = space
         val audio = SpaceAudio(this, space, audioVisible)
@@ -247,6 +264,7 @@ open class FusionActivity : WaylandActivity() {
         try {
             if (stopped) throw IOException("窗口已结束")
             val server = audio.start()
+            audio.tcti?.let { environment["TPM2TOOLS_TCTI"] = it }
             pulseServer = server
             environment["PULSE_SERVER"] = server
         } catch (error: IOException) {
@@ -889,7 +907,7 @@ open class FusionActivity : WaylandActivity() {
                         else LinuxSpace.distribution(this, distro)
                     val runtime = if (acceptance && intent.getBooleanExtra("qaUseSpaceDriver", false))
                         Fusion(space, dev.asl.ng.runtime.ComponentVersions.DriverPolicy.SPACE_SELECTION)
-                    else Fusion(space, SpaceInitialization.driverPolicy)
+                    else Fusion(space, SpaceInitialization.driverPolicy, selectedGraphics(space) == "manet")
                     val token = if (this is KdeDesktopActivity && acceptance) KdeBrowser.prepare(space, dir) else null
                     runtime.start(command, dir, acceptance, x11, inputSocket, sessionDpi(),
                         intent.getLongExtra("accountUid", -1)) {
@@ -967,7 +985,20 @@ open class FusionActivity : WaylandActivity() {
         }
     }
 
+    internal var menuPoint = androidx.compose.ui.unit.IntOffset.Zero
+        private set
+
+    override fun dispatchTouchEvent(event: MotionEvent): Boolean {
+        if (event.actionMasked == MotionEvent.ACTION_DOWN)
+            menuPoint = androidx.compose.ui.unit.IntOffset(event.x.toInt(), event.y.toInt())
+        return super.dispatchTouchEvent(event)
+    }
+
     override fun dispatchKeyEvent(key: KeyEvent): Boolean {
+        if (this is KdeDesktopActivity && when (key.keyCode) {
+                KeyEvent.KEYCODE_VOLUME_UP, KeyEvent.KEYCODE_VOLUME_DOWN, KeyEvent.KEYCODE_VOLUME_MUTE -> true
+                else -> false
+            }) return super.dispatchKeyEvent(key)
         if (key.keyCode == KeyEvent.KEYCODE_BACK) return super.dispatchKeyEvent(key)
         if (key.keyCode == KeyEvent.KEYCODE_MENU && key.action == KeyEvent.ACTION_UP) {
             showOperations()

@@ -45,16 +45,27 @@ internal object KdeInstallation {
             val installed = info.listFiles().orEmpty().mapNotNull { file ->
                 val name = file.name.removeSuffix(".md5sums")
                 if (!file.name.endsWith(".md5sums") ||
-                    !name.matches(Regex("(plasma|libkf6|libplasma|kde|dolphin|kate|kscreen|kio|milou|konsole|ark|systemsettings|xdg-desktop-portal-kde|kirigami|polkit-kde)[a-z0-9+.-]*"))) return@mapNotNull null
+                    !name.matches(Regex("(plasma|libkf6|libplasma|kde|dolphin|kate|kscreen|kio|milou|konsole|ark|systemsettings|xdg-desktop-portal-kde|kirigami|polkit-kde|kwin|kcm|ksystem|kactivity|powerdevil|breeze|bluedevil|kinfocenter|libkscreen|kglobalaccel|kconfig|khotkeys|kdecoration)[a-z0-9+.-]*(?::arm64)?"))) return@mapNotNull null
                 val missing = file.useLines { lines -> lines.any { row ->
                     val path = row.substringAfter("  ", "")
                     path.startsWith("usr/share/locale/zh_CN/LC_MESSAGES/") &&
-                        path.endsWith(".mo") && !space.guestPath("/$path").isFile
+                        (path.endsWith(".mo") || path.endsWith(".qm")) && !space.guestPath("/$path").isFile
                 } }
                 name.takeIf { missing }
             }
             install(listOf("kf6-breeze-icon-theme", "qt6-translations-l10n"))
-            if (installed.isNotEmpty()) install(listOf("--reinstall") + installed)
+            // Never replace pinned KWin binaries with the distro build.
+            val pinned = bundled.values.flatten().toSet()
+            val missing = installed.map { it.substringBefore(':') }.distinct()
+            val staged = bundled.filterValues { packages -> packages.any { it in missing } }
+                .flatMap { (group, expected) -> stage(context, space, group, expected) }
+            try {
+                val packages = missing.filterNot { it in pinned } +
+                    staged.filter { it.substringAfterLast('/').substringBefore('_') in missing }
+                if (packages.isNotEmpty()) install(listOf("--reinstall") + packages)
+            } finally {
+                staged.forEach { space.guestPath(it).delete() }
+            }
             clean()
         }
     }

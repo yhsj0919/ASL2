@@ -26,12 +26,18 @@ public final class Fusion {
     private final LinuxSpace space;
     private final File root;
     private final ComponentVersions.DriverPolicy driverPolicy;
+    private final boolean manet;
 
     public Fusion(LinuxSpace space) {
         this(space, ComponentVersions.DriverPolicy.FOLLOW_BUNDLED);
     }
 
     public Fusion(LinuxSpace space, ComponentVersions.DriverPolicy driverPolicy) {
+        this(space, driverPolicy, false);
+    }
+
+    public Fusion(LinuxSpace space, ComponentVersions.DriverPolicy driverPolicy, boolean manet) {
+        this.manet = manet;
         this.space = space;
         this.driverPolicy = driverPolicy;
         root = space.guestRoot();
@@ -512,6 +518,19 @@ public final class Fusion {
                     vulkan = VK_MANIFEST;
                 }
             }
+        }
+        if (manet) {
+            File library = new File(space.context().getApplicationInfo().nativeLibraryDir, "libvulkan_manet.so");
+            if (!library.isFile()) throw new IOException("Manet 驱动未安装");
+            String targetLib = GUEST_GRAPHICS + "/lib/libvulkan_manet.so";
+            binds += "|" + library + ":" + targetLib;
+            var icd = new org.json.JSONObject().put("api_version", "1.4.363").put("library_path", targetLib);
+            if (resources.manifest == null) {
+                resources.manifest = Files.createTempFile(session.toPath(), "manet-", ".json");
+                vulkan = GUEST_DISPLAY + "/" + resources.manifest.getFileName();
+            }
+            Files.writeString(resources.manifest, new org.json.JSONObject()
+                    .put("file_format_version", "1.0.0").put("ICD", icd).toString());
         }
         env.put("DDNATV_BINDS", space.withHostDiscovery(binds));
         env.put("VK_DRIVER_FILES", vulkan);

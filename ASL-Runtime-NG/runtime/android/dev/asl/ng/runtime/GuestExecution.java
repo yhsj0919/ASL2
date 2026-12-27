@@ -56,6 +56,7 @@ public final class GuestExecution {
             new Thread(outcome, "ng-command-reaper").start();
         }
 
+        public boolean isAlive() { return process.isAlive(); }
         public InputStream output() { return process.getInputStream(); }
         public OutputStream input() { return process.getOutputStream(); }
 

@@ -151,8 +151,18 @@ class MainActivity : ComponentActivity() {
         runOnUiThread { preparing = false; showHome(success) }
     }
 
+    internal var menuPoint = androidx.compose.ui.unit.IntOffset.Zero
+        private set
+
+    override fun dispatchTouchEvent(event: android.view.MotionEvent): Boolean {
+        if (event.actionMasked == android.view.MotionEvent.ACTION_DOWN) {
+            menuPoint = androidx.compose.ui.unit.IntOffset(event.x.toInt(), event.y.toInt())
+        }
+        return super.dispatchTouchEvent(event)
+    }
+
     private fun choose(title: String, actions: List<HomeAction>, message: String? = null) {
-        dialog.value = SpaceDialog(title, message, actions)
+        dialog.value = SpaceDialog(title, message, actions, anchor = if (message != null && title == "安装 KDE 桌面") null else menuPoint)
     }
 
     private fun action(title: String, enabled: Boolean = true, run: () -> Unit) =
@@ -234,7 +244,6 @@ class MainActivity : ComponentActivity() {
             })
         }.orEmpty()
         val graphicsSettings = buildList {
-            add(action("窗口分辨率与 DPI") { dialog.value = FusionDisplay.settings(this@MainActivity) { dialog.value = it } })
             add(action("XWayland 维护") { showXWaylandMaintenance() })
         }
         val deviceSettings = space?.let { target ->
@@ -243,10 +252,9 @@ class MainActivity : ComponentActivity() {
                     .putExtra("distribution", target.id().distribution()))
             }
             listOf(
-            action("设备清单") { showDevices(target) },
-            action("安卓宿主发现") { showHostDiscovery(target) },
-            action("麦克风") { openDevice(MicrophoneActivity::class.java) },
-            action("加速度计") { openDevice(AccelerometerActivity::class.java) },
+            action("测试音频输出") { showAudioOutput(target) },
+            action("麦克风录放终端") { openDevice(MicrophoneActivity::class.java) },
+            action("加速度计终端") { openDevice(AccelerometerActivity::class.java) },
         ) }.orEmpty()
         val images = listOf(action("Ubuntu 26.04 ARM64") {
             setupAccount("Ubuntu 26.04") { name, password -> initializeSpace(username = name, password = password) }
@@ -278,10 +286,15 @@ class MainActivity : ComponentActivity() {
             apps, images, backup, restore,
             listOf(
                 HomeGroup("设备互通", deviceSettings),
-                HomeGroup("图形与窗口", graphicsSettings),
+                HomeGroup("开发调试", space?.let { target -> listOf(
+                    action("设备清单") { showDevices(target) },
+                    action("查看宿主信息") { showHostDiscovery(target) },
+                ) }.orEmpty()),
+                HomeGroup("图形渲染", graphicsSettings),
                 HomeGroup("空间用户", space?.let(::userActions).orEmpty()),
                 HomeGroup("基础环境", workspaceSettings),
                 HomeGroup("备份与恢复", backup),
+                HomeGroup("设备测试", deviceSettings),
             ),
             { app -> openFusionApp(number, app) },
             { app -> chooseFusionWindow(number, app) },
@@ -406,7 +419,9 @@ class MainActivity : ComponentActivity() {
     private fun launchFusionApp(number: Int, app: Fusion.App, target: Class<out FusionActivity>, uid: Long,
                                 restartTask: Boolean) {
         status.text = ""
+        val space = LinuxSpace(this, number)
         val request = Intent(this, target).putExtra("space", number)
+            .putExtra("graphicsOverride", devicePrefs(space).getString("graphics.${app.id()}", "default"))
             .putExtra("title", app.title()).putExtra("x11", app.x11())
             .putExtra("args", app.args().toTypedArray())
             .putExtra("startFullscreen", true)
@@ -446,21 +461,15 @@ class MainActivity : ComponentActivity() {
                         manage("已重命名") { space.rename(name) }
                     })
             })
-            if (ubuntu) add(action("备份当前空间") { requireStopped { backupSpace(space, number) } })
-            sessions.find(id)?.let { entry ->
-                add(action("结束终端会话", sessions.state(id) == SpaceSessions.State.ACTIVE) {
-                    if (sessions.requestStop(id, entry)) {
-                        entry.onExit = { if (!isDestroyed && attached == null && !preparing) showHome("已结束 $title 终端") }
-                        entry.terminal.close()
-                        showHome()
-                    }
-                })
-            }
-            add(action("删除空间") {
+            add(action("备份", ubuntu) { requireStopped { backupSpace(space, number) } })
+            add(action("删除") {
                 requireStopped {
                     dialog.value = SpaceDialog("删除「$title」？", "该空间内的用户、软件和文件将被删除。已有备份、其他空间和共享组件将保留。",
                         listOf(action("删除") { requireStopped { manage("已删除 $title") {
+                            SoftwareTpm.configure(this@MainActivity, space, false)
                             space.delete()
+                            devicePrefs(space).edit().clear().apply()
+                            java.io.File(noBackupFilesDir, "renderer-${id.distribution()}-${id.number()}").delete()
                             val preferences = getPreferences(MODE_PRIVATE)
                             if (ubuntu && preferences.getInt("pendingInitialization", -1) == number)
                                 preferences.edit().remove("pendingInitialization").apply()
@@ -470,7 +479,7 @@ class MainActivity : ComponentActivity() {
                 }
             })
         }
-        choose(title, choices, (alternateImages[id.distribution()] ?: "Ubuntu 26.04") + "  ·  ARM64")
+        choose(title, choices)
     }
 
     private fun backupSpace(space: LinuxSpace, number: Int) {
@@ -498,6 +507,29 @@ class MainActivity : ComponentActivity() {
         }
     }
 
+    private fun showAudioOutput(space: LinuxSpace) {
+        val sample = "/usr/share/sounds/freedesktop/stereo/audio-test-signal.oga"
+        val available = space.guestPath("/usr/bin/paplay").canExecute() && space.guestPath(sample).isFile
+        dialog.value = SpaceDialog(
+            "Linux 音频输出",
+            if (available) "使用 Android 当前的扬声器或音频设备播放。可在这里测试当前空间的输出。"
+            else "当前空间缺少 PulseAudio 播放工具或测试音，暂时无法播放测试音。",
+            actions = listOf(action("播放测试音", available) {
+                dialog.value = null
+                manage("测试音已送到安卓音频输出") {
+                    SpaceAudio(this, space, true).use { audio ->
+                        val server = audio.start()
+                        space.startCommand(listOf("/usr/bin/paplay", sample), mapOf("PULSE_SERVER" to server)).use { command ->
+                            val diagnostics = command.output().bufferedReader().readText().trim()
+                            if (!command.await().succeeded())
+                                throw java.io.IOException(diagnostics.ifEmpty { "Linux 音频播放失败" })
+                        }
+                    }
+                }
+            }),
+        )
+    }
+
     private fun showDevices(space: LinuxSpace) {
         val rows = SpaceDevices.get(this).discover(space).map { device ->
             val label = if (device.kind() == SpaceDevices.Kind.MICROPHONE) "麦克风" else "加速度计"
@@ -519,14 +551,7 @@ class MainActivity : ComponentActivity() {
             "${it.manufacturer()} ${it.model()}\nAndroid ${it.androidVersion()} · SDK ${it.sdk()}\n" +
                 if (it.usbHost()) "支持 USB Host" else "无 USB Host"
         }.orElse("未授权。授权后，本空间可以查询 Android 宿主的型号和系统版本。")
-        choose("宿主发现授权", listOf(action(if (host.isPresent) "撤销授权" else "允许查询") {
-            try {
-                space.setHostDiscoveryAuthorized(host.isEmpty)
-                showHostDiscovery(space)
-            } catch (error: IOException) {
-                status.text = "无法更新宿主发现授权 · ${error.message}"
-            }
-        }), message)
+        dialog.value = SpaceDialog("安卓宿主信息", message, dismissLabel = "关闭")
     }
 
     private fun showAccounts(space: LinuxSpace, message: String? = null, afterSelection: (() -> Unit)? = null) {
@@ -674,7 +699,10 @@ class MainActivity : ComponentActivity() {
         begin("正在打开 $label 终端…") {
             val launch = try {
                 space.prepare()
-                GuestExecution.prepare(this, SpaceAccounts(space).launch())
+                val base = SpaceAccounts(space).launch()
+                val tcti = SoftwareTpm.environment(this, space)
+                GuestExecution.prepare(this, if (tcti == null) base else LinuxSpace.Launch(
+                    base.executable(), base.cwd(), base.arguments(), base.environment() + "TPM2TOOLS_TCTI=$tcti"))
             } catch (error: Exception) {
                 Log.e("NGGuest", "$id START_FAILED", error)
                 throw IOException("终端启动失败 · ${error.message}", error)
@@ -722,7 +750,7 @@ class MainActivity : ComponentActivity() {
         }
         fun switchSpace() {
             WindowMenu.show(this, SpaceDialog("切换空间", actions = currentCards.map { item ->
-                HomeAction(item.title + if (item.id == entry.space) " · 当前空间" else " · ${item.system}",
+                HomeAction(item.title + if (item.id == entry.space) " · 当前空间" else if (item.title == item.system) "" else " · ${item.system}",
                     Runnable {
                         if (item.id != entry.space && attached === entry) {
                             returnFromTerminal()

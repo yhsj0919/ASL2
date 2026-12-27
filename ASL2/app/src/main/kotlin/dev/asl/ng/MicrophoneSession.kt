@@ -32,7 +32,38 @@ internal class MicrophoneSession(context: Context, private val space: LinuxSpace
     private var stoppedFrames = 0L
     private var capture: Capture? = null
 
-    fun start(): String = endpoint.start(context, directory, ::demand)
+    private val prefs = context.devicePrefs(space)
+    private var server: String? = null
+
+    @Synchronized
+    fun start(): String {
+        val address = endpoint.start(context, directory, ::demand)
+        if (server == null && !prefs.getBoolean("output", true)) mute(address, true)
+        server = address
+        return address
+    }
+
+    @Synchronized
+    fun output(enabled: Boolean) {
+        mute(server ?: throw IOException("音频尚未启动"), !enabled)
+        prefs.edit().putBoolean("output", enabled).apply()
+    }
+
+    private fun mute(address: String, muted: Boolean) {
+        val args = listOf("/usr/bin/pactl", "set-sink-mute", "ASL", if (muted) "1" else "0")
+        space.startCommand(args, mapOf("PULSE_SERVER" to address)).use { command ->
+            val error = command.output().bufferedReader().readText().trim()
+            if (!command.await().succeeded()) throw IOException(error.ifEmpty { "无法切换音频输出" })
+        }
+    }
+
+    @Synchronized
+    fun refreshPreference() {
+        if (!prefs.getBoolean("mic", false)) revoke()
+        else if (visible && !authorized) {
+            try { authorize() } catch (error: Exception) { Log.w("NGMic", "麦克风授权失败", error) }
+        }
+    }
 
     fun captureDescriptors(): Int {
         val descriptors = File("/proc/self/fd").listFiles() ?: throw IOException("无法读取音频服务 FD")
@@ -49,8 +80,9 @@ internal class MicrophoneSession(context: Context, private val space: LinuxSpace
 
     @Synchronized
     fun visible(value: Boolean) {
+        val resumed = value && !visible
         visible = value
-        if (!value) revoke()
+        if (!value) revoke() else if (resumed) refreshPreference()
     }
 
     @Synchronized

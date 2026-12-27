@@ -718,6 +718,9 @@ public final class LinuxSpace {
     }
 
     String withHostDiscovery(String bindings) {
+        if (android.os.Build.VERSION.SDK_INT >= 30 && android.os.Environment.isExternalStorageManager()) {
+            bindings += "|" + android.os.Environment.getExternalStorageDirectory().getAbsolutePath() + ":/mnt/android";
+        }
         return bindings + "|" + hostDiscoveryReport() + ":/run/asl-devices.json";
     }
 
@@ -884,6 +887,12 @@ public final class LinuxSpace {
         File target = guestPath(command.get(0));
         if (!target.canExecute()) throw new IOException("找不到可执行文件 " + command.get(0));
         var arguments = new ArrayList<>(List.of(guest.arguments()).subList(0, 6));
+        if (additions.containsKey("PULSE_SERVER")) {
+            for (String directory : List.of("/usr/lib/aarch64-linux-gnu/pulseaudio", "/usr/lib64/pulseaudio")) {
+                File libraries = guestPath(directory);
+                if (libraries.isDirectory()) arguments.set(4, arguments.get(4) + ":" + libraries.getPath());
+            }
+        }
         arguments.add(command.get(0));
         arguments.add(target.getPath());
         arguments.addAll(command.subList(1, command.size()));
@@ -897,6 +906,7 @@ public final class LinuxSpace {
         additions.forEach(environment::putIfAbsent);
         environment.put("DDNATV_REAL_EXE", target.getPath());
         environment.put("DDNATV_BINDS", withHostDiscovery("/proc:/proc|/dev:/dev|/sys:/sys"));
+        mapAudioEndpoint(environment);
         environment.put("LD_PRELOAD", prepareHook(isolation == GuestExecution.Isolation.SCOPED_CHILDREN).getPath());
         return GuestExecution.start(context, process, null, isolation);
     }
@@ -942,6 +952,7 @@ public final class LinuxSpace {
         env.put("LD_PRELOAD", objectHook().getPath() + ":" + terminalCompat.getPath());
         env.put("DDNATV_BINDS", withHostDiscovery("/dev/pts:/dev/pts|/dev/tty:/dev/tty|/proc:/proc"));
         if (new File(root,"usr/lib64/libc.so.6").isFile()) env.put("LD_LIBRARY_PATH",base+"/usr/lib64:"+base+"/usr/lib");
+        env.put("SHELL", "/bin/bash");
         env.put("HOME", "/root");
         env.put("PWD", "/root");
         env.put("PATH", "/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin");

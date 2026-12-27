@@ -1,6 +1,13 @@
 package dev.asl.ng
 
-import android.app.Activity
+import androidx.compose.runtime.*
+import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.platform.LocalConfiguration
+import androidx.compose.ui.Modifier
+import androidx.compose.foundation.layout.fillMaxWidth
+import top.yukonga.miuix.kmp.basic.Card
+import top.yukonga.miuix.kmp.extra.SuperDropdown
+import top.yukonga.miuix.kmp.extra.SuperSwitch
 import android.content.Context
 import android.util.AtomicFile
 import android.view.SurfaceView
@@ -46,42 +53,46 @@ internal class FusionDisplay(private val edge: Int, private val nativeEdge: Int,
             return FusionDisplay(edge, nativeEdge, dpi)
         }
 
-        fun settings(context: Activity, show: (SpaceDialog) -> Unit): SpaceDialog {
-            val selectScale = HomeAction("Linux 界面缩放", Runnable {
-                val current = read(context)
-                val selected = readValue(context, SCALE).takeIf { it in scales } ?: 0
-                val automatic = (100f * automaticDpi(context, current.edge, current.nativeEdge) / BASE_DPI).roundToInt()
-                show(SpaceDialog("Linux 界面缩放", actions = scales.map { value ->
-                    option(if (value == 0) "自动 · $automatic%" else "$value%", selected == value) {
-                        save(context) { writeValue(context, SCALE, value) }
-                    }
-                }))
-            })
-            val selectResolution = HomeAction("渲染分辨率", Runnable {
-                val bounds = context.getSystemService(WindowManager::class.java)!!.maximumWindowMetrics.bounds
-                val current = read(context)
-                show(SpaceDialog("渲染分辨率", actions = edges(current.nativeEdge).map { target ->
-                    val scale = target.toFloat() / current.nativeEdge
-                    val label = "${(bounds.width() * scale).roundToInt()} × ${(bounds.height() * scale).roundToInt()}" +
-                        if (target == current.nativeEdge) " · 原生（推荐）" else " · ${(scale * 100).roundToInt()}%"
-                    option(label, current.edge == target) {
-                        save(context) { writeValue(context, RESOLUTION, if (target == current.nativeEdge) 0 else target) }
-                    }
-                }))
-            })
-            val closeButton = HomeAction("自动补充关闭按钮", Runnable {
-                val enabled = FusionChrome.closeEnabled(context)
-                show(SpaceDialog("自动补充关闭按钮", actions = listOf(true, false).map { value ->
-                    option(if (value) "开启" else "关闭", enabled == value) {
-                        save(context, notify = false) { FusionChrome.setCloseEnabled(context, value) }
-                    }
-                }))
-            })
-            return SpaceDialog("显示设置", actions = listOf(selectScale, selectResolution, closeButton))
+        @Composable
+        fun WindowSettings(context: android.app.Activity) {
+            val bounds = remember(LocalConfiguration.current) {
+                context.getSystemService(WindowManager::class.java)!!.maximumWindowMetrics.bounds
+            }
+            val native = maxOf(bounds.width(), bounds.height())
+            val choices = edges(native)
+            var edge by remember(native) { mutableIntStateOf(read(context).edge) }
+            var percent by remember { mutableIntStateOf(readValue(context, SCALE)) }
+            var close by remember { mutableStateOf(FusionChrome.closeEnabled(context)) }
+            val automatic = (100f * automaticDpi(context, edge, native) / BASE_DPI).roundToInt()
+            Card(Modifier.fillMaxWidth()) {
+                SuperSwitch(title = "自动补充关闭按钮", summary = "应用把窗口装饰交给系统时，在右上角显示关闭按钮。",
+                    checked = close, onCheckedChange = {
+                        FusionChrome.setCloseEnabled(context, it)
+                        close = FusionChrome.closeEnabled(context)
+                    })
+            }
+            Card(Modifier.fillMaxWidth()) {
+                SuperDropdown(title = "Linux 界面缩放", summary = "自动跟随渲染分辨率，手动保持所选比例",
+                    items = scales.map { if (it == 0) "自动 · $automatic%" else "$it%" },
+                    selectedIndex = scales.indexOf(percent).coerceAtLeast(0), showValue = true,
+                    onSelectedIndexChange = { i -> save(context) {
+                        writeValue(context, SCALE, scales[i])
+                        percent = scales[i]
+                    } })
+            }
+            Card(Modifier.fillMaxWidth()) {
+                SuperDropdown(title = "渲染分辨率", summary = "保持窗口宽高比，降低分辨率会降低画面清晰度",
+                    items = choices.map {
+                        val ratio = it.toFloat() / native
+                        val label = if (it == native) "原生（推荐）" else "${(100 * ratio).roundToInt()}%"
+                        "${(bounds.width() * ratio).roundToInt()} × ${(bounds.height() * ratio).roundToInt()} · $label"
+                    }, selectedIndex = choices.indexOf(edge), showValue = true,
+                    onSelectedIndexChange = { i -> save(context) {
+                        writeValue(context, RESOLUTION, if (choices[i] == native) 0 else choices[i])
+                        edge = choices[i]
+                    } })
+            }
         }
-
-        private fun option(label: String, selected: Boolean, change: () -> Unit) =
-            HomeAction(if (selected) "$label · 已选" else label, Runnable(change))
 
         private fun automaticDpi(context: Context, edge: Int, nativeEdge: Int): Int {
             val nativeDpi = (context.resources.displayMetrics.densityDpi * BASE_DPI + 80) / 160

@@ -24,6 +24,8 @@ internal class SpaceAudio(context: Context, space: LinuxSpace, visible: Boolean)
     }
 
     private val context = context.applicationContext
+    var tcti: String? = null
+        private set
     private val id = space.id()
     private val uri = Uri.parse("content://${context.packageName}.space-audio")
     private val token = Binder()
@@ -36,6 +38,7 @@ internal class SpaceAudio(context: Context, space: LinuxSpace, visible: Boolean)
         if (closed) throw IOException("音频会话已关闭")
         try {
             val result = call("attach")
+            tcti = result.getString("tcti")
             attached = true
             if (closed) throw IOException("音频会话已关闭")
             call("visible")
@@ -56,6 +59,7 @@ internal class SpaceAudio(context: Context, space: LinuxSpace, visible: Boolean)
         }
     }
 
+    fun output(enabled: Boolean) { call("output", if (enabled) 1 else 0) }
     @Throws(IOException::class) fun authorize() { call("authorize") }
     @Throws(IOException::class) fun revoke() { call("revoke") }
     @Throws(IOException::class) fun selectInput(id: Int) { call("input", id) }

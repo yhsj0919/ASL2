@@ -6,6 +6,7 @@ import android.graphics.drawable.ColorDrawable
 import android.view.WindowManager
 import androidx.activity.ComponentDialog
 import androidx.compose.foundation.border
+import androidx.compose.ui.draw.shadow
 import androidx.compose.foundation.text.KeyboardOptions
 import androidx.compose.ui.text.input.KeyboardType
 import androidx.compose.ui.text.input.PasswordVisualTransformation
@@ -39,6 +40,7 @@ internal data class SpaceDialog(
     val input: Input? = null,
     val account: ((String, String) -> Unit)? = null,
     val dismissLabel: String = "返回",
+    val anchor: androidx.compose.ui.unit.IntOffset? = null,
 ) {
     data class Input(val hint: String, val value: String, val confirm: String, val submit: (String) -> Unit)
 }
@@ -53,6 +55,22 @@ internal object WindowMenu {
 
     fun show(activity: Activity, model: SpaceDialog) {
         if (activity.isFinishing || activity.isDestroyed) return
+        if (model.message == null && model.input == null && model.account == null && model.actions.isNotEmpty()) {
+            val anchor = when (activity) {
+                is MainActivity -> activity.menuPoint
+                is FusionActivity -> activity.menuPoint
+                else -> androidx.compose.ui.unit.IntOffset.Zero
+            }
+            val root = activity.findViewById<android.view.ViewGroup>(android.R.id.content)
+            val host = ComposeView(activity)
+            host.setContent {
+                MiuixTheme(if (isSystemInDarkTheme()) darkColorScheme() else lightColorScheme()) {
+                    SpaceDialog(model.copy(anchor = anchor)) { root.removeView(host) }
+                }
+            }
+            root.addView(host, 1, 1)
+            return
+        }
         val menu = ComponentDialog(activity)
         menu.setContentView(ComposeView(menu.context).apply {
             setContent {
@@ -70,6 +88,31 @@ internal object WindowMenu {
 
 @Composable
 internal fun SpaceDialog(model: SpaceDialog, dismiss: () -> Unit) {
+    val point = model.anchor
+    if (point != null && model.actions.isNotEmpty()) {
+        val position = object : androidx.compose.ui.window.PopupPositionProvider {
+            override fun calculatePosition(anchorBounds: androidx.compose.ui.unit.IntRect,
+                windowSize: androidx.compose.ui.unit.IntSize, layoutDirection: androidx.compose.ui.unit.LayoutDirection,
+                popupContentSize: androidx.compose.ui.unit.IntSize) = androidx.compose.ui.unit.IntOffset(
+                    point.x.coerceIn(0, (windowSize.width - popupContentSize.width).coerceAtLeast(0)),
+                    point.y.coerceIn(0, (windowSize.height - popupContentSize.height).coerceAtLeast(0)))
+        }
+        androidx.compose.ui.window.Popup(popupPositionProvider = position, onDismissRequest = dismiss,
+            properties = androidx.compose.ui.window.PopupProperties(focusable = true)) {
+            Card(Modifier.padding(12.dp).width(208.dp).shadow(10.dp, RoundedCornerShape(16.dp))) {
+                Column(Modifier.heightIn(max = 360.dp).verticalScroll(rememberScrollState())) {
+                    model.message?.let { Text(it, Modifier.padding(16.dp), style = MiuixTheme.textStyles.body2) }
+                    model.actions.forEach { action ->
+                        AssociationRow(action.title, enabled = action.enabled) {
+                            dismiss()
+                            action.callback.run()
+                        }
+                    }
+                }
+            }
+        }
+        return
+    }
     Dialog(onDismissRequest = dismiss) {
         SpaceDialogContent(model, dismiss)
     }
@@ -86,7 +129,8 @@ internal fun SpaceDialogContent(model: SpaceDialog, dismiss: () -> Unit) {
                         Modifier.heightIn(max = 360.dp).verticalScroll(rememberScrollState()),
                         verticalArrangement = Arrangement.spacedBy(6.dp),
                     ) {
-                        model.actions.forEach { action ->
+                        model.message?.let { Text(it, Modifier.padding(16.dp), style = MiuixTheme.textStyles.body2) }
+                    model.actions.forEach { action ->
                             Button(
                                 onClick = { dismiss(); action.callback.run() },
                                 enabled = action.enabled,

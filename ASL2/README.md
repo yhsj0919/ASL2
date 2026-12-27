@@ -2,6 +2,17 @@
 
 首页使用 Kotlin、Miuix Compose，包含看板、终端、应用和 Docker。设置单独进入。普通入口跟随选中的 Linux 空间，后台服务的归属保持不变。见[多空间规则](../ASL-Runtime-NG/docs/ASL首页和多空间交互.md)及[Docker 组件安装和复验](../ASL-Components/docker/README.md)。
 
+## 设置与桌面验收
+
+- 独立包已点验空间三项菜单、切换空间、备份与恢复、Mousepad 长按菜单、界面缩放、分辨率和按应用渲染下拉。主页使用 Miuix Scaffold 承载下拉菜单。输入和破坏性确认继续使用对话框。传感器清单真机枚举 71 项。
+
+- 玄戒 M367FC，独立包 Ubuntu 51。KDE 用 paplay 播放测试音，音量减、静音、取消静音、音量加使安卓媒体音量从 41 变为 31、0、31、41。pactl 采样左右声道均为 100%，未静音。
+- 授予独立包所有文件访问后，普通用户终端从 /mnt/android/Download 读出安卓写入的 android726，追加 linux726 后由安卓读回。已删除测试文件并撤权。此授权由安卓按应用管理，所有空间共享。
+- 设备互通中的麦克风和传感器按空间保存，切到后台时释放采集。传感器清单由安卓提供，客体采样目前只接加速度计终端。软件 TPM 由 Ubuntu 按需安装，已看到 swtpm 和两个 Unix 套接字，尚需完整命令回归。
+- 图形后端默认 G2。Manet ICD 使用本地 NG 归档中 ASL/app/src/main/assets/runtime/gpu/libvulkan_manet.so，构建时校验 9637f430 开头的 SHA-256。实际检查 KWin 映射包含 libvulkan_manet.so 和共享 Mesa。视频解码桥自动尝试启用。未复测本轮视频播放。
+- KDE 修复重装缺失的翻译包，固定版 kwin-data 取自内置包。Ubuntu 51 已补齐窗口装饰和窗口规则的中文目录。Konsole 已验普通用户、家目录、提示符。玄戒嵌套 KWin 收到 --scale 2.5 时 kscreen-doctor 仍报告 1，不得叠加 Qt 全局倍率。
+- 核对旧版后仍有差距。通知、托盘、摄像头、USB 外设、默认应用、Java 编辑区兼容、沙箱配置、软件源管理和更新检查尚未完整迁移。Debian 和 Fedora 尚不能使用 Ubuntu 的备份格式。
+
 ## 组件与发布
 
 正式环境只装已通过验收的最新驱动和 NG。先按[构建说明](../ASL-Runtime-NG/runtime/inode/默认后端验收.md)将两种 ABI 放入 `ASL-Runtime-NG/runtime/inode/jniLibs/arm64-v8a`。G2 组件由 `stage_components.py` 校验并放入 `.stage/assets/asl-components`。仅使用已经验收的归档。候选通过独立包真机回归后，更新 `app/build.gradle` 的组件摘要。Release 构建执行 `verifyReleaseComponents`。镜像、离线构建材料和 APK 保存在本机，不随源码提交。

@@ -2,6 +2,7 @@
     <uses-permission android:name="android.permission.INTERNET" />
     <uses-permission android:name="android.permission.ACCESS_NETWORK_STATE" />
     <uses-permission android:name="android.permission.RECORD_AUDIO" />
+    <uses-permission android:name="android.permission.MANAGE_EXTERNAL_STORAGE" />
     <application android:label="ASL NG Phase 1" android:theme="@android:style/Theme.Material.NoActionBar"
         android:allowBackup="false">
         <provider android:name=".SpaceAudioProvider" android:authorities="${applicationId}.space-audio"

@@ -6,6 +6,10 @@ import android.view.MotionEvent
 import android.view.View
 import android.view.ViewConfiguration
 import androidx.compose.runtime.*
+import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.fillMaxWidth
+import androidx.compose.ui.Modifier
+import top.yukonga.miuix.kmp.basic.Card
 import androidx.compose.ui.platform.LocalContext
 import java.io.File
 
@@ -35,11 +39,20 @@ internal enum class TouchMode(val label: String, val description: String) {
 @Composable
 internal fun TouchModeSetting() {
     val context = LocalContext.current
-    var mode by remember { mutableStateOf(TouchMode.read(context)) }
-    Section("触屏操作", TouchMode.entries.map { option ->
-        HomeAction(option.label + (if (mode == option) "  ·  已选" else "") + "\n" + option.description,
-            Runnable { TouchMode.save(context, option); mode = option })
-    })
+    var active by remember { mutableStateOf(TouchMode.read(context)) }
+    Card(Modifier.fillMaxWidth()) {
+        Column {
+            for (mode in TouchMode.entries) AssociationRow(
+                title = mode.label,
+                subtitle = mode.description,
+                detail = if (mode == active) "已选" else "",
+                selected = mode == active,
+            ) {
+                TouchMode.save(context, mode)
+                active = mode
+            }
+        }
+    }
 }
 
 internal class FusionTouch(private val view: View,

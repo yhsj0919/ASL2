@@ -1,0 +1,5 @@
+if [ -r "$HOME/.bashrc" ]; then . "$HOME/.bashrc"; fi
+# Bash may cache the host uid before NG installs the guest identity.
+case "$PS1" in
+    *'\u@\h'*) PS1='${USER}:\W\$ ' ;;
+esac

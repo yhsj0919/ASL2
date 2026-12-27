@@ -2,6 +2,15 @@ plugins {
  id 'com.android.application' version '9.5.3'
  id 'org.jetbrains.kotlin.plugin.compose' version '2.5.0'
 }
+def manetLib = file('../../ASL-Runtime-NG/archive/ASL/app/src/main/assets/runtime/gpu/libvulkan_manet.so')
+def stageManet = tasks.register('stageManet', Sync) {
+ from manetLib
+ into layout.buildDirectory.dir('manet/arm64-v8a')
+ doFirst {
+  if (!manetLib.exists() || java.security.MessageDigest.getInstance('SHA-256').digest(manetLib.bytes).encodeHex().toString() != '9637f4304a42be32203ed84f2166990873d84ecd3326a68414bc9f979f2f2535')
+   throw new GradleException("Manet 驱动缺失或校验失败")
+ }
+}
 android {
  namespace 'dev.asl.ng'
  compileSdk { version = release(37) { minorApiLevel = 2 } }
@@ -24,18 +33,19 @@ android {
  } }
  sourceSets.main.java.srcDir('../../ASL-Runtime-NG/runtime/android')
  sourceSets.main.kotlin.srcDir('../../ASL-Runtime-NG/runtime/android')
+ sourceSets.main.jniLibs.srcDir(layout.buildDirectory.dir('manet').get().asFile)
  sourceSets.main.java.srcDir('../../ASL-Drivers/audio/android')
  sourceSets.main.assets.srcDir('../../ASL-Drivers/g2/assets')
  sourceSets.main.kotlin.srcDir('../../ASL-Drivers/video/android')
  sourceSets.main.kotlin.srcDir('../../ASL-Components/docker/android')
+ sourceSets.main.assets.srcDir('../../ASL-Drivers/video/assets')
+ sourceSets.main.jniLibs.srcDir('../../ASL-Drivers/video/jniLibs')
  if (providers.gradleProperty('ngApplicationId').orNull == 'dev.asl.ng.acceptance') {
   sourceSets.debug.manifest.srcFile 'src/acceptance/AndroidManifest.xml'
   sourceSets.debug.kotlin.srcDir('src/acceptance/kotlin')
   sourceSets.debug.assets.srcDir('../../ASL-Components/docker/qa-assets')
   sourceSets.debug.jniLibs.srcDir('../../ASL-Drivers/npu/jniLibs')
   sourceSets.main.assets.srcDir('../../ASL-Runtime-NG/runtime/inode/qa-assets')
-  sourceSets.main.assets.srcDir('../../ASL-Drivers/video/assets')
-  sourceSets.main.jniLibs.srcDir('../../ASL-Drivers/video/jniLibs')
  }
  sourceSets.main.assets.srcDir('../.stage/assets')
  sourceSets.main.jniLibs.srcDir('../../ASL-Runtime-NG/runtime/inode/jniLibs')
@@ -80,3 +90,5 @@ dependencies {
 
 
 
+
+tasks.named('preBuild').configure { dependsOn stageManet }

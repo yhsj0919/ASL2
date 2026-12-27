@@ -23,6 +23,7 @@ import androidx.compose.ui.viewinterop.AndroidView
 import androidx.core.view.WindowCompat
 import androidx.core.widget.doAfterTextChanged
 import dev.asl.ng.runtime.Fusion
+import top.yukonga.miuix.kmp.basic.Scaffold
 import top.yukonga.miuix.kmp.basic.Button
 import top.yukonga.miuix.kmp.basic.Card
 import top.yukonga.miuix.kmp.basic.Icon
@@ -49,7 +50,9 @@ internal object HomeScreen {
                     isAppearanceLightNavigationBars = !dark
                 }
             }
-            MiuixTheme(colors) { body() }
+            MiuixTheme(colors) {
+                Scaffold { _ -> body() }
+            }
         }
     }
 
@@ -121,7 +124,7 @@ internal object HomeScreen {
         fun switch() {
             if (busy()) return
             WindowMenu.show(activity, SpaceDialog("切换空间", actions = spaces.map { item ->
-                HomeAction(item.title + if (item.id == current?.id) " · 当前空间" else " · ${item.system}",
+                HomeAction(item.title + if (item.id == current?.id) " · 当前空间" else if (item.title == item.system) "" else " · ${item.system}",
                     Runnable { item.select() })
             }))
         }
@@ -187,8 +190,25 @@ internal object HomeScreen {
                             verticalArrangement = Arrangement.spacedBy(16.dp)
                         ) {
                             settings.filter { it.actions.isNotEmpty() }.forEach { group ->
-                                item { Section(group.title, group.actions) }
-                                if (group.title == "图形与窗口") item { TouchModeSetting() }
+                                item {
+                                    SettingsGroup(group.title) {
+                                        if (current != null && group.title == "设备互通") DeviceSettings(current.space)
+                                        if (current != null && group.title == "图形渲染") GraphicsSetting(current.space)
+                                        if (current != null && group.title == "开发调试") HostSetting(current.space)
+                                        if (group.title != "设备互通") ActionCard(group.actions)
+                                    }
+                                }
+                                if (group.title == "设备互通") item { SettingsGroup("存储与 USB") { SharedStorageSettings() } }
+                                if (group.title == "图形渲染") {
+                                    item { SettingsGroup("窗口") {
+                                        FusionDisplay.WindowSettings(activity)
+                                        Text("更改缩放或分辨率后，融合应用需退出后重新打开。KDE 桌面需选择「结束桌面会话」后重新打开，仅断开显示不会生效。",
+                                            modifier = Modifier.padding(horizontal = 16.dp),
+                                            color = MiuixTheme.colorScheme.onSurface.copy(alpha = 0.65f),
+                                            style = MiuixTheme.textStyles.body2)
+                                    } }
+                                    item { SettingsGroup("触屏操作") { TouchModeSetting() } }
+                                }
                             }
                         }
                         else -> Column(
@@ -226,6 +246,12 @@ internal object HomeScreen {
 internal fun Section(label: String, actions: List<HomeAction>) {
     Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
         Text(label, Modifier.padding(start = 16.dp), style = MiuixTheme.textStyles.body2)
+        ActionCard(actions)
+    }
+}
+
+@Composable
+private fun ActionCard(actions: List<HomeAction>) {
         Card(Modifier.fillMaxWidth()) {
             Column {
                 actions.forEach { action ->
@@ -239,5 +265,4 @@ internal fun Section(label: String, actions: List<HomeAction>) {
                 }
             }
         }
-    }
 }

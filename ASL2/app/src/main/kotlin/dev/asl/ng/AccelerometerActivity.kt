@@ -88,6 +88,7 @@ class AccelerometerActivity : ComponentActivity() {
         } else {
             try {
                 authorize(!authorized)
+                devicePrefs(space).edit().putBoolean("sensor", authorized).apply()
                 refreshGrant()
             } catch (error: IOException) {
                 status = error.message.orEmpty()
@@ -110,6 +111,9 @@ class AccelerometerActivity : ComponentActivity() {
     override fun onStart() {
         super.onStart()
         synchronized(consent) { active = true }
+        if (!qa && endpoint != null && devicePrefs(space).getBoolean("sensor", false)) {
+            try { authorize(true); refreshGrant() } catch (error: IOException) { status = error.message.orEmpty() }
+        }
     }
 
     override fun onStop() {

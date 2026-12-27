@@ -21,7 +21,19 @@ class SpaceAudioProvider : ContentProvider() {
     private val endpoints = mutableMapOf<LinuxSpace.Id, Endpoint>()
     private val clients = mutableMapOf<IBinder, Client>()
 
-    override fun onCreate() = true
+    companion object {
+        private var owner: SpaceAudioProvider? = null
+        fun refreshMicrophone(id: LinuxSpace.Id) {
+            owner?.let { provider -> synchronized(provider) {
+                provider.endpoints[id]?.session?.refreshPreference()
+            } }
+        }
+    }
+
+    override fun onCreate(): Boolean {
+        owner = this
+        return true
+    }
 
     override fun call(method: String, arg: String?, extras: Bundle?): Bundle {
         if (Binder.getCallingUid() != Process.myUid()) throw SecurityException("ASL audio caller")
@@ -33,9 +45,10 @@ class SpaceAudioProvider : ContentProvider() {
             val distro = request.getString("distribution", "ubuntu")
             val space = if (distro == "ubuntu") LinuxSpace(host, request.getInt("number"))
                 else LinuxSpace.distribution(host, distro)
+            val tcti = SoftwareTpm.environment(host, space)
             val endpoint = attach(token, space, request.getBoolean("visible"))
             try {
-                Bundle().apply { putString("server", endpoint.session.start()) }
+                Bundle().apply { putString("server", endpoint.session.start()); putString("tcti", tcti) }
             } catch (failure: IOException) {
                 detach(token)
                 throw failure
@@ -86,6 +99,7 @@ class SpaceAudioProvider : ContentProvider() {
                 session.authorize()
             }
             "revoke" -> session.revoke()
+            "output" -> session.output(request.getInt("input") != 0)
             "input" -> {
                 if (!client.visible) throw IOException("请在可见的 Linux 窗口切换输入")
                 session.selectInput(request.getInt("input"))

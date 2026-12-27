@@ -3,7 +3,6 @@ package dev.asl.ng
 import android.content.ClipData
 import android.content.ClipDescription
 import android.content.ClipboardManager
-import android.content.Context
 import android.text.InputType
 import android.text.Selection
 import android.text.SpannableStringBuilder
@@ -19,11 +18,10 @@ import android.widget.Toast
 internal class FusionInput(private val activity: FusionActivity) : AutoCloseable {
     private val clipboard = requireNotNull(activity.getSystemService(ClipboardManager::class.java))
     private val keyboard = requireNotNull(activity.getSystemService(InputMethodManager::class.java))
-    private val preferences = activity.getPreferences(Context.MODE_PRIVATE)
     private val listener = ClipboardManager.OnPrimaryClipChangedListener(::syncClipboard)
     private var lastClipboard: String? = null
     private var open = true
-    private var syncEnabled = preferences.getBoolean("clipboard", false)
+    private var syncEnabled = clipboardEnabled(activity)
     private var generation = 0
     private var regressionDistro: String? = null
     private var previousClipboard: ClipData? = null
@@ -52,6 +50,7 @@ internal class FusionInput(private val activity: FusionActivity) : AutoCloseable
     private fun active() = open && activity.hasWindowFocus()
 
     fun focusChanged() {
+        if (regressionDistro == null) syncEnabled = clipboardEnabled(activity)
         generation++
         lastClipboard = null
         syncClipboard()
@@ -67,7 +66,7 @@ internal class FusionInput(private val activity: FusionActivity) : AutoCloseable
 
     fun toggleClipboard() {
         syncEnabled = !syncEnabled
-        preferences.edit().putBoolean("clipboard", syncEnabled).apply()
+        setClipboardEnabled(activity, syncEnabled)
         lastClipboard = null
         if (syncEnabled) syncClipboard()
         Toast.makeText(activity, if (syncEnabled) "已开启双向剪贴板" else "已关闭双向剪贴板", Toast.LENGTH_SHORT).show()
