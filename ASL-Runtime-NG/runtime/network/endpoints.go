@@ -37,70 +37,14 @@ func prefix(b bridge) netip.Prefix {
 	p, _ := netip.ParsePrefix(b.IPAM.Config[0].Subnet)
 	return p
 }
-func createPool(in ipam) (ipam, error) {
-	bad := errors.New("expected one non-overlapping IPv4 subnet /8 through /30 and usable gateway")
-	if len(in.Config) > 1 || in.Driver != "" && in.Driver != "default" {
-		return ipam{}, bad
-	}
-	var cfg pool
-	if len(in.Config) > 0 {
-		cfg = in.Config[0]
-	}
-	for n := 0; n < 14*256; n++ {
-		raw := cfg.Subnet
-		if raw == "" {
-			raw = fmt.Sprintf("172.%d.%d.0/24", 18+n/256, n)
-		}
-		p, e := netip.ParsePrefix(raw)
-		if e != nil || !p.Addr().Is4() || p != p.Masked() || p.Bits() < 8 || p.Bits() > 30 || p.Addr().IsLoopback() || p.Addr().IsMulticast() || p.Addr().IsUnspecified() {
-			return ipam{}, bad
-		}
-		overlap := false
-		for _, b := range groups {
-			if prefix(b).Overlaps(p) {
-				overlap = true
-				break
-			}
-		}
-		if overlap {
-			if cfg.Subnet != "" {
-				return ipam{}, bad
-			}
-			continue
-		}
-		if cfg.Gateway == "" {
-			cfg.Gateway = p.Addr().Next().String()
-		}
-		gw, e := netip.ParseAddr(cfg.Gateway)
-		if e != nil || !usable(p, gw) {
-			return ipam{}, bad
-		}
-		if cfg.IPRange != "" {
-			r, err := netip.ParsePrefix(cfg.IPRange)
-			if err != nil || r != r.Masked() || !p.Contains(r.Addr()) || r.Bits() < p.Bits() {
-				return ipam{}, errors.New("invalid IPv4 allocation range")
-			}
-		}
-		reserved := map[string]bool{cfg.Gateway: true}
-		for _, raw := range cfg.AuxiliaryAddresses {
-			a, e := netip.ParseAddr(raw)
-			if e != nil || !usable(p, a) || reserved[raw] {
-				return ipam{}, errors.New("invalid or duplicate auxiliary address")
-			}
-			reserved[raw] = true
-		}
-		cfg.Subnet = p.String()
-		return ipam{"default", []pool{cfg}}, nil
-	}
-	return ipam{}, bad
-}
+func createPool(in ipam) (ipam, error) { return normalizePools(in, false) }
 func usable(p netip.Prefix, a netip.Addr) bool {
-	return p.Contains(a) && a != p.Addr() && p.Contains(a.Next())
+	return p.Contains(a) && a != p.Addr() && (a.Is6() || p.Contains(a.Next()))
 }
 
 type attachment struct {
-	IP      string
-	Aliases []string
+	IP, IP6, Static4, Static6 string
+	Aliases                   []string
 }
 type member struct {
 	ID, Name  string
@@ -115,7 +59,8 @@ type member struct {
 
 var members = map[string]*member{}
 
-func (m *member) attach(key, ip string, names []string) error {
+func (m *member) attach(key, ip string, names []string) error { return m.dual(key, ip, "", names) }
+func (m *member) dual(key, ip, ip6 string, names []string) error {
 	if _, ok := m.links[key]; ok {
 		return errors.New("endpoint already connected")
 	}
@@ -128,44 +73,28 @@ func (m *member) attach(key, ip string, names []string) error {
 		}
 	}
 	if key == "" {
-		m.links[key] = attachment{address(m.Backend).String(), names}
+		m.links[key] = attachment{IP: address(m.Backend).String(), Aliases: names}
 		return nil
 	}
 	b, ok := groups[key]
 	if !ok {
 		return errors.New("unknown network")
 	}
-	p := prefix(b)
-	if !p.IsValid() {
-		return errors.New("network missing IPv4 pool")
+	b.Id = key
+	v4, e := allocate(b, ip, false)
+	if e != nil {
+		return e
 	}
-	cfg := b.IPAM.Config[0]
-	used := map[string]bool{cfg.Gateway: true}
-	for _, a := range cfg.AuxiliaryAddresses {
-		used[a] = true
-	}
-	for _, peer := range members {
-		if link, ok := peer.links[key]; ok {
-			used[link.IP] = true
+	var v6 string
+	if b.EnableIPv6 {
+		v6, e = allocate(b, ip6, true)
+		if e != nil {
+			return e
 		}
+	} else if ip6 != "" {
+		return errors.New("IPv6 disabled")
 	}
-	if ip == "" {
-		r := p
-		if cfg.IPRange != "" {
-			r, _ = netip.ParsePrefix(cfg.IPRange)
-		}
-		for a := r.Addr(); r.Contains(a); a = a.Next() {
-			if usable(p, a) && !used[a.String()] {
-				ip = a.String()
-				break
-			}
-		}
-	}
-	a, err := netip.ParseAddr(ip)
-	if err != nil || !usable(p, a) || used[ip] {
-		return errors.New("IPv4 address unavailable, reserved or outside network")
-	}
-	m.links[key] = attachment{ip, names}
+	m.links[key] = attachment{IP: v4, IP6: v6, Static4: ip, Static6: ip6, Aliases: names}
 	return nil
 }
 func (m *member) view() string {
@@ -186,23 +115,56 @@ func (m *member) each(fn func(*member, attachment, string)) {
 	}
 }
 func refresh() error {
+	active := map[flowKey]bool{}
 	for _, m := range members {
 		var buf strings.Builder
 		fmt.Fprintf(&buf, "D %d\n", m.udp.LocalAddr().(*net.UDPAddr).Port)
+		subnets := 0
 		for _, b := range groups {
-			if p := prefix(b); p.IsValid() {
-				fmt.Fprintf(&buf, "S %d %d\n", num(p.Addr()), ^uint32(0)<<(32-p.Bits()))
+			for _, cfg := range b.IPAM.Config {
+				p, _ := netip.ParsePrefix(cfg.Subnet)
+				if p.IsValid() && p.Addr().Is4() {
+					subnets++
+					if subnets > 64 {
+						return errors.New("too many IPv4 pools")
+					}
+					fmt.Fprintf(&buf, "S %d %d\n", num(p.Addr()), ^uint32(0)<<(32-p.Bits()))
+				}
 			}
 		}
-		m.each(func(peer *member, a attachment, name string) {
-			ip := num(netip.MustParseAddr(a.IP))
-			if len(peer.Ports) == 0 {
-				fmt.Fprintf(&buf, "R %d %d 0 0 %s\n", ip, peer.Backend, name)
+		for id := range m.links {
+			for _, peer := range members {
+				a, ok := peer.links[id]
+				if !ok {
+					continue
+				}
+				names := append([]string{peer.Name}, a.Aliases...)
+				ip := num(netip.MustParseAddr(a.IP))
+				for _, name := range names {
+					fmt.Fprintf(&buf, "R %d 2130706433 0 0 %s\n", ip, name)
+					if a.IP6 != "" {
+						fmt.Fprintf(&buf, "6 %s 0 0 %s\n", a.IP6, name)
+					}
+				}
+				for guest, back := range peer.Ports {
+					target := fmt.Sprintf("%s:%d", address(peer.Backend), back)
+					k := flowKey{m.ID, peer.ID, id, guest, false}
+					port, e := routePort(k, target, active)
+					if e != nil {
+						return e
+					}
+					fmt.Fprintf(&buf, "R %d 2130706433 %d %d %s\n", ip, guest, port, peer.Name)
+					if a.IP6 != "" {
+						k.six = true
+						port, e = routePort(k, target, active)
+						if e != nil {
+							return e
+						}
+						fmt.Fprintf(&buf, "6 %s %d %d %s\n", a.IP6, guest, port, peer.Name)
+					}
+				}
 			}
-			for g, h := range peer.Ports {
-				fmt.Fprintf(&buf, "R %d %d %d %d %s\n", ip, peer.Backend, g, h, name)
-			}
-		})
+		}
 		if buf.Len() >= 16384 {
 			return errors.New("route table full")
 		}
@@ -215,6 +177,12 @@ func refresh() error {
 			return err
 		}
 	}
+	for k, r := range flows {
+		if !active[k] {
+			r.stop()
+			delete(flows, k)
+		}
+	}
 	return nil
 }
 func (m *member) inspect(ns obj) {
@@ -224,7 +192,9 @@ func (m *member) inspect(ns obj) {
 		if !ok {
 			continue
 		}
-		links[b.Name] = obj{"NetworkID": key, "IPAddress": a.IP, "IPPrefixLen": prefix(b).Bits(), "Gateway": b.IPAM.Config[0].Gateway, "Aliases": a.Aliases}
+		bits, gw := metadata(b, a.IP)
+		bits6, gw6 := metadata(b, a.IP6)
+		links[b.Name] = obj{"GlobalIPv6Address": a.IP6, "GlobalIPv6PrefixLen": bits6, "IPv6Gateway": gw6, "NetworkID": key, "IPAddress": a.IP, "IPPrefixLen": bits, "Gateway": gw, "Aliases": a.Aliases}
 	}
 	ns["Networks"] = links
 }
@@ -233,7 +203,7 @@ func change(w http.ResponseWriter, r *http.Request, b bridge, op string) {
 		Container      string
 		EndpointConfig struct {
 			Aliases    []string
-			IPAMConfig struct{ IPv4Address string }
+			IPAMConfig struct{ IPv4Address, IPv6Address string }
 		}
 	}
 	if json.NewDecoder(io.LimitReader(r.Body, 1<<20)).Decode(&req) != nil {
@@ -253,7 +223,7 @@ func change(w http.ResponseWriter, r *http.Request, b bridge, op string) {
 	}
 	old, found := m.links[b.Id]
 	if op == "connect" {
-		if e := m.attach(b.Id, req.EndpointConfig.IPAMConfig.IPv4Address, req.EndpointConfig.Aliases); e != nil {
+		if e := m.dual(b.Id, req.EndpointConfig.IPAMConfig.IPv4Address, req.EndpointConfig.IPAMConfig.IPv6Address, req.EndpointConfig.Aliases); e != nil {
 			reject(w, 409, e.Error())
 			return
 		}
@@ -264,7 +234,12 @@ func change(w http.ResponseWriter, r *http.Request, b bridge, op string) {
 		}
 		delete(m.links, b.Id)
 	}
-	if err := refresh(); err != nil {
+	if err := func() error {
+		if e := refresh(); e != nil {
+			return e
+		}
+		return m.save()
+	}(); err != nil {
 		if found {
 			m.links[b.Id] = old
 		} else {
@@ -289,10 +264,8 @@ func register(m *member) error {
 		}
 	}
 	m.links = map[string]attachment{}
-	for key, names := range m.Groups {
-		if err := m.attach(key, m.Requested[key], names); err != nil {
-			return err
-		}
+	if err := m.restore(); err != nil {
+		return err
 	}
 	members[m.ID] = m
 	if err := refresh(); err != nil {
@@ -378,18 +351,29 @@ func (m *member) answer(q []byte) []byte {
 	m.each(func(_ *member, a attachment, alias string) {
 		if strings.EqualFold(name, alias) {
 			ips[a.IP] = true
+			if a.IP6 != "" {
+				ips[a.IP6] = true
+			}
 		}
 	})
 	mu.Unlock()
 	if len(ips) > 0 {
-		if qt == 1 || qt == 255 {
+		if qt == 1 || qt == 28 || qt == 255 {
 			for ip := range ips {
-				if len(reply)+16 > 512 {
+				a := netip.MustParseAddr(ip)
+				kind := byte(1)
+				if a.Is6() {
+					kind = 28
+				}
+				if qt != 255 && uint16(kind) != qt {
+					continue
+				}
+				if len(reply)+12+len(a.AsSlice()) > 512 {
 					reply[2] |= 2
 					break
 				}
-				reply = append(reply, 0xc0, 12, 0, 1, 0, 1, 0, 0, 0, 0, 0, 4)
-				reply = append(reply, net.ParseIP(ip).To4()...)
+				reply = append(reply, 0xc0, 12, 0, kind, 0, 1, 0, 0, 0, 0, 0, byte(len(a.AsSlice())))
+				reply = append(reply, a.AsSlice()...)
 				reply[7]++
 			}
 		}

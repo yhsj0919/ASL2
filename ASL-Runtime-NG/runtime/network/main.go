@@ -33,6 +33,7 @@ var idFormat = regexp.MustCompile("^[0-9a-f]{64}$")
 type obj = map[string]any
 type bridge struct {
 	Name, Id, Driver, Scope string
+	EnableIPv6              bool
 	IPAM                    ipam
 	Containers              obj
 	Labels                  map[string]string
@@ -68,8 +69,8 @@ func network(w http.ResponseWriter, r *http.Request, p string) bool {
 			Internal, EnableIPv6 bool
 			IPAM                 ipam
 		}
-		if json.NewDecoder(io.LimitReader(r.Body, 1<<20)).Decode(&v) != nil || !valid.MatchString(v.Name) || v.Internal || v.EnableIPv6 || len(v.Options) > 0 || (v.Driver != "" && v.Driver != "bridge") {
-			reject(w, 400, "NG supports basic IPv4 user-defined bridges")
+		if json.NewDecoder(io.LimitReader(r.Body, 1<<20)).Decode(&v) != nil || !valid.MatchString(v.Name) || v.Internal || len(v.Options) > 0 || (v.Driver != "" && v.Driver != "bridge") {
+			reject(w, 400, "unsupported bridge options")
 			return true
 		}
 		if _, ok := lookup(v.Name); ok || v.Name == "bridge" || v.Name == "host" || v.Name == "none" || v.Name == "default" {
@@ -78,7 +79,7 @@ func network(w http.ResponseWriter, r *http.Request, p string) bool {
 		}
 		var id [32]byte
 		rand.Read(id[:])
-		pool, err := createPool(v.IPAM)
+		pool, err := normalizePools(v.IPAM, v.EnableIPv6)
 		if err != nil {
 			reject(w, 400, err.Error())
 			return true
@@ -87,7 +88,7 @@ func network(w http.ResponseWriter, r *http.Request, p string) bool {
 			reject(w, 409, "network limit")
 			return true
 		}
-		b := bridge{Name: v.Name, Id: fmt.Sprintf("%x", id), Driver: "bridge", Scope: "local", Labels: v.Labels, Created: time.Now(), IPAM: pool}
+		b := bridge{Name: v.Name, Id: fmt.Sprintf("%x", id), Driver: "bridge", Scope: "local", Labels: v.Labels, Created: time.Now(), IPAM: pool, EnableIPv6: v.EnableIPv6}
 		data, _ := json.Marshal(b)
 		if err := os.WriteFile(filepath.Join(store, b.Id), data, 0600); err != nil {
 			reject(w, 500, err.Error())
@@ -116,7 +117,13 @@ func network(w http.ResponseWriter, r *http.Request, p string) bool {
 		b.Containers = obj{}
 		for id, m := range members {
 			if a, yes := m.links[b.Id]; yes {
-				b.Containers[id] = obj{"Name": m.Name, "IPv4Address": fmt.Sprintf("%s/%d", a.IP, prefix(b).Bits())}
+				bits, _ := metadata(b, a.IP)
+				v6 := ""
+				if a.IP6 != "" {
+					n, _ := metadata(b, a.IP6)
+					v6 = fmt.Sprintf("%s/%d", a.IP6, n)
+				}
+				b.Containers[id] = obj{"Name": m.Name, "IPv4Address": fmt.Sprintf("%s/%d", a.IP, bits), "IPv6Address": v6}
 			}
 		}
 		if r.Method == "GET" {
@@ -177,12 +184,12 @@ func rewrite(w http.ResponseWriter, r *http.Request) bool {
 		ep, _ := raw.(obj)
 		if cfg := field(ep, "IPAMConfig"); len(cfg) > 0 {
 			ip, _ := cfg["IPv4Address"].(string)
-			if ip == "" || cfg["IPv6Address"] != nil && cfg["IPv6Address"] != "" {
-				reject(w, 400, "expected IPv4 address")
-				return false
+			ip6, _ := cfg["IPv6Address"].(string)
+			if ip6 != "" {
+				requested[b.Id+"/6"] = ip6
 			}
 			test := member{links: map[string]attachment{}}
-			if err := test.attach(b.Id, ip, nil); err != nil {
+			if err := test.dual(b.Id, ip, ip6, nil); err != nil {
 				reject(w, 409, err.Error())
 				return false
 			}
@@ -314,7 +321,7 @@ func modify(res *http.Response) error {
 			if !matchesNetwork(b, res.Request.URL.Query().Get("filters")) {
 				continue
 			}
-			list = append(list, obj{"Name": b.Name, "Id": b.Id, "IPAM": b.IPAM, "Scope": b.Scope, "Driver": b.Driver, "Labels": b.Labels, "Created": b.Created})
+			list = append(list, obj{"Name": b.Name, "Id": b.Id, "IPAM": b.IPAM, "EnableIPv6": b.EnableIPv6, "Scope": b.Scope, "Driver": b.Driver, "Labels": b.Labels, "Created": b.Created})
 		}
 		mu.Unlock()
 		res.Body, res.ContentLength = encode(list)

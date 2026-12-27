@@ -128,7 +128,7 @@ python3 ASL-Components/docker/java-smoke.py --web "$D/openjdk21-arm64.deb" "$D/u
 在仓库根目录设置 `CGO_ENABLED=0`、`GOOS=linux`、`GOARCH=arm64` 后执行以下命令。
 
 ```sh
-go build -trimpath -buildvcs=false -o ng-network ASL-Runtime-NG/runtime/network/main.go ASL-Runtime-NG/runtime/network/endpoints.go
+go build -trimpath -buildvcs=false -o ng-network ASL-Runtime-NG/runtime/network/main.go ASL-Runtime-NG/runtime/network/endpoints.go ASL-Runtime-NG/runtime/network/dual.go
 go build -trimpath -buildvcs=false -o ng-oci ASL-Runtime-NG/runtime/oci/main.go
 go build -trimpath -buildvcs=false -o ng-compose ASL-Runtime-NG/runtime/compose/main.go
 ```
@@ -142,3 +142,5 @@ go build -trimpath -buildvcs=false -o ng-compose ASL-Runtime-NG/runtime/compose/
 用独立验收包运行 ContainerTrialActivity 的 `live` 用例。预先导入官方 ARM64 Ubuntu 24.04 镜像，允许访问 Ubuntu 软件源。测试使用随机命名的网络并在结束时删除。具体范围见 [玄戒本机 Docker 兼容验收](../../ASL-Runtime-NG/docs/玄戒Docker兼容验收.md)。
 
 运行中切换网络使用 `switch` 用例和 [net-switch.sh](qa-assets/container/net-switch.sh)。空间需已有 ubuntu:24.04 和 localhost/asl-ng-jdbc:1 两份 ARM64 镜像。使用两个无冲突的测试子网 172.29.74.0/24、172.29.75.0/24。按独立包进程导出 NGDockerQA 日志，分别保存为 switch-ubuntu.log、switch-debian.log、switch-fedora.log。在本目录执行 `python verify.py 日志目录 switch`。
+
+双栈和重启使用 `dual` 用例及 [net-dual.sh](qa-assets/container/net-dual.sh)，镜像同上。该用例会停止自己的测试容器并重启当前空间的 Docker 引擎，只能在独立验收空间执行。测试使用 172.30.80.0/24 到 172.30.82.0/24，以及 fd42:81::/64 和 fd42:82::/64。按进程保存 dual-ubuntu.log、dual-debian.log 和 dual-fedora.log，运行 `python verify.py 日志目录 dual`。

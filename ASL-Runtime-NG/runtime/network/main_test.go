@@ -154,3 +154,34 @@ func TestPoolRange(t *testing.T) {
 		t.Fatal("range outside subnet")
 	}
 }
+
+func TestDualPools(t *testing.T) {
+	cfg := ipam{Config: []pool{{Subnet: "10.3.0.0/30"}, {Subnet: "10.4.0.0/24"}, {Subnet: "fd42:ab::/64"}, {Subnet: "fd42:bc::/64"}}}
+	pools, e := normalizePools(cfg, true)
+	if e != nil {
+		t.Fatal(e)
+	}
+	groups["dual"] = bridge{Id: "dual", EnableIPv6: true, IPAM: pools}
+	defer delete(groups, "dual")
+	m := member{links: map[string]attachment{}}
+	if e = m.dual("dual", "", "fd42:bc::24", nil); e != nil {
+		t.Fatal(e)
+	}
+	if m.links["dual"].IP != "10.3.0.2" {
+		t.Fatal(m.links)
+	}
+	members["first"] = &m
+	defer delete(members, "first")
+	n := member{links: map[string]attachment{}}
+	if n.dual("dual", "", "fd42:bc::24", nil) == nil {
+		t.Fatal("duplicate IPv6 address")
+	}
+	if e = n.dual("dual", "", "", nil); e != nil || n.links["dual"].IP != "10.4.0.2" || n.links["dual"].IP6 != "fd42:ab::2" {
+		t.Fatal(n.links, e)
+	}
+	cfg.Config[1].Subnet = "10.3.0.0/24"
+	delete(groups, "dual")
+	if _, e = normalizePools(cfg, true); e == nil {
+		t.Fatal("overlapping pools")
+	}
+}

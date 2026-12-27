@@ -983,7 +983,11 @@ func (o options) create() error {
 // profile adds a real, inherited kernel filter on the exec thread. There
 // are no mount, namespace or ptrace calls. NG mediates process signals.
 // The caller has only the shim's stdin, stdout and stderr after exec.
-func profile(port uint16, volume bool, network uint64, terminal bool) error {
+func profile(port uint16, volume bool, network uint64, terminal, managed bool) error {
+	ipv6 := uint32(syscall.AF_INET)
+	if managed {
+		ipv6 = syscall.AF_INET6
+	}
 	runtime.LockOSThread()
 	const (
 		load   = 0x20
@@ -1059,9 +1063,10 @@ func profile(port uint16, volume bool, network uint64, terminal bool) error {
 			syscall.SockFilter{Code: equal, K: syscall.AF_UNIX, Jt: 1},
 			syscall.SockFilter{Code: ret, K: deny},
 			syscall.SockFilter{Code: ret, K: permit},
-			syscall.SockFilter{Code: equal, K: syscall.SYS_SOCKET, Jf: 5},
+			syscall.SockFilter{Code: equal, K: syscall.SYS_SOCKET, Jf: 6},
 			syscall.SockFilter{Code: load, K: 16},
-			syscall.SockFilter{Code: equal, K: syscall.AF_UNIX, Jt: 2},
+			syscall.SockFilter{Code: equal, K: syscall.AF_UNIX, Jt: 3},
+			syscall.SockFilter{Code: equal, K: ipv6, Jt: 2},
 			syscall.SockFilter{Code: equal, K: syscall.AF_INET, Jt: 1},
 			syscall.SockFilter{Code: ret, K: deny},
 			syscall.SockFilter{Code: ret, K: permit})
@@ -1258,7 +1263,7 @@ func serve(dir string) error {
 	if e := j.bindGuest(); e != nil {
 		return e
 	}
-	if e := profile(j.Port, j.Writable, j.Network, j.Process.Terminal); e != nil {
+	if e := profile(j.Port, j.Writable, j.Network, j.Process.Terminal, j.Managed); e != nil {
 		return e
 	}
 	return syscall.Exec(j.Entry, j.Process.Args, j.Process.Env)
@@ -1315,7 +1320,7 @@ func initJob(dir string) error {
 	if e = write(filepath.Join(dir, "started"), []byte("1")); e != nil {
 		return e
 	}
-	if e = profile(j.Port, j.Writable, j.Network, j.Process.Terminal); e != nil {
+	if e = profile(j.Port, j.Writable, j.Network, j.Process.Terminal, j.Managed); e != nil {
 		return fmt.Errorf("install offline profile: %w", e)
 	}
 	e = syscall.Exec(j.Entry, j.Process.Args, j.Process.Env)

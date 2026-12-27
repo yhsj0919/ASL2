@@ -110,6 +110,22 @@ def verify_web(folder, distro, local_only):
         print(distro, "outbound HTTP OK")
 
 
+def verify_dual(folder, distro):
+    text = (folder / f"dual-{distro}.log").read_text(encoding="utf-8-sig")
+    require("TRIAL_ERROR" not in text and f"END {distro} dual code=0" in text, distro + " final state")
+    steps = re.findall(r"DUAL PASS (\w+)", text)
+    require(steps == "connected restart engine cut absent again".split(), distro + " lifecycle")
+    require(text.count("172.30.82.26 fd42:82::26 172.30.82.1 fd42:82::1 [visitor]") == 3,
+            distro + " retained addresses, gateways and alias")
+    for marker in ("ENGINE_RESTART", "READ_AFTER_DETACH=1", "READ6_AFTER_DETACH=1", "STABLE_FLOW_OK",
+                   "/dev/tcp/fd42:82::41/18080: Permission denied"):
+        require(marker in text, distro + " " + marker)
+    again = text.split("DUAL STEP again", 1)[-1]
+    require(re.search(r"fd42:82::41\s+ledger", again) and re.search(r"172\.30\.82\.41\s+STREAM ledger", again)
+            and again.count("HTTP/1.1 200") >= 5, distro + " dual-stack reattach")
+    print(distro, "dynamic endpoint restore, dual pools, disconnect and surviving flow OK")
+
+
 def verify_switch(folder, distro):
     text = (folder / f"switch-{distro}.log").read_text(encoding="utf-8-sig")
     require("TRIAL_ERROR" not in text and f"END {distro} switch code=0" in text, distro + " final state")
@@ -197,7 +213,9 @@ if __name__ == "__main__":
     cli.add_argument("--distro", choices=["ubuntu", "debian", "fedora"])
     args = cli.parse_args()
     for distro in ([args.distro] if args.distro else ["ubuntu", "debian", "fedora"]):
-        if args.tag == "switch":
+        if args.tag == "dual":
+            verify_dual(args.logs, distro)
+        elif args.tag == "switch":
             verify_switch(args.logs, distro)
         elif args.tag == "native":
             verify_native(args.logs, distro)

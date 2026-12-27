@@ -10,7 +10,8 @@
 struct ng_bridge {
     unsigned refs, nvol, nbind, npeers;
     int writable_image, live_dir[8];
-    unsigned network_count, dns_port, nsubnets;
+    unsigned network_count, dns_port, nsubnets,n6;
+    struct {unsigned char ip[16];unsigned short guest,host;} peers6[64];
     struct {unsigned base,mask;} subnets[64];
     struct { int pin, number; } pts[32];
     pid_t leader;
