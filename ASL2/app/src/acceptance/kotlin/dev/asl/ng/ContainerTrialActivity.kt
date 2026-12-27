@@ -57,7 +57,18 @@ class ContainerTrialActivity : Activity() {
                                 }
                                 space.startCommand(argv,mapOf("LC_ALL" to "C")).use {
                                     it.input().close()
-                                    it.output().bufferedReader().forEachLine { line -> Log.i(tag,"${test.uppercase()} $line") }
+                                    // The logcat ring can wrap before the host reads it.
+                                    val journal = cycle?.let { key ->
+                                        java.io.File(cacheDir, "build-$key.log").bufferedWriter()
+                                    }
+                                    journal.use { sink ->
+                                        it.output().bufferedReader().forEachLine { line ->
+                                            val record = "${test.uppercase()} $line"
+                                            sink?.apply { write("${android.os.Process.myPid()} ${android.os.Process.myTid()} I NGDockerQA: $record")
+                                                newLine(); flush() }
+                                            Log.i(tag, record)
+                                        }
+                                    }
                                     check(it.await().succeeded())
                                 }
                                 return@runBlocking

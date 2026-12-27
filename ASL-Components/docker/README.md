@@ -210,7 +210,13 @@ go build -trimpath -buildvcs=false -o ng-compose ASL-Runtime-NG/runtime/compose/
 
 在独立测试空间预置 ARM64 的 `ubuntu:24.04`，执行 `bash verify-linux-volume.sh`。脚本使用断网容器，检查相对 PATH、链接、工作目录恢复、跨卷移动及只读卷。每次创建两个临时卷并在退出时回收。预期输出 `NG-LINUX-OK`，中途对只读卷写入、删除和改权限报错是预期行为。此项使用 docker run，未验证旧版 Compose 导入转换。
 
-NG 的 OCI 组件和文件系统钩子需要配套更新。容器内的扩展属性接口报告 EOPNOTSUPP，模式位可用，不保证 ACL 和文件能力保真。
+NG 的 OCI 组件和文件系统钩子需要配套更新。旧监督器缺少属性代理时返回 EOPNOTSUPP。新监督器支持普通文件和目录的 user.* 二进制属性、POSIX 访问 ACL 和目录默认 ACL。客体属性使用单独前缀，列表不返回宿主标签和 NG 内部属性。security.*、trusted.*、文件能力、特殊挂载的属性和所有镜像层的导入导出保真不在本轮通过范围内。
+
+### 原生 Docker 属性和嵌套挂载回归
+
+- 只使用独立验收包。将 verify-attrs.c 编译为兼容 Ubuntu 24.04 的 ARM64 可执行文件，放在测试空间 /home/ng-attr-qa/bin/attr。用 bash verify-attrs.sh 运行。脚本创建三个临时卷，结束时删除。
+- 普通目录挂载按目标路径从长到短匹配，允许只读父卷、可写子卷和只读孙卷组合。目标重复仍拒绝。上文旧 Compose 导入器的语法限制单独适用。
+- verify-build-restart.ps1 使用本轮独立包私有日志，并保留 .logcat 用于比对。嵌套 RUN 仅在断言完成后创建本轮缓存凭据，下一步必须校验内容并删除。即使首条进度消息丢失，也不能仅靠构建退出码判定通过。
 
 ## 镜像解包验收
 

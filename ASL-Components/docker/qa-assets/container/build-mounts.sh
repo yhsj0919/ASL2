@@ -67,9 +67,14 @@ class MountCheck {
      try{Files.move(sub,item,StandardCopyOption.ATOMIC_MOVE);throw new Exception("nested move");}
      catch(AtomicMoveNotSupportedException expected){}
      if(!Files.readString(item).equals("cache"))throw new Exception("clobbered");
+     Files.writeString(Path.of("/tree/cache/ng-nested-proof"),"NESTED-OK",StandardOpenOption.CREATE_NEW);
      System.out.println("NESTED-OK");return;
    }
    if(args.length>0 && args[0].equals("quota")){
+     var proof=Path.of("/tree/cache/ng-nested-proof");
+     if(!Files.readString(proof).equals("NESTED-OK"))throw new Exception("nested checkpoint");
+     Files.delete(proof);
+     System.out.println("NESTED-CHECKPOINT");
      var block=new byte[65536];
      Files.write(ram,block);
      try(var ch=FileChannel.open(ram,StandardOpenOption.WRITE)){ch.write(java.nio.ByteBuffer.wrap(new byte[]{1}),0);}
@@ -279,7 +284,7 @@ RUN --mount=type=tmpfs,target=/ram --mount=type=cache,id=RECOVERY,target=/resume
 RUN --mount=type=bind,source=MountCheck.java,target=/one --mount=type=tmpfs,target=/ram --mount=type=secret,id=marker,required=true --mount=type=ssh,required=true ["/usr/lib/jvm/java-21-openjdk-arm64/bin/java","MountCheck.java"]
 RUN ["/usr/lib/jvm/java-21-openjdk-arm64/bin/java","MountCheck.java","clean"]
 RUN --mount=type=bind,target=/tree --mount=type=cache,id=RECOVERY-inner,target=/tree/cache --mount=type=bind,source=MountCheck.java,target=/tree/cache/source --mount=type=tmpfs,target=/tree/cache/ram ["/usr/lib/jvm/java-21-openjdk-arm64/bin/java","MountCheck.java","nested"]
-RUN --mount=type=tmpfs,target=/ram,size=65536 ["/usr/lib/jvm/java-21-openjdk-arm64/bin/java","MountCheck.java","quota"]
+RUN --mount=type=cache,id=RECOVERY-inner,target=/tree/cache --mount=type=tmpfs,target=/ram,size=65536 ["/usr/lib/jvm/java-21-openjdk-arm64/bin/java","MountCheck.java","quota"]
 RUN --mount=type=tmpfs,target=/ram ["/usr/lib/jvm/java-21-openjdk-arm64/bin/java","MountCheck.java","inode"]
 USER 1011:1012
 RUN --mount=type=tmpfs,target=/ram --mount=type=secret,id=marker,uid=1011 --mount=type=secret,id=marker,target=/run/secrets/group,gid=1012,mode=0040 --mount=type=secret,id=marker,target=/run/secrets/other,uid=1013 ["/usr/lib/jvm/java-21-openjdk-arm64/bin/java","MountCheck.java","user"]

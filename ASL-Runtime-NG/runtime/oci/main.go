@@ -1372,9 +1372,11 @@ func profile(port uint16, volume bool, network uint64, terminal, managed, pager 
 	)
 	filters := []syscall.SockFilter{{Code: load, K: 4}, {Code: equal, K: arch, Jt: 1},
 		{Code: ret, K: deny}, {Code: load, K: 0}}
-	// Container files expose mode bits, not the backing store's xattrs.
-	// Report the missing filesystem feature so metadata-aware tools can
-	// use chmod, without granting access to Android labels or NG metadata.
+	// Older supervisors cannot filter all attribute operations.
+	attrAction := uint32(0x00050000 | syscall.EOPNOTSUPP)
+	if version, _, err := syscall.RawSyscall(syscall.SYS_PRCTL, 0x4e475841, 0, 0); err == 0 && version == 1 {
+		attrAction = permit
+	}
 	for _, nr := range []uint32{
 		syscall.SYS_GETXATTR, syscall.SYS_LGETXATTR, syscall.SYS_FGETXATTR,
 		syscall.SYS_LISTXATTR, syscall.SYS_LLISTXATTR, syscall.SYS_FLISTXATTR,
@@ -1382,7 +1384,7 @@ func profile(port uint16, volume bool, network uint64, terminal, managed, pager 
 		syscall.SYS_REMOVEXATTR, syscall.SYS_LREMOVEXATTR, syscall.SYS_FREMOVEXATTR,
 	} {
 		filters = append(filters, syscall.SockFilter{Code: equal, K: nr, Jf: 1},
-			syscall.SockFilter{Code: ret, K: 0x00050000 | uint32(syscall.EOPNOTSUPP)})
+			syscall.SockFilter{Code: ret, K: attrAction})
 	}
 	if managed {
 		for _, nr := range []uint32{syscall.SYS_CLOSE, syscall.SYS_DUP3} {

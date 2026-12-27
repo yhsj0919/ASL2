@@ -15,6 +15,7 @@ static void ng_ram_free(struct ng_ram_file *f){
 }
 struct ng_listener {ino_t inode; unsigned port,seen; struct ng_listener *next;};
 struct ng_bridge {
+    int nested;
     unsigned ngroups,groups[32];
     struct ng_listener *listeners;
     unsigned server_mode,declared,binds_cap,binds6_cap,peers_cap,peers6_cap;

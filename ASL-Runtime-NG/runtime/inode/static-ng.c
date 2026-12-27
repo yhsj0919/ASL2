@@ -122,8 +122,9 @@ static int ng_listener(int trace_go) {
         GO_TRACE(getsockname), GO_TRACE(getpeername),
         BPF_JUMP(BPF_JMP|BPF_JEQ|BPF_K,SYS_setresuid,0,1),
         BPF_STMT(BPF_RET|BPF_K,(trace_go && ng_peer_view)?SECCOMP_RET_USER_NOTIF:SECCOMP_RET_ALLOW),
-        BPF_JUMP(BPF_JMP|BPF_JEQ|BPF_K,SYS_prctl,0,5),
+        BPF_JUMP(BPF_JMP|BPF_JEQ|BPF_K,SYS_prctl,0,6),
         BPF_STMT(BPF_LD|BPF_W|BPF_ABS,offsetof(struct seccomp_data,args[0])),
+        BPF_JUMP(BPF_JMP|BPF_JEQ|BPF_K,0x4e475841,2,0),
         BPF_JUMP(BPF_JMP|BPF_JEQ|BPF_K,NG_JOB_SHM,1,0),
         BPF_JUMP(BPF_JMP|BPF_JEQ|BPF_K,NG_GUEST_EXEC_VIEW,0,1),
         BPF_STMT(BPF_RET|BPF_K,(trace_go && ng_peer_view)?SECCOMP_RET_USER_NOTIF:SECCOMP_RET_ALLOW),
@@ -132,6 +133,18 @@ static int ng_listener(int trace_go) {
         BPF_STMT(BPF_RET|BPF_K,(trace_go && ng_peer_view && ng_nl_enabled)?SECCOMP_RET_USER_NOTIF:SECCOMP_RET_ALLOW),
         BPF_JUMP(BPF_JMP|BPF_JEQ|BPF_K,SYS_getsockopt,0,1),
         BPF_STMT(BPF_RET|BPF_K,(trace_go && ng_peer_view)?SECCOMP_RET_TRACE:SECCOMP_RET_ALLOW),
+        BPF_JUMP(BPF_JMP|BPF_JEQ|BPF_K,SYS_listxattr,0,1),
+        BPF_STMT(BPF_RET|BPF_K,(trace_go && ng_mount_enabled)?SECCOMP_RET_USER_NOTIF:SECCOMP_RET_ALLOW),
+        BPF_JUMP(BPF_JMP|BPF_JEQ|BPF_K,SYS_flistxattr,0,1),
+        BPF_STMT(BPF_RET|BPF_K,(trace_go && ng_mount_enabled)?SECCOMP_RET_USER_NOTIF:SECCOMP_RET_ALLOW),
+        BPF_JUMP(BPF_JMP|BPF_JEQ|BPF_K,SYS_lsetxattr,0,1),
+        BPF_STMT(BPF_RET|BPF_K,(trace_go && ng_mount_enabled)?SECCOMP_RET_USER_NOTIF:SECCOMP_RET_ALLOW),
+        BPF_JUMP(BPF_JMP|BPF_JEQ|BPF_K,SYS_removexattr,0,1),
+        BPF_STMT(BPF_RET|BPF_K,(trace_go && ng_mount_enabled)?SECCOMP_RET_USER_NOTIF:SECCOMP_RET_ALLOW),
+        BPF_JUMP(BPF_JMP|BPF_JEQ|BPF_K,SYS_lremovexattr,0,1),
+        BPF_STMT(BPF_RET|BPF_K,(trace_go && ng_mount_enabled)?SECCOMP_RET_USER_NOTIF:SECCOMP_RET_ALLOW),
+        BPF_JUMP(BPF_JMP|BPF_JEQ|BPF_K,SYS_fremovexattr,0,1),
+        BPF_STMT(BPF_RET|BPF_K,(trace_go && ng_mount_enabled)?SECCOMP_RET_USER_NOTIF:SECCOMP_RET_ALLOW),
         BPF_JUMP(BPF_JMP|BPF_JEQ|BPF_K,SYS_llistxattr,2,0),
         BPF_JUMP(BPF_JMP|BPF_JEQ|BPF_K,SYS_lgetxattr,1,0),
         BPF_JUMP(BPF_JMP|BPF_JEQ|BPF_K,SYS_statfs,0,1),
@@ -402,9 +415,9 @@ static int ng_step_links(struct ng_go_task *job,char *path,int follow){
     strcpy(path,base);return 0;
 }
 static int ng_step_path(struct ng_go_task *job,pid_t tid,int dir,char path[PATH_MAX]){
-    if(!job || !job->mounts.bridge || !job->mounts.bridge->build_step || !*path)return 0;
+    if(!job || !job->mounts.bridge || !*path)return 0;
     struct ng_bridge *b=job->mounts.bridge;
-    if(!b->nvol)return 0;
+    if(!b->nvol || (!b->build_step && !b->nested))return 0;
     if(path[0]!='/'){
         char base[PATH_MAX],here[PATH_MAX],joined[PATH_MAX];
         unsigned ix;
@@ -696,6 +709,139 @@ static int ng_job_dns(int source,int embedded) {
         return ng_finish(fd,-1);
     return fd;
 }
+/* Only expose guest-owned attributes. Never enumerate Android labels or
+ * internal inode keys. All operations use the same pinned object. */
+static int ng_job_permit(struct ng_go_task *j,int fd,const struct stat *s,int want){
+    if(!j->euid || !want)return 0;
+    int bits=(s->st_mode>>(j->euid==s->st_uid?6:ng_step_group(j,s->st_gid)?3:0))&7;
+    if(j->euid!=s->st_uid){
+        struct ng_acl acl;
+        int n=ng_acl_op(fd,0,0,&acl,sizeof(acl),0);
+        if(n<0 && errno!=ENODATA && errno!=ENOTSUP)return -1;
+        if(n>0){
+            int mask=(s->st_mode>>3)&7,matched=0;
+            bits=s->st_mode&7;
+            for(int i=0;i<(n-4)/8;i++){
+                struct ng_entry e=acl.entries[i];
+                if(e.tag==2 && e.id==j->euid){bits=e.bits&mask;break;}
+                if((e.tag==4 || e.tag==8) && ng_step_group(j,e.tag==4?s->st_gid:e.id)){
+                    if(!matched)bits=0;
+                    matched=1;
+                    if((e.bits&mask&want)==want)bits=want;
+                }
+            }
+        }
+    }
+    if((bits&want)==want)return 0;
+    errno=EACCES;return -1;
+}
+
+static int ng_job_attr_fd(struct ng_go_task *j,pid_t pid,int nr,const __u64 *a,int change){
+    struct ng_bridge *b=j->mounts.bridge;
+    int image=j->mounts.anchor-1;
+    if(!b || image<0){errno=EPERM;return -1;}
+    if(nr==SYS_fgetxattr || nr==SYS_fsetxattr || nr==SYS_flistxattr || nr==SYS_fremovexattr){
+        int fd=ng_child_fd(pid,a[0],0);
+        if(fd<0)return -1;
+        char here[PATH_MAX],base[PATH_MAX];
+        if(ng_mount_location(fd,here))return ng_finish(fd,-1);
+        /* Promoted files live in the inode store. Resolve its validated
+         * guest name before testing membership in any mount. */
+        size_t prefix=g_ddnatv_root_len;
+        if(prefix && !strncmp(here,g_ddnatv_root,prefix) &&
+           !strncmp(here+prefix,"/var/lib/ng-inode/objects/",26)){
+            ssize_t len=ng_display_inode_name(here+prefix,strlen(here+prefix),sizeof(here)-prefix-1);
+            if(len<0){errno=ESTALE;return ng_finish(fd,-1);}
+            here[prefix+len]=0;
+        }
+        for(unsigned i=0;i<=b->nvol;i++){
+            int img=i==b->nvol;
+            if(!img && b->volumes[i].kind)continue;
+            if(ng_mount_location(img?image:b->volumes[i].fd,base))continue;
+            size_t n=strlen(base);
+            if(strncmp(here,base,n)||(here[n]&&here[n]!='/'))continue;
+            if(change && (img?!b->writable_image:b->volumes[i].readonly)){
+                errno=EROFS;return ng_finish(fd,-1);
+            }
+            return fd;
+        }
+        errno=ENOTSUP;return ng_finish(fd,-1);
+    }
+    char path[PATH_MAX],ref[32];
+    if(ng_string(pid,a[0],path,sizeof(path)))return -1;
+    if(!*path){errno=ENOENT;return -1;}
+    if(ng_step_path(j,pid,AT_FDCWD,path))return -1;
+    int follow=nr==SYS_getxattr || nr==SYS_setxattr || nr==SYS_listxattr || nr==SYS_removexattr;
+    if(*path=='/' && ng_image_resolve(image,path,follow,b))return -1;
+    int ix=ng_deepest_mount(b,path);
+    if(ix>=0 && b->volumes[ix].kind){errno=ENOTSUP;return -1;}
+    int root=ng_volume_at(b,pid,AT_FDCWD,path);
+    if(change && (root<0?!b->writable_image:ng_readonly_volume(b,root))){errno=EROFS;return -1;}
+    int parent=ng_mount_parent(root<0?image:root,pid,AT_FDCWD,path,1);
+    if(parent<0)return -1;
+    int fd=ng_reference(parent,path,ref)?ng_guest_open(ref,O_RDONLY|O_CLOEXEC,0):
+        ng_store_open(parent,path,O_RDONLY|O_NOFOLLOW|O_NONBLOCK|O_CLOEXEC);
+    if(fd<0 && errno==ELOOP && !follow)errno=change?EPERM:ENODATA;
+    return ng_finish(parent,fd);
+}
+
+static int ng_job_attr(struct ng_go_task *j,pid_t pid,int nr,const __u64 *a){
+    static const char prefix[]="user.ng.oci.";
+    static const char *const keys[]={"system.posix_acl_access","system.posix_acl_default"};
+    int list=nr==SYS_listxattr || nr==SYS_llistxattr || nr==SYS_flistxattr;
+    int op=(nr==SYS_setxattr||nr==SYS_lsetxattr||nr==SYS_fsetxattr)?1:
+           (nr==SYS_removexattr||nr==SYS_lremovexattr||nr==SYS_fremovexattr)?2:0;
+    char key[256],stored[256];
+    int acl=-1;
+    if(!list){
+        if(ng_string(pid,a[1],key,sizeof(key)))return -1;
+        if(!strcmp(key,keys[0]))acl=0;
+        else if(!strcmp(key,keys[1]))acl=1;
+        else if(strncmp(key,"user.",5)||!key[5]){errno=ENOTSUP;return -1;}
+        else if(snprintf(stored,sizeof(stored),"%s%s",prefix,key+5)>=sizeof(stored)){errno=ERANGE;return -1;}
+    }
+    size_t n=op==2?0:a[list?2:3];
+    if(n>65536 && op){errno=E2BIG;return -1;}
+    if(n>65536)n=65536;
+    int fd=ng_job_attr_fd(j,pid,nr,a,op);
+    if(fd<0)return -1;
+    struct stat st;
+    if(fstat(fd,&st))return ng_finish(fd,-1);
+    if(!S_ISDIR(st.st_mode)&&!S_ISREG(st.st_mode)){errno=ENOTSUP;return ng_finish(fd,-1);}
+    if(acl>=0 && op && j->euid && j->euid!=st.st_uid){errno=EPERM;return ng_finish(fd,-1);}
+    if(acl<0 && !list && ng_job_permit(j,fd,&st,op?W_OK:R_OK))return ng_finish(fd,-1);
+    char *buf=malloc(list?65600:n+1);
+    if(!buf)return ng_finish(fd,-1);
+    int rc=-1;
+    if(list){
+        int len=ng_host_call(SYS_flistxattr,fd,buf,65536,0,0);
+        if(len<0)goto out;
+        rc=0;
+        for(int i=0;i<len;){
+            size_t k=strlen(buf+i)+1;
+            if(!strncmp(buf+i,prefix,sizeof(prefix)-1)){
+                size_t tail=k-(sizeof(prefix)-1);
+                memcpy(buf+rc,"user.",5);
+                memmove(buf+rc+5,buf+i+sizeof(prefix)-1,tail);
+                rc+=5+tail;
+            }
+            i+=k;
+        }
+        for(int d=0;d<2;d++)if(ng_acl_op(fd,d,0,NULL,0,0)>=0){
+            strcpy(buf+rc,keys[d]);rc+=strlen(keys[d])+1;
+        }
+        if(n && n<rc){errno=ERANGE;rc=-1;}
+    }else{
+        if(op==1 && n && ng_guest_copy(pid,buf,a[2],n,0)!=n){errno=EFAULT;goto out;}
+        if(acl>=0)rc=ng_acl_op(fd,acl,op,buf,n,a[4]);
+        else if(op==2)rc=ng_host_call(SYS_fremovexattr,fd,stored,0,0,0);
+        else if(op)rc=ng_attr_write(fd,NULL,stored,buf,n,a[4]);
+        else rc=ng_attr_read(fd,NULL,stored,buf,n);
+    }
+    if(!op && n && rc>0 && ng_guest_copy(pid,buf,a[list?1:2],rc,1)!=rc){errno=EFAULT;rc=-1;}
+out:
+    free(buf);return ng_finish(fd,rc);
+}
 #endif
 static long ng_static_request(int listener, struct seccomp_notif *q, unsigned *flags,const char *executable) {
     const int nr=q->data.nr;
@@ -743,7 +889,15 @@ static long ng_static_request(int listener, struct seccomp_notif *q, unsigned *f
         job->ids.ruid=ids[0];job->euid=ids[1];job->ids.suid=ids[2];
         return 0;
     }
+    if(nr==SYS_prctl && a[0]==0x4e475841)return ng_mount_enabled?1:0;
     if(job && !job->job_root) job=NULL;
+    /* ARM64 xattr family occupies syscall numbers 5..16. */
+    if(job && nr>=SYS_setxattr && nr<=SYS_fremovexattr)return ng_job_attr(job,pid,nr,a);
+    if(nr==SYS_listxattr || nr==SYS_flistxattr || nr==SYS_lsetxattr ||
+       nr==SYS_removexattr || nr==SYS_lremovexattr || nr==SYS_fremovexattr){
+        if(rooted){errno=ENOTSUP;return -1;}
+        *flags=SECCOMP_USER_NOTIF_FLAG_CONTINUE;return 0;
+    }
 #ifdef SYS_fchmodat2
     if(nr==SYS_fchmodat2) {
         /* Go uses nofollow chmod when unpacking. Never apply guest modes
@@ -1578,6 +1732,19 @@ static long ng_static_request(int listener, struct seccomp_notif *q, unsigned *f
         if(!ng_host_call(SYS_newfstatat,base,path,&raw,AT_SYMLINK_NOFOLLOW,0) && S_ISLNK(raw.st_mode)) {
             char guest[32];
             if(!ng_reference(base,path,guest)) {errno=ELOOP;return ng_finish(base,-1);}
+            /* Check the open before O_TRUNC can alter an existing inode. */
+            if(job->euid && nr==SYS_openat && !(a[2]&O_PATH)){
+                int pin=ng_guest_open(guest,O_RDONLY|O_CLOEXEC,0);
+                if(pin<0)return ng_finish(base,-1);
+                int want=(a[2]&O_ACCMODE)==O_WRONLY?W_OK:(a[2]&O_ACCMODE)==O_RDWR?R_OK|W_OK:R_OK;
+                if(a[2]&O_TRUNC)want|=W_OK;
+                struct stat meta;
+                int rc=fstat(pin,&meta);
+                if(!rc && (volume_fd<0 || ng_attr_read(pin,NULL,acl_key,NULL,0)>=0))
+                    rc=ng_job_permit(job,pin,&meta,want);
+                ng_finish(pin,rc);
+                if(rc)return ng_finish(base,-1);
+            }
             close(base);
             base=AT_FDCWD;
             strcpy(path,guest);
@@ -1675,7 +1842,7 @@ static long ng_static_request(int listener, struct seccomp_notif *q, unsigned *f
         if(job) {
             struct stat st;
             if(fstat(data,&st) || (!S_ISREG(st.st_mode) && !S_ISDIR(st.st_mode)) ||
-               (job->euid && volume_fd<0 && !(st.st_mode & (st.st_uid==job->euid ? S_IRUSR : st.st_gid==job->egid ? S_IRGRP : S_IROTH)))) {
+               (job->euid && volume_fd<0 && !(a[2]&O_PATH) && ng_job_permit(job,data,&st,R_OK))) {
                 close(data);errno=EACCES;break;
             }
         }

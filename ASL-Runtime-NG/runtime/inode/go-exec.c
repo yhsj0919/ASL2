@@ -416,7 +416,8 @@ static int ng_job_plan(struct ng_guest_mount *view,int fs,const char *root,char 
                 const char *old=b->volumes[i].target;
                 size_t m=strlen(old),k=m<n?m:n;
                 if(!strncmp(old,target,k) && (m==n || old[k]=='/' || target[k]=='/')){
-                    if(m==n || !b->build_step || legacy)return -1;
+                    if(m==n || legacy)return -1;
+                    b->nested=1;
                     char parent=m<n?b->volumes[i].kind:*line;
                     if(strchr("FAS",parent) && parent)return -1;
                 }
@@ -500,7 +501,7 @@ static int ng_job_plan(struct ng_guest_mount *view,int fs,const char *root,char 
         }
     }
     // A nested mount shadows its parent regardless of OCI ordering.
-    if(b->build_step)for(unsigned i=1;i<b->nvol;i++){
+    for(unsigned i=1;i<b->nvol;i++){
         __typeof__(b->volumes[0]) v=b->volumes[i];
         unsigned j=i;
         while(j && strlen(b->volumes[j-1].target)<strlen(v.target)){

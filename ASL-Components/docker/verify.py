@@ -136,9 +136,11 @@ def verify_image(folder, distro):
     for count in (1, 2):
         require(len(re.findall(r"LOCKED-CACHE-EXDEV-" + str(count) + r"\b", text)) == 1,
                 distro + " concurrent cache writer " + str(count))
+    if "NESTED-OK" not in text:
+        print(distro, "nested stdout missing before logcat; checking the independent next-step checkpoint")
     for marker in ("IMAGE PASS snapshot EROFS unmount", "IMAGE PASS activation SIGURG", "IMAGE PASS native snapshot EROFS unmount",
                    "INTERRUPT-42", "RECOVERED-OK", "FILE-BIND-OK", "SECRET-OK", "DIR-CURSORS-OK", "DIR-LINKS-OK",
-                   "CROSS-PATH-OK", "MEMORY-OK", "SSH-SIGNED-OK", "SSH-LIST-OK", "STEP-CLEAN", "NESTED-OK", "TMPFS-QUOTA-OK", "FIRST-DIRTY-OK",
+                   "CROSS-PATH-OK", "MEMORY-OK", "SSH-SIGNED-OK", "SSH-LIST-OK", "STEP-CLEAN", "NESTED-CHECKPOINT", "TMPFS-QUOTA-OK", "FIRST-DIRTY-OK",
                    "MMAP-BUDGET-OK", "PARALLEL-BUDGET-OK", "INODE-BUDGET-OK", "MULTIUSER-OK", "EXTRA-GROUP-OK",
                    "WORKDIR /sample/work", "COPY --chmod=0644 BuildWeb.java", "RUN --mount=type=bind",
                    "--mount=type=cache", "jdk.compiler/com.sun.tools.javac.Main", "WORKDIR-EROFS-CACHE-cli", "BUILD-DNS-TCP-OK",

@@ -8,7 +8,7 @@
 | 构建入口 | 本地 Docker 29.9.3、VFS、原版 BuildKit，docker build 和 docker compose build 无需手写网络参数，不使用经典构建器 | 依赖 NG 的 CLI/Compose 入口、监督器、私有 OCI 工作者与网络服务。原版 CLI 直连、buildx 独立构建器、远端、Compose stdin、up --build 和自定义上下文不在本轮保证内 |
 | 默认构建网络 | NG 适配入口在本地默认构建时为 BuildKit 选择 host 传输，私有 OCI 父进程为联网的 RUN 注册 NG 默认网桥成员和独立 DNS、路由视图，生命周期跟随子进程。构建内解析 example.com 并连接 TCP 443 | Android 未创建内核网桥。Compose 的网络默认值在内存中的配置副本补入。显式参数和自定义构建器不应被重写。逐条 RUN 网络选择和外部参数的优先级组合尚未全测，隔离要求严格时不使用本地适配 |
 | 运行目录 | WORKDIR /sample/work，COPY 相对目标，Java 从工作目录读文件。普通容器继承该工作目录，镜像内查找链接 | 仍需绝对 OCI cwd。已验证相对 PATH、./bin/pwd、readlink 和 find 恢复目录。深层链接、跨挂载 cwd 和复杂脚本未穷尽 |
-| 普通只读卷和元数据 | 三套空间验证 Docker -v 卷名:/store:ro，拒写、拒删、拒 chmod，test -w 为假。重挂可写，跨卷 mv 和 sed -i 保留 0640 | 不保证递归子挂载。容器 xattr 返回 EOPNOTSUPP，未实现 ACL 和文件能力的复制 |
+| 普通只读卷和元数据 | 三套空间验证 Docker -v 卷名:/store:ro，拒写、拒删、拒 chmod，test -w 为假。重挂可写，跨卷 mv 和 sed -i 保留 0640 | 普通目录卷按最长目标匹配。user.* 和 POSIX ACL 由 NG 代理。未覆盖递归传播、文件能力和完整镜像层导入导出 |
 | 受限目录解包 | Ubuntu 26.04，verify-dir-mode.sh 验证父目录 0000、子目录 0555 导入及导出，dockurr/windows ARM64 各层拉取成功 | 仅覆盖已测解包路径，fchmodat2 其他形式依赖调用方回退 |
 | 容器 init 与进程信息 | tini -s 使用内核子回收与自身进程组。容器读同任务树 status，容器外 /proc/1/status 返回 ENOENT。只读 mountinfo、mounts 和 statfs 支持查询普通卷 | 部分字段与文件系统类型，未覆盖所有虚拟挂载。CPU 拓扑仍不全 |
 | ARM64 虚拟化（已终止） | 历史实验 以镜像内 QEMU 11.1 TCG 启动 UEFI，QMP running，TianoCore 画面确认 | 未直接获得 KVM。AVF 测试和容器 QEMU 是独立路径。上游 WebSocket 初始化、find 工作目录恢复仍受限 |

@@ -21,7 +21,15 @@ foreach ($phase in 'host','image') {
     if ($owner -notmatch '^\d+$') { throw 'Missing QA process' }
     $log = Join-Path $Logs "$phase-$Distro.log"
     for ($i=0; $i -lt 120; $i++) {
-        $lines = adb -s $Serial logcat -d --pid=$owner -s NGDockerQA:I
+        $events = adb -s $Serial logcat -d --pid=$owner -s NGDockerQA:I
+        $lines = @($events)
+        if ($events -match 'TRIAL_ERROR|END .* image code=0|HOST-ARMED' -or $i % 4 -eq 3) {
+            $raw = @(adb -s $Serial exec-out run-as $package cat "cache/build-$cycle.log")
+            if ($raw -match 'NGDockerQA: IMAGE ') {
+                $events | Set-Content -Encoding utf8 -LiteralPath "$log.logcat"
+                $lines = @($raw) + @($events | Where-Object { $_ -notmatch 'NGDockerQA *: IMAGE ' })
+            }
+        }
         $lines | Set-Content -Encoding utf8 -LiteralPath $log
         if ($lines -match 'TRIAL_ERROR') { throw "Failed QA. See $log" }
         if ($phase -eq 'host' -and ($lines -match 'IMAGE #\d+ [0-9.]+ HOST-ARMED')) {
@@ -44,6 +52,7 @@ foreach ($phase in 'host','image') {
         Start-Sleep -Seconds 1
     }
     if ($i -eq 120) { throw "Timed out. See $log" }
+    Invoke-QADevice "run-as $package rm -f cache/build-$cycle.log"
 }
 Invoke-QADevice "run-as $package sh -c 'test ! -e $root/run/asl-docker/build-steps/$key && test ! -e $root/var/lib/asl-docker/engine/buildkit/executor/$key'"
 Invoke-QADevice "run-as $package sh -c 'test ! -e $empty && test ! -e $records/$stub && test ! -e $incomplete'"
