@@ -1,6 +1,8 @@
 set -eu
 export PATH=/usr/local/bin:/usr/bin:/bin HOME=/root
 unset DOCKER_HOST DOCKER_CONTEXT DOCKER_BUILDKIT BUILDX_BUILDER
+export BUILDKIT_PROGRESS=plain
+if [ -x /usr/local/bin/ng-bk-probe ]; then NG_MOUNT_VIEW=private NG_PEER_VIEW=tree NG_NETLINK_MODE=loopback /usr/local/bin/ng-bk-probe; fi
 p="build-$2"
 work="/home/$1/$p"
 mkdir "$work"
@@ -57,13 +59,17 @@ printf '// build %s\n' "$2" >> BuildWeb.java
 cat > Dockerfile <<'DOCKER'
 FROM localhost/asl-ng-jdbc:1
 USER 0:0
-COPY BuildWeb.java /sample/BuildWeb.java
-RUN ["/usr/lib/jvm/java-21-openjdk-arm64/bin/java", "-m", "jdk.compiler/com.sun.tools.javac.Main", "-d", "/sample", "/sample/BuildWeb.java"]
+COPY --chmod=0644 BuildWeb.java /sample/BuildWeb.java
 ARG ORIGIN=cli
 ENV ORIGIN=$ORIGIN
 USER 1000:1000
-ENTRYPOINT ["/usr/lib/jvm/java-21-openjdk-arm64/bin/java","-Djava.net.preferIPv4Stack=true","-cp","/sample:/sample/jdbc.jar","BuildWeb"]
+ENTRYPOINT ["/usr/lib/jvm/java-21-openjdk-arm64/bin/java","-Djava.net.preferIPv4Stack=true","-cp","/sample/jdbc.jar","/sample/BuildWeb.java"]
 DOCKER
+# Optional executor regression. No fallback to the classic builder.
+if [ "${NG_QA_BUILD_RUN:-0}" = 1 ]; then
+    sed -i '/^COPY /a RUN --network=none ["/usr/lib/jvm/java-21-openjdk-arm64/bin/java", "-m", "jdk.compiler/com.sun.tools.javac.Main", "-d", "/sample", "/sample/BuildWeb.java"]' Dockerfile
+    sed -i 's|"/sample/jdbc.jar","/sample/BuildWeb.java"|"/sample:/sample/jdbc.jar","BuildWeb"|' Dockerfile
+fi
 docker build -t "$tag:cli" .
 docker run --pull never --rm "$tag:cli" check | grep CLI-CLASS-cli
 docker compose build

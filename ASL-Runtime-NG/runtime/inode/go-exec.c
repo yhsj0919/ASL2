@@ -542,6 +542,7 @@ static int ng_go_path(pid_t tid, struct user_pt_regs *regs, int *path_errno) {
         regs->regs[index]=at;
         return 1;
     }
+    if(ng_snapshot_path(tid,cd?AT_FDCWD:(int)regs->regs[0],path,0)<0){*path_errno=errno;regs->regs[index]=0;return 1;}
     int dir=ng_child_base(tid,cd?AT_FDCWD:(int)regs->regs[0],path);
     int denied=dir==-1 || ng_search(dir,path,0) || (cd && ng_native_access(dir,path,X_OK));
     int saved=errno;

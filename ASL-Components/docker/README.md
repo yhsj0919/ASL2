@@ -4,7 +4,9 @@
 
 NG 使用同一个 `ng-compose` 二进制提供两个入口。安装到 `/usr/local/bin/docker` 和 `/usr/local/lib/docker/cli-plugins/docker-compose`，相应的原版程序保存在 `/usr/local/libexec/ng-upstream/docker` 和 `/usr/local/libexec/ng-upstream/docker-compose`。独立验收安装流程见 [trial.sh](qa-assets/container/trial.sh)。已有空间升级要保留原版程序，不能把适配入口自身再次复制到上游目录。
 
-本机 NG 引擎正在运行且没有指定其他构建器时，CLI 入口为 build、image build 和 compose 子进程选择 Docker 经典构建器。无需修改终端全局环境、Dockerfile 或 Compose 文件。显式 DOCKER_BUILDKIT、BUILDX_BUILDER、--builder、远端主机和自定义上下文保留原有选择。BuildKit 在该设备的只读绑定挂载阶段返回 EPERM，依赖 BuildKit 的 Dockerfile 尚未覆盖。Docker 29.9.3 已提示经典构建器弃用，升级 Docker 前需复验。
+CLI 和 Compose 继承上游构建器选择。NG 不再注入 DOCKER_BUILDKIT=0。已覆盖 Docker 29.9.3 本地 VFS 的 BuildKit 只读上下文、COPY --chmod、ARG、ENV 和镜像导出。当前示例用 Java 21 源文件模式在启动时编译。Dockerfile 中的 RUN 仍受执行器网桥和可写 rootfs 挂载限制，不能直接替代旧版所有构建。
+
+验收前执行 `GOOS=linux GOARCH=arm64 CGO_ENABLED=0 go build -o ng-bk-probe qa-assets/container/snapshot.go`，在独立空间安装到 /usr/local/bin/ng-bk-probe。日志校验要求读回快照、三种写操作被拒绝、卸载后恢复原目录。可另设 NG_QA_BUILD_RUN=1 在脚本中复测离线 RUN，此项仍待通过。
 
 在带 Dockerfile 和 compose.yaml 的项目目录中可直接执行以下命令。
 

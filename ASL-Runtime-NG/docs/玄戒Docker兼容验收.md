@@ -1,4 +1,14 @@
 # 玄戒本机 Docker 兼容验收
+## 2026-12-27 BuildKit 本地 VFS 只读快照
+
+使用独立包 dev.asl.ng.acceptance。Docker CLI 不再为本机构建注入 DOCKER_BUILDKIT=0。验收脚本清除构建器环境覆盖，用原版 Docker 及 Compose 默认选择，核对 BuildKit 的 COPY --chmod、两次命名和两个不同的镜像 ID。
+
+- 仅在 NG 私有监督树内处理 Docker VFS 层到临时 buildkit-mount 数字目录的绑定。验证目录并持有源 FD，跟踪只读重挂与卸载。处理 O_PATH 后通过调用方 /proc/self/fd 只读重开、属性查询及写入拒绝。不会在 Android 上执行挂载。
+- 探针读回 snapshot，写入、建目录、删除均须返回 EROFS，卸载后目标不再显示源文件。只覆盖受管调用。相对 FD 根据源路径归属判断，挂载期间可能限制通过原始源目录 FD 的写入。未实现任意挂载、完整跨挂载路径解析或卸载后所有已打开 FD 的挂载属性。不能作为安全边界。
+- Android 拒绝全局统计时，私有引擎的 /proc/stat 只给出请求进程的用户和系统 CPU ticks。不可读的 CPU、内存和 IO 压力文件按缺失处理。不能据此计算整机 CPU 利用率。
+- 首次尝试原始 RUN 遇到 network bridge not found。改为 RUN --network=none 后，执行器的可写 rootfs 绑定返回 EPERM。保留 NG_QA_BUILD_RUN=1 复测。主用例改为 Java 21 源文件运行，构建时复制源码，容器启动时编译。下方经典构建器结果仅为历史记录。
+- 开发过程中两次 CLI 容器激活返回 guest execution view EPERM，后续重测成功，尚未确定偶发原因。PostgreSQL 的 IPv6 通配监听出现权限提示，业务链路按 IPv4 核验。
+
 
 ## 2026-12-27 Dockerfile 编译 Java Web 与 PostgreSQL
 

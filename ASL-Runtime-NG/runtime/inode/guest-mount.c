@@ -115,9 +115,137 @@ static int ng_dir_beneath(int anchor,const char *path) {
     }
     return here;
 }
+// Private to the supervised engine tree. A VFS snapshot is pinned until
+// detach. Never create a link at the target or make a host mount.
+/* Restricted Android builds deny global CPU counters. Report only the
+ * requesting process's user/system ticks, not fabricated host totals. */
+static int ng_engine_stat(pid_t tid) {
+    char path[64],buf[4096];
+    snprintf(path,sizeof(path),"/proc/%d/status",tid);
+    int pid=tid;
+    for(int i=0;i<2;i++){
+        int f=ng_host_call(SYS_openat,AT_FDCWD,path,O_RDONLY|O_CLOEXEC,0,0);
+        if(f<0)return -1;
+        long n=ng_host_call(SYS_read,f,buf,sizeof(buf)-1,0,0);
+        ng_finish(f,n);
+        if(n<=0)return -1;
+        buf[n]=0;
+        if(!i){
+            char *id=strstr(buf,"\nTgid:");
+            if(!id || sscanf(id+6,"%d",&pid)!=1){errno=EIO;return -1;}
+            snprintf(path,sizeof(path),"/proc/%d/stat",pid);
+        }
+    }
+    char *p=strrchr(buf,')');
+    if(p)p+=1;
+    for(int field=3;p && field<14;field++)p=strchr(p+1,' ');
+    unsigned long long user,system;
+    if(!p || sscanf(p,"%llu %llu",&user,&system)!=2){errno=EIO;return -1;}
+    int n=snprintf(buf,sizeof(buf),"cpu  %llu 0 %llu 0 0 0 0 0 0 0\n",user,system);
+    int fd=ng_host_call(SYS_memfd_create,"ng-engine-cpu",MFD_CLOEXEC|MFD_ALLOW_SEALING,0,0,0);
+    if(fd<0)return -1;
+    if(ng_host_call(SYS_write,fd,buf,n,0,0)!=n || lseek(fd,0,SEEK_SET)<0 ||
+       fcntl(fd,F_ADD_SEALS,F_SEAL_WRITE|F_SEAL_SHRINK|F_SEAL_GROW|F_SEAL_SEAL)<0)return ng_finish(fd,-1);
+    return fd;
+}
+struct ng_snapshot {
+    struct ng_snapshot *next;
+    int fd;
+    char target[PATH_MAX];
+    char source[PATH_MAX];
+};
+static struct ng_snapshot *ng_snapshots;
+static void ng_snapshot_remove(struct ng_snapshot **at){
+    struct ng_snapshot *v=*at;
+    *at=v->next;close(v->fd);free(v);
+}
+static int ng_snapshot_mount(pid_t tid,int op,uintptr_t src,uintptr_t dst,unsigned long flags){
+    char path[PATH_MAX],source[PATH_MAX];
+    if(op!=SYS_mount && op!=SYS_umount2)return -2;
+    if(ng_string(tid,op==SYS_mount?dst:src,path,sizeof(path)))return -1;
+    const char *prefix="/var/lib/asl-docker/engine/tmp/buildkit-mount";
+    if(strncmp(path,prefix,strlen(prefix)))return -2;
+    char *suffix=path+strlen(prefix);
+    if(!*suffix || suffix[strspn(suffix,"0123456789")])return -2;
+    struct ng_snapshot **at=&ng_snapshots;
+    while(*at && strcmp((*at)->target,path))at=&(*at)->next;
+    if(op==SYS_umount2){
+        if(!*at || (dst&~(unsigned long)MNT_DETACH)){errno=EINVAL;return -1;}
+        ng_snapshot_remove(at);return 0;
+    }
+    if(*at){
+        if((flags&~MS_REC)==(MS_REMOUNT|MS_RDONLY|MS_BIND))return 0;
+        errno=EBUSY;return -1;
+    }
+    if((flags&~MS_REC)!=(MS_BIND|MS_RDONLY))return -2;
+    if(ng_string(tid,src,source,sizeof(source)))return -1;
+    const char *base="/var/lib/asl-docker/engine/vfs/dir/";
+    if(strncmp(source,base,strlen(base)))return -2;
+    char *id=source+strlen(base);
+    if(!*id || id[strspn(id,"0123456789abcdefghijklmnopqrstuvwxyz")])return -2;
+    int root=ng_store_open(AT_FDCWD,g_ddnatv_root,O_RDONLY|O_DIRECTORY|O_NOFOLLOW|O_CLOEXEC);
+    if(root<0)return -1;
+    int target=ng_dir_beneath(root,path);
+    if(target<0)return ng_finish(root,-1);
+    close(target);
+    int fd=ng_dir_beneath(root,source);
+    ng_finish(root,fd);
+    if(fd<0)return -1;
+    struct ng_snapshot *v=calloc(1,sizeof(*v));
+    if(!v)return ng_finish(fd,-1);
+    v->fd=fd;strcpy(v->source,source);strcpy(v->target,path);
+    v->next=ng_snapshots;ng_snapshots=v;
+    return 0;
+}
+static int ng_mount_location(int fd,char out[PATH_MAX]);
+static int ng_snapshot_path(pid_t tid,int dir,char *path,int write_access){
+    if(!ng_snapshots)return 0;
+    char ref[80],host[PATH_MAX];
+    if(*path!='/'){
+        if(!write_access)return 0;
+        if(dir==AT_FDCWD)snprintf(ref,sizeof(ref),"/proc/%d/cwd",tid);
+        else snprintf(ref,sizeof(ref),"/proc/%d/fd/%d",tid,dir);
+        long n=ng_host_call(SYS_readlinkat,AT_FDCWD,ref,host,sizeof(host)-1,0);
+        if(n<=0)return 0;
+        host[n]=0;
+    }
+    for(struct ng_snapshot *v=ng_snapshots;v;v=v->next){
+        if(*path!='/'){
+            size_t n=strlen(g_ddnatv_root);
+            if(strncmp(host,g_ddnatv_root,n))continue;
+            const char *sub=host+n;
+            if(n && g_ddnatv_root[n-1]=='/')sub--;
+            size_t m=strlen(v->source);
+            if(strncmp(sub,v->source,m)||(sub[m] && sub[m]!='/'))continue;
+        }else{
+            size_t n=strlen(v->target);
+            if(strncmp(path,v->target,n)||(path[n]&&path[n]!='/'))continue;
+            if(!write_access){
+                if(ng_mount_location(v->fd,host))return -1;
+                size_t rootlen=strlen(g_ddnatv_root);
+                if(rootlen && g_ddnatv_root[rootlen-1]=='/')rootlen--;
+                if(strncmp(host,g_ddnatv_root,rootlen)||strcmp(host+rootlen,v->source)){
+                    errno=ESTALE;return -1;
+                }
+                size_t m=strlen(v->source);
+                if(m+strlen(path+n)>=PATH_MAX){errno=ENAMETOOLONG;return -1;}
+                memmove(path+m,path+n,strlen(path+n)+1);memcpy(path,v->source,m);
+                return 1;
+            }
+        }
+        errno=EROFS;return -1;
+    }
+    return 0;
+}
+static int ng_snapshot_fd(pid_t tid,int fd){
+    char empty[1]={0};
+    return ng_snapshot_path(tid,fd,empty,1)<0;
+}
 static int ng_mount_op(struct ng_guest_mount *view,pid_t tid,int op,
                        uintptr_t source,uintptr_t dest,unsigned long flags) {
     if(ng_mount_enabled && view && !view->rooted) {
+        int snap=ng_snapshot_mount(tid,op,source,dest,flags);
+        if(snap!=-2)return snap;
         int result=ng_domain_binding(tid,op,source,dest,flags);
         if(result!=-2) return result;
     }

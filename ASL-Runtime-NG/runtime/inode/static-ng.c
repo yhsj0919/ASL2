@@ -498,6 +498,7 @@ static long ng_static_request(int listener, struct seccomp_notif *q, unsigned *f
         char path[PATH_MAX],key[256],proc[64];
         if(ng_string(pid,a[0],path,sizeof(path))) return -1;
         if(!*path) {errno=ENOENT;return -1;}
+        if(!rooted && ng_snapshot_path(pid,AT_FDCWD,path,0)<0)return -1;
         if(nr==SYS_lgetxattr) {
             if(ng_string(pid,a[1],key,sizeof(key))) return -1;
             /* Don't expose the object store's user.ng.* metadata, Android
@@ -576,6 +577,7 @@ static long ng_static_request(int listener, struct seccomp_notif *q, unsigned *f
         char target[PATH_MAX],link[PATH_MAX];
         if(ng_string(pid,a[0],target,sizeof(target)) || ng_string(pid,a[2],link,sizeof(link))) return -1;
 #ifndef NG_SCOPED_ABI
+        if(!rooted && ng_snapshot_path(pid,a[1],link,1)<0)return -1;
         if(job && (!job->mounts.bridge || !job->mounts.bridge->writable_image ||
             !strncmp(target,".ng-ref-",8))) {errno=EPERM;return -1;}
         if(job && ng_image_resolve(mount_view->anchor-1,link,0,job->mounts.bridge)) return -1;
@@ -597,6 +599,7 @@ static long ng_static_request(int listener, struct seccomp_notif *q, unsigned *f
         if(!a[1] && (a[3] || (int)a[0]==AT_FDCWD)) {errno=EINVAL;return -1;}
         int dir;
 #ifndef NG_SCOPED_ABI
+        if(!rooted && ng_snapshot_path(pid,a[0],name,1)<0)return -1;
         if(rooted && *name && (a[3]&AT_SYMLINK_NOFOLLOW))
             dir=ng_mount_parent(mount_view->anchor-1,pid,a[0],name,1);
         else
@@ -661,6 +664,7 @@ static long ng_static_request(int listener, struct seccomp_notif *q, unsigned *f
     case SYS_fchmod:
     case SYS_fchown: {
 #ifndef NG_SCOPED_ABI
+        if(!rooted && ng_snapshot_fd(pid,a[0]))return -1;
         if(job) {
             if(!job->mounts.bridge || !job->mounts.bridge->writable_image) {errno=EROFS;return -1;}
             int pin=ng_child_fd(pid,a[0],0);
@@ -710,11 +714,17 @@ static long ng_static_request(int listener, struct seccomp_notif *q, unsigned *f
         if(set && ng_guest_copy(pid,&value,a[2],n,0)!=(ssize_t)n) { errno=EFAULT; return -1; }
         int r;
         if(byfd) {
+#ifndef NG_SCOPED_ABI
+            if(!rooted && set && ng_snapshot_fd(pid,a[0]))return -1;
+#endif
             int fd=ng_child_fd(pid,a[0],0);
             if(fd<0) return -1;
             r=ng_finish(fd,ng_acl_op(fd,def,set,&value,n,a[4]));
         } else {
             if(ng_string(pid,a[0],path,sizeof(path))) return -1;
+#ifndef NG_SCOPED_ABI
+            if(!rooted && ng_snapshot_path(pid,AT_FDCWD,path,set)<0)return -1;
+#endif
             r=ng_acl_path(path,def,set,&value,n,a[4]);
         }
         if(!set && n && r>0 && ng_guest_copy(pid,&value,a[2],r,1)!=r) { errno=EFAULT; return -1; }
@@ -724,6 +734,10 @@ static long ng_static_request(int listener, struct seccomp_notif *q, unsigned *f
     int volume_fd=-1;
     if(nr!=SYS_fstat && ng_string(pid,a[1],path,sizeof(path))) return -1;
 #ifndef NG_SCOPED_ABI
+    if(!rooted && nr!=SYS_fstat && ng_snapshot_path(pid,a[0],path,
+        nr==SYS_openat ? !!(a[2]&(O_ACCMODE|O_CREAT|O_TRUNC|O_APPEND)) :
+        nr!=SYS_newfstatat && nr!=SYS_statx && nr!=SYS_readlinkat &&
+        !((nr==SYS_faccessat||nr==SYS_faccessat2)&&!(a[2]&W_OK)))<0)return -1;
     if(job && (int)a[0]>=0 && (nr==SYS_fstat ||
        (nr==SYS_newfstatat && !*path && (a[3]&AT_EMPTY_PATH)) ||
        (nr==SYS_statx && !*path && (a[2]&AT_EMPTY_PATH)))) {
@@ -933,6 +947,13 @@ static long ng_static_request(int listener, struct seccomp_notif *q, unsigned *f
             strspn(suffix+4,"0123456789")==strlen(suffix+4) && strlen(suffix+4)<=10) {
             struct stat own;
             snprintf(dst,sizeof(dst),"/proc/%d/fd/%.10s",pid,suffix+4);
+            /* BuildKit reopens its O_PATH pin through its own procfs table. */
+            if(!rooted && ng_snapshots && strtoul(suffix+4,NULL,10)<=INT_MAX &&
+               ng_snapshot_fd(pid,atoi(suffix+4))){
+                if(a[2]&(O_ACCMODE|O_CREAT|O_TRUNC)){errno=EROFS;return -1;}
+                *flags=SECCOMP_USER_NOTIF_FLAG_CONTINUE;
+                return 0;
+            }
             if (!ng_host_call(SYS_newfstatat,AT_FDCWD,dst,&own,0,0) && S_ISFIFO(own.st_mode)) {
                 *flags=SECCOMP_USER_NOTIF_FLAG_CONTINUE;
                 return 0;
@@ -967,6 +988,14 @@ static long ng_static_request(int listener, struct seccomp_notif *q, unsigned *f
 #endif
                 data = openat(base, path, a[2]|(rooted?O_NOFOLLOW:0), a[3]);
         }
+#ifndef NG_SCOPED_ABI
+        /* PSI is optional. Do not expose inaccessible host PSI as a guest capability. */
+        if(data<0 && errno==EACCES && ng_mount_enabled && !rooted &&
+           (!strcmp(path,"/proc/pressure/cpu") || !strcmp(path,"/proc/pressure/io") ||
+            !strcmp(path,"/proc/pressure/memory")))errno=ENOENT;
+        if(data<0 && errno==EACCES && ng_mount_enabled && !rooted && !strcmp(path,"/proc/stat") &&
+           !(a[2]&(O_ACCMODE|O_CREAT|O_TRUNC|O_DIRECTORY)))data=ng_engine_stat(pid);
+#endif
         if(data<0) break;
 #ifndef NG_SCOPED_ABI
         if(job) {
@@ -1008,6 +1037,7 @@ static long ng_static_request(int listener, struct seccomp_notif *q, unsigned *f
         if(ng_string(pid,a[3],dst,sizeof(dst))) break;
         int other;
 #ifndef NG_SCOPED_ABI
+        if(!rooted && ng_snapshot_path(pid,a[2],dst,1)<0)break;
         if(volume_fd>=0) {
             if(ng_image_resolve(mount_view->anchor-1,dst,0,job->mounts.bridge)) break;
             int dstroot=ng_volume_at(job->mounts.bridge,pid,a[2],dst);
@@ -1150,6 +1180,7 @@ static void ng_static_serve(int listener,pid_t child,const char *executable,int 
     if(traced && ng_go_events(child,&status,&done,1)) _exit(125);
     ng_unix_purge(NULL);
     ng_pipe_release(0);
+    while(ng_snapshots)ng_snapshot_remove(&ng_snapshots);
     ng_domain_clear();
 #endif
     if(events>=0) close(events);

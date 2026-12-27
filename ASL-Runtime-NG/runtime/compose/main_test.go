@@ -2,8 +2,6 @@ package main
 
 import (
 	"encoding/json"
-	"os"
-	"path/filepath"
 	"strconv"
 	"strings"
 	"testing"
@@ -54,36 +52,5 @@ func TestReject(t *testing.T) {
 		if translate(s) == nil {
 			t.Fatal(key)
 		}
-	}
-}
-
-func TestLocalBuilderSelection(t *testing.T) {
-	for _, v := range []string{"DOCKER_HOST", "DOCKER_CONTEXT", "DOCKER_BUILDKIT", "BUILDX_BUILDER"} {
-		t.Setenv(v, "")
-	}
-	dir := t.TempDir()
-	t.Setenv("DOCKER_CONFIG", dir)
-	for _, cmd := range []string{"build .", "image build .", "compose build web", "--host unix:///run/docker.sock compose -f x.yaml build"} {
-		if !preferClassic(strings.Fields(cmd)) {
-			t.Fatal(cmd)
-		}
-	}
-	for _, cmd := range []string{"buildx build .", "build --builder remote .", "--context remote build .", "-H tcp://remote:1234 compose build", "images"} {
-		if preferClassic(strings.Fields(cmd)) {
-			t.Fatal(cmd)
-		}
-	}
-	for k, v := range map[string]string{"DOCKER_HOST": "ssh://remote", "DOCKER_CONTEXT": "remote", "DOCKER_BUILDKIT": "1", "BUILDX_BUILDER": "custom"} {
-		t.Setenv(k, v)
-		if preferClassic([]string{"build", "."}) {
-			t.Fatal(k)
-		}
-		t.Setenv(k, "")
-	}
-	if err := os.WriteFile(filepath.Join(dir, "config.json"), []byte(`{"currentContext":"remote"}`), 0600); err != nil {
-		t.Fatal(err)
-	}
-	if preferClassic([]string{"build", "."}) {
-		t.Fatal("remote config")
 	}
 }
