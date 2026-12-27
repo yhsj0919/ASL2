@@ -1,5 +1,21 @@
 # ASL 的本机 Docker 组件
 
+## 本机 Dockerfile 构建
+
+NG 使用同一个 `ng-compose` 二进制提供两个入口。安装到 `/usr/local/bin/docker` 和 `/usr/local/lib/docker/cli-plugins/docker-compose`，相应的原版程序保存在 `/usr/local/libexec/ng-upstream/docker` 和 `/usr/local/libexec/ng-upstream/docker-compose`。独立验收安装流程见 [trial.sh](qa-assets/container/trial.sh)。已有空间升级要保留原版程序，不能把适配入口自身再次复制到上游目录。
+
+本机 NG 引擎正在运行且没有指定其他构建器时，CLI 入口为 build、image build 和 compose 子进程选择 Docker 经典构建器。无需修改终端全局环境、Dockerfile 或 Compose 文件。显式 DOCKER_BUILDKIT、BUILDX_BUILDER、--builder、远端主机和自定义上下文保留原有选择。BuildKit 在该设备的只读绑定挂载阶段返回 EPERM，依赖 BuildKit 的 Dockerfile 尚未覆盖。Docker 29.9.3 已提示经典构建器弃用，升级 Docker 前需复验。
+
+在带 Dockerfile 和 compose.yaml 的项目目录中可直接执行以下命令。
+
+```sh
+docker build -t local-web:dev .
+docker compose build
+docker compose up -d --no-build
+```
+
+独立包用例 `image` 使用本地 `localhost/asl-ng-jdbc:1` 和 `postgres:16-bookworm`。见 [Java 源码、Dockerfile 和构建脚本](qa-assets/container/net-image.sh) 及 [基础 Compose 配置](qa-assets/container/native-pg.yaml)。需空闲的宿主回环端口 18763 和 18764。每轮生成独立项目和标签，清理仅针对本轮资源。按进程保存 image-ubuntu.log、image-debian.log、image-fedora.log，执行 `python verify.py 日志目录 image`。
+
 ## 动态监听回收验收
 
 在独立验收空间同步 ng-oci、ng-network 和 NG hook。使用 Ubuntu 24.04 兼容的 ARM64 工具链执行 `gcc qa-ports.c -o ngports`，将结果放到空间内的 `/tmp/ngports`。准备 ubuntu:24.04 以及空闲的 172.30.87.0/24 和 fd42:87::/64，通过独立包一次性授权运行 `ports`。服务不使用 EXPOSE 或 -p。

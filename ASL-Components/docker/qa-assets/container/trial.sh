@@ -20,6 +20,7 @@ if [ "$1" = ui-install ]; then
     for file in docker dockerd ctr containerd containerd-shim-runc-v2 runc docker-proxy docker-compose docker-buildx ng-oci ng-compose; do
         target=/usr/local/bin/$file
         case "$file" in
+            docker) target=/usr/local/libexec/ng-upstream/docker ;;
             docker-compose) target=/usr/local/libexec/ng-upstream/docker-compose ;;
             docker-buildx) target=/usr/local/lib/docker/cli-plugins/$file ;;
             ng-compose) target=/usr/local/lib/docker/cli-plugins/docker-compose ;;
@@ -40,6 +41,18 @@ if [ "$1" = ui-install ]; then
         [ "${src%% *}" = "${dst%% *}" ] || exit 72
         echo "installed=$dst"
     done
+    # The same NG adapter dispatches the CLI and Compose. Never replace
+    # a different CLI owned by the guest package manager.
+    target=/usr/local/bin/docker
+    [ ! -L "$target" ] || exit 72
+    if [ -e "$target" ]; then
+        cmp -s "$target" bin/docker || cmp -s "$target" bin/ng-compose || exit 72
+    fi
+    stage=$(mktemp /usr/local/bin/.ng-docker.XXXXXX)
+    cp bin/ng-compose "$stage"
+    chmod 755 "$stage"
+    mv -f "$stage" "$target"
+    cmp -s "$target" bin/ng-compose || exit 72
     exit 0
 fi
 if [[ "$1" = ui-* ]]; then

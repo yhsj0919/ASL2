@@ -110,6 +110,22 @@ def verify_web(folder, distro, local_only):
         print(distro, "outbound HTTP OK")
 
 
+def verify_image(folder, distro):
+    text = (folder / f"image-{distro}.log").read_text(encoding="utf-8-sig")
+    require("TRIAL_ERROR" not in text and f"END {distro} image code=0" in text, distro + " image exit")
+    ids = re.search(r"IMAGE BUILT sha256:([0-9a-f]{64}) sha256:([0-9a-f]{64})", text)
+    require(ids and ids.group(1) != ids.group(2), distro + " two distinct local images")
+    pos = 0
+    for marker in ("COPY BuildWeb.java", "jdk.compiler/com.sun.tools.javac.Main", "Running in ",
+                   "Successfully tagged localhost/build-", "CLI-CLASS-cli", "Successfully tagged localhost/build-",
+                   "IMAGE BUILT sha256:", "IMAGE compose-postgres-1", "IMAGE compose-postgres-2",
+                   "IMAGE PASS java-build"):
+        index = text.find(marker, pos)
+        require(index >= 0, distro + " missing " + marker)
+        pos = index + len(marker)
+    print(distro, "Dockerfile RUN javac, CLI, Compose, HTTP and PostgreSQL OK")
+
+
 def verify_ports(folder, distro):
     text = (folder / f"ports-{distro}.log").read_text(encoding="utf-8-sig")
     checks = re.findall(r"PORTS CHECK (\d+) ports=(\d+) bytes=(\d+)", text)
@@ -253,7 +269,9 @@ if __name__ == "__main__":
     cli.add_argument("--distro", choices=["ubuntu", "debian", "fedora"])
     args = cli.parse_args()
     for distro in ([args.distro] if args.distro else ["ubuntu", "debian", "fedora"]):
-        if args.tag == "ports":
+        if args.tag == "image":
+            verify_image(args.logs, distro)
+        elif args.tag == "ports":
             verify_ports(args.logs, distro)
         elif args.tag == "packet":
             verify_packet(args.logs, distro)

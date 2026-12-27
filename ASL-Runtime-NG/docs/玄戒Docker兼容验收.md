@@ -1,5 +1,19 @@
 # 玄戒本机 Docker 兼容验收
 
+## 2026-12-27 Dockerfile 编译 Java Web 与 PostgreSQL
+
+玄戒 M367FC 独立验收包，Docker 客户端和引擎 29.9.3、Compose 5.8.1、Buildx 0.39.1。两种默认构建最初均在读取 Dockerfile 时因 BuildKit 的只读递归绑定挂载返回 EPERM。NG 入口在本机选择经典构建器，原版 CLI 和 Compose 仍负责解析和执行。测试前清除终端的构建器环境变量。另有四项 Compose 单测通过，覆盖远程上下文和显式选择。
+
+| 空间 | CLI 镜像 ID 前缀 | Compose 镜像 ID 前缀 | HTTP 触发的 SQL 写入编号 |
+| --- | --- | --- | --- |
+| Ubuntu 26.04 | 51589b88a015 | b771e78739a0 | 1、2 |
+| Debian 13 | a81b00d1b1ea | 7a81d76381ee | 1、2 |
+| Fedora 43 | 328cd56d2a61 | 942ef8b45593 | 1、2 |
+
+每轮以本地 localhost/asl-ng-jdbc:1 提供 Java 和 JDBC，向新的 BuildWeb.java 加入本轮标识后执行 COPY 和 RUN 编译。CLI 镜像运行输出 CLI-CLASS-cli。Compose 通过 ARG 区分构建结果，可复用编译层。执行 up --no-build --pull never 后比对 Web 容器实际镜像 ID，经 127.0.0.1:18763/sql 访问，应用按服务名 db 连接 postgres:16-bookworm，执行 INSERT RETURNING。各轮清理项目卷、容器、网络与两个测试标签。未执行全局清理。
+
+验收范围限于可信的本地 ARM64 上下文和已导入基础镜像。未覆盖镜像仓库拉取、跨架构构建、BuildKit 缓存挂载或密钥挂载。公网 IPv6 入站继续延后。[复测入口](../../ASL-Components/docker/README.md)
+
 ## 2026-12-27 动态监听数量和生命周期
 
 玄戒独立包使用 ubuntu:24.04 ARM64 客体镜像、不指定发布端口，监听 19000 至 19095。每轮通过重复描述符继续接受连接，关闭最后一个监听描述符后，已接受的连接仍能读写。另用 19400 验证父进程关闭后子进程继续持有、子进程退出后释放。最后在同一容器重新打开 96 个端口并发送 SIGKILL，网关视图消失。

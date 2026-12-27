@@ -10,9 +10,11 @@ import (
 	"fmt"
 	"os"
 	"os/exec"
+	"path/filepath"
 	"sort"
 	"strconv"
 	"strings"
+	"syscall"
 )
 
 const stock = "/usr/local/libexec/ng-upstream/docker-compose"
@@ -227,7 +229,72 @@ func dispatch(args []string) error {
 	}
 	return pass()
 }
+
+// Classic Docker can execute VFS build steps without BuildKit's private
+// bind mounts. Only select it for builds against the local NG engine.
+func preferClassic(args []string) bool {
+	if os.Getenv("DOCKER_BUILDKIT") != "" || os.Getenv("BUILDX_BUILDER") != "" || os.Getenv("DOCKER_CONTEXT") != "" {
+		return false
+	}
+	host := os.Getenv("DOCKER_HOST")
+	for len(args) > 0 && strings.HasPrefix(args[0], "-") {
+		v := args[0]
+		args = args[1:]
+		switch {
+		case v == "-H" || v == "--host":
+			if len(args) == 0 {
+				return false
+			}
+			host = args[0]
+			args = args[1:]
+		case strings.HasPrefix(v, "--host="):
+			host = strings.TrimPrefix(v, "--host=")
+		case v == "--debug" || v == "-D":
+		default:
+			return false
+		}
+	}
+	if len(args) == 0 {
+		return false
+	}
+	if args[0] != "build" && !(args[0] == "image" && len(args) > 1 && args[1] == "build") && args[0] != "compose" {
+		return false
+	}
+	for _, v := range args {
+		if v == "--builder" || strings.HasPrefix(v, "--builder=") {
+			return false
+		}
+	}
+	switch host {
+	case "unix:///run/docker.sock", "unix:///var/run/docker.sock":
+		return true
+	case "":
+		dir := os.Getenv("DOCKER_CONFIG")
+		if dir == "" {
+			dir = filepath.Join(os.Getenv("HOME"), ".docker")
+		}
+		data, err := os.ReadFile(filepath.Join(dir, "config.json"))
+		if os.IsNotExist(err) {
+			return true
+		}
+		var cfg struct{ CurrentContext string }
+		return err == nil && json.Unmarshal(data, &cfg) == nil && (cfg.CurrentContext == "" || cfg.CurrentContext == "default")
+	}
+	return false
+}
 func main() {
+	if filepath.Base(os.Args[0]) == "docker" {
+		args := os.Args[1:]
+		if preferClassic(args) {
+			if info, err := os.Stat("/run/asl-docker/daemon.sock"); err == nil && info.Mode()&os.ModeSocket != 0 {
+				os.Setenv("DOCKER_BUILDKIT", "0")
+			}
+		}
+		if err := syscall.Exec("/usr/local/libexec/ng-upstream/docker", os.Args, os.Environ()); err != nil {
+			fmt.Fprintln(os.Stderr, err)
+			os.Exit(1)
+		}
+	}
 	if err := dispatch(os.Args[1:]); err != nil {
 		if e, ok := err.(*exec.ExitError); ok {
 			os.Exit(e.ExitCode())
