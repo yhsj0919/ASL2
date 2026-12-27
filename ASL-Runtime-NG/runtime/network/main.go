@@ -127,29 +127,131 @@ func rewrite(w http.ResponseWriter, r *http.Request) bool {
 	host := field(m, "HostConfig")
 	mode, _ := host["NetworkMode"].(string)
 	mu.Lock()
-	b, ok := lookup(mode)
-	mu.Unlock()
+	defer mu.Unlock()
 	labels := field(m, "Labels")
-	if labels != nil {
-		delete(labels, label)
+	delete(labels, label)
+	delete(labels, "dev.asl.ng.endpoints")
+	endpoints := field(field(m, "NetworkingConfig"), "EndpointsConfig")
+	networks := map[string][]string{}
+	if b, ok := lookup(mode); ok {
+		networks[b.Id] = nil
 	}
-	if ok {
-		ep := field(field(m, "NetworkingConfig"), "EndpointsConfig")
-		if len(ep) > 1 || len(field(field(ep, mode), "IPAMConfig")) > 0 {
-			reject(w, 400, "NG supports one bridge without static IP")
+	for key, raw := range endpoints {
+		b, ok := lookup(key)
+		if !ok {
+			continue
+		}
+		ep, _ := raw.(obj)
+		if len(field(ep, "IPAMConfig")) > 0 {
+			reject(w, 400, "static IP is unsupported")
 			return false
+		}
+		networks[b.Id] = nil
+		if aliases, ok := ep["Aliases"].([]any); ok {
+			for _, value := range aliases {
+				alias, ok := value.(string)
+				if !ok || !valid.MatchString(alias) {
+					reject(w, 400, "invalid network alias")
+					return false
+				}
+				networks[b.Id] = append(networks[b.Id], alias)
+			}
+		}
+	}
+	if len(networks) > 0 {
+		if len(networks) > 8 || len(networks) < len(endpoints) || host == nil {
+			reject(w, 400, "invalid network set")
+			return false
+		}
+		for k := range endpoints {
+			if _, ok := lookup(k); !ok {
+				reject(w, 400, "unknown bridge")
+				return false
+			}
+		}
+		if mode != "" && mode != "default" {
+			if _, ok := lookup(mode); !ok {
+				reject(w, 400, "mixed network modes")
+				return false
+			}
 		}
 		if labels == nil {
 			labels = obj{}
 			m["Labels"] = labels
 		}
-		labels[label] = b.Id
+		if service := labels["com.docker.compose.service"]; service != nil {
+			if name, ok := service.(string); ok && valid.MatchString(name) {
+				for id := range networks {
+					networks[id] = append(networks[id], name)
+				}
+			}
+		}
+		encoded, _ := json.Marshal(networks)
+		labels["dev.asl.ng.endpoints"] = string(encoded)
 		host["NetworkMode"] = "bridge"
 		delete(m, "NetworkingConfig")
 	}
 	r.Body, r.ContentLength = encode(m)
 	r.TransferEncoding = nil
 	r.Header.Del("Content-Length")
+	return true
+}
+
+// Docker clients send either an array or a set for each filter.
+func matchesNetwork(b bridge, raw string) bool {
+	if raw == "" {
+		return true
+	}
+	var filters obj
+	if json.Unmarshal([]byte(raw), &filters) != nil {
+		return false
+	}
+	for key, rawValues := range filters {
+		var values []string
+		switch v := rawValues.(type) {
+		case map[string]any:
+			for name, enabled := range v {
+				if enabled == true {
+					values = append(values, name)
+				}
+			}
+		case []any:
+			for _, value := range v {
+				if s, ok := value.(string); ok {
+					values = append(values, s)
+				}
+			}
+		default:
+			return false
+		}
+		matched := len(values) == 0
+		for _, v := range values {
+			switch key {
+			case "label":
+				k, want, specified := strings.Cut(v, "=")
+				if actual, ok := b.Labels[k]; !ok || specified && actual != want {
+					return false
+				}
+				matched = true
+			case "driver":
+				matched = matched || v == b.Driver
+			case "scope":
+				matched = matched || v == b.Scope
+			case "type":
+				matched = matched || v == "custom"
+			case "id":
+				matched = matched || strings.HasPrefix(b.Id, v)
+			case "name":
+				ok, _ := regexp.MatchString(v, b.Name)
+				matched = matched || ok
+			default:
+				return false
+			}
+		}
+		if !matched {
+			return false
+		}
+	}
 	return true
 }
 func modify(res *http.Response) error {
@@ -165,11 +267,14 @@ func modify(res *http.Response) error {
 		}
 		mu.Lock()
 		for _, b := range groups {
+			if !matchesNetwork(b, res.Request.URL.Query().Get("filters")) {
+				continue
+			}
 			list = append(list, obj{"Name": b.Name, "Id": b.Id, "Scope": b.Scope, "Driver": b.Driver, "Labels": b.Labels, "Created": b.Created})
 		}
 		mu.Unlock()
 		res.Body, res.ContentLength = encode(list)
-	} else if strings.HasPrefix(p, "/containers/") && strings.HasSuffix(p, "/json") {
+	} else if strings.HasPrefix(p, "/containers/") && strings.Count(p, "/") == 3 && strings.HasSuffix(p, "/json") {
 		var m obj
 		defer res.Body.Close()
 		d := json.NewDecoder(res.Body)

@@ -15,7 +15,9 @@ services:
     environment:
       POSTGRES_PASSWORD: "${NG_TEST_PASSWORD:?required}"
     expose: ["5432"]
-    networks: [backend]
+    networks:
+      backend:
+        aliases: [pg-data]
     volumes:
       - { type: volume, source: sock, target: /run/postgresql, volume: { nocopy: true } }
       - { type: volume, source: temp, target: /tmp, volume: { nocopy: true } }
@@ -23,7 +25,11 @@ services:
   web:
     <<: *common
     depends_on: [db]
-    networks: [backend]
+    networks:
+      frontend:
+        aliases: [portal]
+      backend:
+        aliases: [api-internal]
     ports:
       - "127.0.0.1:18763:18080"
       - { target: 18081, published: "18764", host_ip: "127.0.0.1", protocol: tcp }
@@ -37,6 +43,8 @@ services:
       - { type: volume, source: records, target: /data, volume: { nocopy: true } }
       - audit:/audit
 networks:
+  frontend:
+    driver: bridge
   backend:
     driver: bridge
 volumes:

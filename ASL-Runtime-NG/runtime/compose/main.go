@@ -164,6 +164,10 @@ func run(args []string, input *bytes.Reader, capture bool) ([]byte, error) {
 
 func dispatch(args []string) error {
 	pass := func() error { _, err := run(args, nil, false); return err }
+	// The NG network adapter consumes the upstream Compose endpoint configuration.
+	if info, err := os.Stat("/run/asl-docker/daemon.sock"); err == nil && info.Mode()&os.ModeSocket != 0 {
+		return pass()
+	}
 	if os.Getenv("DOCKER_CONTEXT") != "" || os.Getenv("COMPOSE_FILE") == "-" {
 		return pass()
 	}

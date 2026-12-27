@@ -17,6 +17,7 @@ internal object WebTrial {
                 "Content-Length: ${content?.length ?: 0}\r\n\r\n" + content.orEmpty()
             socket.getOutputStream().write(query.toByteArray())
             val response = socket.getInputStream().readNBytes(4096).decodeToString()
+            if (response.isEmpty()) throw java.net.SocketException("upstream closed before HTTP response")
             check(response.lineSequence().first().contains(" 200 ")) { "$path ${response.take(320)}" }
             return response.substringAfter("\r\n\r\n").trim()
         }
@@ -53,6 +54,15 @@ internal object WebTrial {
                 return output.trim()
             }
         }
+        fun checkNetwork(group: String, query: String) {
+            val script = "cd / && HOME=/root timeout 15 /usr/local/bin/docker -H unix:///run/docker.sock run --rm --pull never --network ${project}_$group ubuntu:24.04 bash -ec '$query'"
+            space.startCommand(listOf("/usr/bin/bash", "-c", script),mapOf("LC_ALL" to "C")).use {
+                it.input().close()
+                val out=it.output().bufferedReader().readText()
+                Log.i("NGDockerQA", "NETWORK $group $query $out")
+                check(it.await().succeeded())
+            }
+        }
         fun checkVolumes(expected: Boolean) {
             check(project.matches(Regex("asl-[0-9a-f]{16}")))
             val script = listOf("/usr/bin/bash", "-c",
@@ -82,7 +92,7 @@ internal object WebTrial {
                         Thread.sleep(1000)
                     } else return id to health
                 }
-                catch (ex: java.net.ConnectException) {
+                catch (ex: java.net.SocketException) {
                     if (it % 20 == 19) {
                         Log.i("NGDockerQA", ex.message.orEmpty())
                         compose("ps -a")
@@ -120,15 +130,32 @@ internal object WebTrial {
                     else compose("logs --tail 8 db")
                     if (nativePg) {
                         check(compose("logs --tail 30 web").contains("Three concurrent PostgreSQL backends"))
+                        checkNetwork("frontend","getent hosts portal && getent hosts web && ! getent hosts api-internal && ! getent hosts pg-data && ! getent hosts db")
+                        checkNetwork("backend","getent hosts api-internal && getent hosts pg-data && getent hosts db && ! getent hosts portal")
                         compose("kill -s SIGKILL db")
                         check(compose("ps -q db").isEmpty())
                         check(request("health") == first.second)
+                        checkNetwork("backend","getent hosts api-internal && ! getent hosts pg-data && ! getent hosts db")
+                        compose("up -d --no-deps --force-recreate --pull never --no-build db")
+                        check(dbId() != before)
+                        val deadline = System.nanoTime() + 55_000_000_000L
+                        while (true) {
+                            val data = runCatching { request("database") }
+                            if (data.isSuccess) {
+                                check(data.getOrThrow() == "$value|web-$value|audit-$value")
+                                break
+                            }
+                            if (System.nanoTime() >= deadline) throw data.exceptionOrNull()!!
+                            Thread.sleep(1000)
+                        }
+                        check(compose("logs --tail 40 db").contains("automatic recovery in progress"))
+                        check(compose("ps -q web") == first.first && request("health") == first.second)
+                        Log.i("NGDockerQA","DB_RECOVERED_SAME_WEB")
                     }
                     compose("down --timeout 3")
                     checkVolumes(true)
                     val after = start()
-                    if (nativePg) check(compose("logs --tail 40 db").contains("automatic recovery in progress"))
-                    else if (postgres) check(compose("logs --tail 8 db").contains("Existing cluster"))
+                    if (postgres && !nativePg) check(compose("logs --tail 8 db").contains("Existing cluster"))
                     check(first.first != after.first && first.second != after.second && dbId() != before)
                     check(request("database") == "$value|web-$value|audit-$value")
                     Log.i("NGDockerQA","BRIDGE_RECREATE_OK")

@@ -9,7 +9,8 @@
  * handles creation, inheritance and exit on its single wait loop. */
 struct ng_bridge {
     unsigned refs, nvol, nbind, npeers;
-    int writable_image, live_dir;
+    int writable_image, live_dir[8];
+    unsigned network_count;
     struct { int pin, number; } pts[32];
     pid_t leader;
     unsigned shm_seq;
@@ -48,7 +49,7 @@ static void ng_mount_release(struct ng_guest_mount *view) {
         for(unsigned i=0;i<b->nvol;i++) close(b->volumes[i].fd);
         for(unsigned i=0;i<16;i++) if(b->shm[i].id) close(b->shm[i].fd);
         for(unsigned i=0;i<32;i++) if(b->pts[i].pin) close(b->pts[i].pin-1);
-        if(b->live_dir) close(b->live_dir-1);
+        for(unsigned i=0;i<b->network_count;i++) close(b->live_dir[i]);
         free(b);
     }
     if(view->root_bind) close(view->root_bind-1);

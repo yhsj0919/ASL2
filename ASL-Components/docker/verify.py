@@ -116,11 +116,15 @@ def verify_native(folder, distro):
     require("TRIAL_ERROR" not in text and f"END {distro} native-pg code=0" in text, distro + " final state")
     for key in ("web", "db"):
         ids = re.findall(rf"NGDockerQA: ps -q {key} ([0-9a-f]{{64}})\b", text)
-        require(len(set(ids)) == 2, distro + " " + key + " replacement")
+        require(len(set(ids)) == (3 if key == "db" else 2), distro + " " + key + " replacement")
+        if key == "web":
+            require(len(ids) >= 3 and ids[0] == ids[-2] != ids[-1], distro + " surviving web")
     pos = 0
     for marker in ("WEB_OUTBOUND HTTP/1.1 200", "BRIDGE_PORTS_OK",
-                   "Three concurrent PostgreSQL backends", "kill -s SIGKILL db",
-                   "automatic recovery in progress", "BRIDGE_RECREATE_OK"):
+                   "Three concurrent PostgreSQL backends", "NETWORK frontend getent hosts portal",
+                   "NETWORK backend getent hosts api-internal && getent hosts pg-data",
+                   "kill -s SIGKILL db", "NETWORK backend getent hosts api-internal && ! getent hosts pg-data",
+                   "automatic recovery in progress", "DB_RECOVERED_SAME_WEB", "BRIDGE_RECREATE_OK"):
         pos = text.find(marker, pos)
         require(pos >= 0, distro + " " + marker)
     require("PGlite" not in text and re.search(r"web-1\s+\| PostgreSQL 16\.", text), distro + " PostgreSQL 16")

@@ -94,36 +94,47 @@ static void ng_go_peer(pid_t tid,struct ng_name_call *call,long result) {
 // Only read atomically published records below the pinned network directory.
 // Refresh on lookup and connect so a running client observes replacements.
 static void ng_live_peers(struct ng_bridge *b) {
-    if(!b || !b->live_dir) return;
+    if(!b || !b->network_count) return;
     b->npeers=0;
     b->hosts[0]=0;
-    int fd=ng_host_call(SYS_openat,b->live_dir-1,".",O_RDONLY|O_DIRECTORY|O_CLOEXEC,0,0);
-    if(fd<0) return;
-    DIR *dir=fdopendir(fd);
-    if(!dir) {close(fd);return;}
-    struct dirent *ent;
     size_t len=0;
-    while(b->npeers<64 && (ent=readdir(dir))) {
-        if(ent->d_name[0]=='.') continue;
-        int f=ng_host_call(SYS_openat,fd,ent->d_name,O_RDONLY|O_NOFOLLOW|O_NONBLOCK|O_CLOEXEC,0,0);
-        if(f<0) continue;
-        char buf[4096],name[64],*save=NULL;
-        ssize_t n=read(f,buf,sizeof(buf)-1);
-        close(f);
-        if(n<=0) continue;
-        buf[n]=0;
-        for(char *line=strtok_r(buf,"\n",&save);line && b->npeers<64;line=strtok_r(NULL,"\n",&save)) {
-            unsigned ip,g,h;
-            if(sscanf(line,"%u %u %u %63[a-zA-Z0-9_.-]",&ip,&g,&h,name)!=4 ||
-               ip>>24!=127 || !g || g>65535 || h<1024 || h>65535) continue;
-            if(len+82>=sizeof(b->hosts)) break;
-            unsigned i=b->npeers++;
-            b->peers[i].ip=b->peers[i].dest=ip;
-            b->peers[i].guest=g;b->peers[i].host=h;
-            len+=snprintf(b->hosts+len,sizeof(b->hosts)-len,"127.%u.%u.%u %s\n",(ip>>16)&255,(ip>>8)&255,ip&255,name);
+    for(unsigned group=0; group<b->network_count; group++) {
+        int fd=ng_host_call(SYS_openat,b->live_dir[group],".",O_RDONLY|O_DIRECTORY|O_CLOEXEC,0,0);
+        if(fd<0) continue;
+        DIR *dir=fdopendir(fd);
+        if(!dir) {close(fd);continue;}
+        struct dirent *ent;
+        while(b->npeers<64 && (ent=readdir(dir))) {
+            if(ent->d_name[0]=='.') continue;
+            int f=ng_host_call(SYS_openat,fd,ent->d_name,O_RDONLY|O_NOFOLLOW|O_NONBLOCK|O_CLOEXEC,0,0);
+            if(f<0) continue;
+            char buf[4096],name[64],*save=NULL;
+            ssize_t n=read(f,buf,sizeof(buf)-1);
+            close(f);
+            if(n<=0) continue;
+            buf[n]=0;
+            for(char *line=strtok_r(buf,"\n",&save);line && b->npeers<64;line=strtok_r(NULL,"\n",&save)) {
+                unsigned ip,g,h;
+                if(sscanf(line,"%u %u %u %63[a-zA-Z0-9_.-]",&ip,&g,&h,name)!=4 ||
+                   ip>>24!=127 || g>65535 || h>65535 || (g && h<1024)) continue;
+                char row[88];
+                int bytes=snprintf(row,sizeof(row),"127.%u.%u.%u %s\n",(ip>>16)&255,(ip>>8)&255,ip&255,name);
+                if(bytes<=0 || bytes>=(int)sizeof(row)) continue;
+                if(!strstr(b->hosts,row) && len+bytes<sizeof(b->hosts)) {
+                    memcpy(b->hosts+len,row,bytes+1);
+                    len+=bytes;
+                }
+                if(!g) continue;
+                unsigned i=0;
+                while(i<b->npeers && (b->peers[i].ip!=ip || b->peers[i].guest!=g)) i++;
+                if(i<b->npeers) continue;
+                b->npeers++;
+                b->peers[i].ip=b->peers[i].dest=ip;
+                b->peers[i].guest=g;b->peers[i].host=h;
+            }
         }
+        closedir(dir);
     }
-    closedir(dir);
 }
 static int ng_job_plan(struct ng_guest_mount *view,int fs,const char *root,char *plan) {
     const char *split=strstr(root,"/vfs/dir/");
@@ -138,12 +149,12 @@ static int ng_job_plan(struct ng_guest_mount *view,int fs,const char *root,char 
         unsigned ip,dest,g,h;
         char name[64],tail;
         if(!legacy && !strncmp(line,"N ",2)) {
-            if(b->live_dir || strlen(line+2)!=64 || strspn(line+2,"abcdef0123456789")!=64) return -1;
+            if(b->network_count>=8 || strlen(line+2)!=64 || strspn(line+2,"abcdef0123456789")!=64) return -1;
             char path[PATH_MAX];
             if(snprintf(path,sizeof(path),"%.*s/ng-live/%s",(int)(split-root),root,line+2)>=(int)sizeof(path)) return -1;
             int fd=ng_dir_beneath(fs,path);
             if(fd<0) return -1;
-            b->live_dir=fd+1;
+            b->live_dir[b->network_count++]=fd;
         } else if(!legacy && !strcmp(line,"W")) {
             if(b->writable_image) return -1;
             b->writable_image=1;

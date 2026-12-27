@@ -1,5 +1,29 @@
 # 玄戒本机 Docker 兼容验收
 
+## 2026-12-27 多网桥、Compose 别名与数据库异常恢复
+
+| 测试空间 | 原 Web 恢复访问 | 整组重建、读回、清理 | 最终退出码 |
+| --- | --- | --- | --- |
+| Ubuntu 26.04 | 12:31:21 | 12:31:54 | 0 |
+| Debian 13 | 12:32:53 | 12:33:24 | 0 |
+| Fedora 43 | 12:35:47 | 12:36:21 | 0 |
+
+表中为设备本地日志时刻。三个空间的最终日志均通过 `verify.py` 独立校验。退出后查验三个空间的 ng-live、网络定义和 ports-* 均无残留文件。
+
+在独立包中执行 [native-pg.yaml](../../ASL-Components/docker/qa-assets/container/native-pg.yaml)。终端通过原版 Compose 处理 YAML。NG 的本地 Docker API 适配服务读取网络端点、别名和服务名，按项目过滤网络列表。OCI 进程为每个加入的网络固定单独目录，按网络发布记录。客体读 hosts 时合并可见名称并去重，同一别名不会因多个端口重复出现。
+
+| 查询位置 | 应能解析 | 不应解析 |
+| --- | --- | --- |
+| frontend | web、portal | api-internal、db、pg-data |
+| backend | web、api-internal、db、pg-data | portal |
+| backend，强制结束数据库后 | api-internal | db、pg-data |
+
+1. 运行一个 Java Web 容器接入前后端，PostgreSQL 16 只接入后端。通过安卓回环 18763 和 18764 读取同一实例的健康标记，检查出站 HTTP 和三个并发 JDBC 后端。由独立 Ubuntu 24.04 客户端在两张网络分别核对名称。
+2. 写入测试数据，执行 `docker compose kill -s SIGKILL db`。检查数据库端点撤销后 Web 仍可访问。通过 `docker compose up -d --no-deps --force-recreate --pull never --no-build db` 单独重建数据库，检查 WAL 自动恢复日志，核对数据库 ID 已变、Web ID 和健康标记未变。通过原 Web 读回数据库、记录卷和审计卷的同一批内容。
+3. 整组 down，保留五个卷。整组 up 后再读回，最后 down -v，确认本次项目卷归零。按进程分别导出 NGDockerQA 日志为 native-ubuntu.log、native-debian.log 和 native-fedora.log，执行 `python ASL-Components/docker/verify.py 日志目录 native`。
+
+边界：单容器在创建时可加入最多八个用户态网络，实测两个。服务发现依赖客体 hosts 刷新，应用自身的 DNS 缓存可能延迟重连。验证的是名称可见性和已声明端口的路由，不能据此认定内核级隔离。异常恢复需要显式重建容器，本轮未测守护进程或安卓断电恢复、运行中热插拔网桥和内置 DNS 服务。下文为历史记录。
+
 ## 2026-12-27 命名网桥、动态服务发现与端口回收
 
 | 空间 | 两轮 TCP | 两轮 UDP | 旧客户端读取新标记 | 退出码 |

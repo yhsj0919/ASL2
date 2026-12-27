@@ -81,7 +81,9 @@ docker compose -p ng-local-demo -f compose.yaml down --timeout 5
 
 预期响应正文为 `NG-BUSYBOX-READ-OK`。端口仅监听本机回环。由 NG 接收连接并把已连接的流交给 BusyBox httpd，受限任务仍然不能自行联网。该模式不具备独立的容器网络或对不可信代码的强隔离。
 
-## Compose 多容器和网桥
+## Compose 多容器和网桥（早期 ASL 导入路径）
+
+以下限制仅描述旧导入路径。使用配套的 NG 网络组件和终端 Compose 时，参见本文末尾的用户态网络组件说明。
 
 在 ASL 的 Compose 入口选择 [bridge.yaml](qa-assets/container/bridge.yaml)。独立组件调用 Docker Compose 的 config，NG 的 [GuestBridge](../../ASL-Runtime-NG/runtime/android/dev/asl/ng/runtime/GuestBridge.kt) 读取标准化配置，编排项目地址、同网服务名、TCP 转发和卷。Docker 按转换后的配置创建容器，NG 监督器固定卷目录并执行路由检查。ASL 展示发布范围和卷路径。
 
@@ -128,8 +130,13 @@ python3 ASL-Components/docker/java-smoke.py --web "$D/openjdk21-arm64.deb" "$D/u
 ```sh
 go build -trimpath -buildvcs=false -o ng-network ASL-Runtime-NG/runtime/network/main.go
 go build -trimpath -buildvcs=false -o ng-oci ASL-Runtime-NG/runtime/oci/main.go
+go build -trimpath -buildvcs=false -o ng-compose ASL-Runtime-NG/runtime/compose/main.go
 ```
 
-将两份可执行文件配套放入测试空间的 `/usr/local/bin`，使用同一提交的 NG 监督器。SpaceEngine 在两个文件都可执行时启动本地网络适配服务。Docker 客户端仍连接 `/run/docker.sock`，守护进程使用 `/run/asl-docker/daemon.sock`。仅限可信空间使用，避免向其他设备开放 Docker API。
+将 ng-network 和 ng-oci 放入测试空间的 `/usr/local/bin`，使用同一提交的 NG 监督器。SpaceEngine 在两个文件都可执行时启动本地网络适配服务。Docker 客户端仍连接 `/run/docker.sock`，守护进程使用 `/run/asl-docker/daemon.sock`。仅限可信空间使用，避免向其他设备开放 Docker API。
+
+将 ng-compose 作为 `/usr/local/lib/docker/cli-plugins/docker-compose`，原版 Compose 位于 `/usr/local/libexec/ng-upstream/docker-compose`。检测到本机网络适配服务的守护进程套接字时，直接转交原版 Compose 处理原始 YAML。NG 从容器创建请求读取各网络的别名和 Compose 服务名。缺少该套接字时保留旧版本兼容逻辑。
+
+用例 `native-pg` 需要 Java JDBC 测试镜像、postgres:16-bookworm、ubuntu:24.04 及 ng-accept.so。Ubuntu 容器用于分别在两个网络检查别名。验收会强制结束本次创建的 PostgreSQL 服务，再单独重建数据库和整组重建。只对独立测试包内随机生成的项目运行。
 
 用独立验收包运行 ContainerTrialActivity 的 `live` 用例。预先导入官方 ARM64 Ubuntu 24.04 镜像，允许访问 Ubuntu 软件源。测试使用随机命名的网络并在结束时删除。具体范围见 [玄戒本机 Docker 兼容验收](../../ASL-Runtime-NG/docs/玄戒Docker兼容验收.md)。

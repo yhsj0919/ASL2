@@ -2,6 +2,8 @@ package main
 
 import (
 	"encoding/json"
+	"io"
+	"net/http"
 	"net/http/httptest"
 	"strings"
 	"testing"
@@ -38,8 +40,50 @@ func TestNetworkCreateTranslation(t *testing.T) {
 		if field(m, "HostConfig")["NetworkMode"] != tc.expected || labels["keep"] != "value" {
 			t.Fatal(m)
 		}
-		if tc.expected == "bridge" && labels[label] != id || tc.expected == "none" && labels[label] != nil {
+		if tc.expected == "bridge" && labels["dev.asl.ng.endpoints"] != `{"`+id+`":null}` || tc.expected == "none" && labels[label] != nil {
 			t.Fatal(labels)
 		}
+	}
+}
+
+func TestAliasesAreScoped(t *testing.T) {
+	front, back := strings.Repeat("a", 64), strings.Repeat("c", 64)
+	groups[front] = bridge{Name: "front", Id: front}
+	groups[back] = bridge{Name: "back", Id: back}
+	defer delete(groups, front)
+	defer delete(groups, back)
+	req := httptest.NewRequest("POST", "/containers/create", strings.NewReader(`{"HostConfig":{"NetworkMode":"front"},"Labels":{"com.docker.compose.service":"web","dev.asl.ng.endpoints":"forged"},"NetworkingConfig":{"EndpointsConfig":{"front":{"Aliases":["portal"]},"back":{"Aliases":["api"]}}}}`))
+	if !rewrite(httptest.NewRecorder(), req) {
+		t.Fatal("rejected")
+	}
+	var m obj
+	if err := json.NewDecoder(req.Body).Decode(&m); err != nil {
+		t.Fatal(err)
+	}
+	var names map[string][]string
+	if err := json.Unmarshal([]byte(field(m, "Labels")["dev.asl.ng.endpoints"].(string)), &names); err != nil {
+		t.Fatal(err)
+	}
+	if len(names) != 2 || strings.Join(names[front], ",") != "portal,web" || strings.Join(names[back], ",") != "api,web" {
+		t.Fatal(names)
+	}
+}
+
+func TestProjectNetworkFilter(t *testing.T) {
+	b := bridge{Name: "project_backend", Labels: map[string]string{"com.docker.compose.project": "project"}}
+	if !matchesNetwork(b, `{"label":{"com.docker.compose.project=project":true}}`) || matchesNetwork(b, `{"label":["com.docker.compose.project=another"]}`) {
+		t.Fatal("project network leak")
+	}
+}
+
+func TestContainerListIsNotInspect(t *testing.T) {
+	req := httptest.NewRequest("GET", "/v1.56/containers/json", nil)
+	res := &http.Response{Request: req, StatusCode: 200, Body: io.NopCloser(strings.NewReader("[]"))}
+	if err := modify(res); err != nil {
+		t.Fatal(err)
+	}
+	data, err := io.ReadAll(res.Body)
+	if err != nil || string(data) != "[]" {
+		t.Fatal(err, string(data))
 	}
 }

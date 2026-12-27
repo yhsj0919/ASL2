@@ -101,7 +101,7 @@ type publication struct{ Proto, Address, Target, Key string }
 // Reserve host endpoints synchronously. The relay owns only these sockets,
 // never the container's PTY, activation pipe or standard streams.
 func (j *job) publish(self string) error {
-	if len(j.Publish) == 0 && j.Live == "" {
+	if len(j.Publish) == 0 && len(j.Live) == 0 {
 		return nil
 	}
 	null, err := os.OpenFile("/dev/null", os.O_RDWR, 0)
@@ -241,7 +241,7 @@ func publishJob(dir string) error {
 			go relayUDP(l, p.Target)
 		}
 	}
-	if j.Live != "" {
+	if len(j.Live) > 0 {
 		for j.alive() {
 			if _, e := os.Stat(filepath.Join(dir, "started")); e == nil {
 				break
@@ -251,14 +251,21 @@ func publishJob(dir string) error {
 		if !j.alive() {
 			return nil
 		}
-		var records strings.Builder
-		for g, h := range j.Ports {
-			fmt.Fprintf(&records, "%d %d %d %s\n", j.BridgeIP, g, h, j.BridgeName)
+		for path, names := range j.Live {
+			var records strings.Builder
+			for _, name := range names {
+				if len(j.Ports) == 0 {
+					fmt.Fprintf(&records, "%d 0 0 %s\n", j.BridgeIP, name)
+				}
+				for g, h := range j.Ports {
+					fmt.Fprintf(&records, "%d %d %d %s\n", j.BridgeIP, g, h, name)
+				}
+			}
+			if err := atomicRecord(path, []byte(records.String())); err != nil {
+				return err
+			}
+			defer os.Remove(path)
 		}
-		if err := atomicRecord(j.Live, []byte(records.String())); err != nil {
-			return err
-		}
-		defer os.Remove(j.Live)
 		data, _ := json.Marshal(j.Publish)
 		if err := atomicRecord(portFile(j.ID), data); err != nil {
 			return err
@@ -290,7 +297,7 @@ func atomicRecord(path string, data []byte) error {
 }
 
 type job struct {
-	Live                         string
+	Live                         map[string][]string
 	Publish                      []publication
 	BridgeName                   string
 	BridgeIP                     uint32
@@ -564,7 +571,8 @@ func (o options) inspect() (*job, error) {
 	}
 	var network uint64
 	var pubs []publication
-	var bridgeName, live string
+	var bridgeName string
+	live := map[string][]string{}
 	var bridgeIP uint32
 	ports := map[uint16]uint16{}
 	if !hostNetwork && filepath.Base(o.id) == o.id {
@@ -599,16 +607,35 @@ func (o options) inspect() (*job, error) {
 				if bridgeIP <= 0x7f000001 {
 					return nil, errors.New("reserved bridge address")
 				}
-				group := config.Config.Labels["dev.asl.ng.bridge"]
-				keyHash := fmt.Sprintf("%x", sha256.Sum256([]byte(group)))
-				directory := filepath.Join(engine, "ng-live", keyHash)
-				if err := os.MkdirAll(directory, 0700); err != nil {
-					return nil, err
+				groups := map[string][]string{}
+				if encoded := config.Config.Labels["dev.asl.ng.endpoints"]; encoded != "" {
+					if json.Unmarshal([]byte(encoded), &groups) != nil || len(groups) == 0 || len(groups) > 8 {
+						return nil, errors.New("invalid NG endpoints")
+					}
+				} else {
+					groups[config.Config.Labels["dev.asl.ng.bridge"]] = nil
 				}
-				live = filepath.Join(directory, o.id)
-				planLine := "N " + keyHash
 				var routes []string
-				routes = append(routes, planLine)
+				for group, aliases := range groups {
+					keyHash := fmt.Sprintf("%x", sha256.Sum256([]byte(group)))
+					directory := filepath.Join(engine, "ng-live", keyHash)
+					if err := os.MkdirAll(directory, 0700); err != nil {
+						return nil, err
+					}
+					seen := map[string]bool{}
+					path := filepath.Join(directory, o.id)
+					for _, alias := range append([]string{bridgeName}, aliases...) {
+						if seen[alias] {
+							continue
+						}
+						if len(alias) < 1 || len(alias) > 63 || strings.Trim(alias, "abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789_.-") != "" {
+							return nil, errors.New("invalid network alias")
+						}
+						seen[alias] = true
+						live[path] = append(live[path], alias)
+					}
+					routes = append(routes, "N "+keyHash)
+				}
 				for key := range host.PortBindings {
 					if config.Config.ExposedPorts == nil {
 						config.Config.ExposedPorts = map[string]json.RawMessage{}
@@ -703,7 +730,7 @@ func (o options) inspect() (*job, error) {
 			switch {
 			case strings.HasPrefix(line, "B "):
 				network |= 1 << 34
-			case strings.HasPrefix(line, "N ") && live != "", strings.HasPrefix(line, "P "):
+			case strings.HasPrefix(line, "N ") && len(live) > 0, strings.HasPrefix(line, "P "):
 				network |= 1 << 33
 			default:
 				return nil, errors.New("invalid bridge route")
@@ -775,8 +802,10 @@ func (j *job) cleanup() {
 		}
 		os.Remove(filepath.Join(j.Dir, "relay.pid"))
 	}
-	if j.Live != "" {
-		os.Remove(j.Live)
+	if len(j.Live) > 0 {
+		for path := range j.Live {
+			os.Remove(path)
+		}
 		os.Remove(portFile(j.ID))
 	}
 	for _, p := range []string{"relay.json", "job.json", "start", "started", "failed"} {
