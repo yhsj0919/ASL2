@@ -110,6 +110,18 @@ def verify_web(folder, distro, local_only):
         print(distro, "outbound HTTP OK")
 
 
+def verify_packet(folder, distro):
+    text = (folder / f"packet-{distro}.log").read_text(encoding="utf-8-sig")
+    require("TRIAL_ERROR" not in text and f"END {distro} packet code=0" in text, distro + " final state")
+    for port in range(18200, 18204):
+        require(f"PACKET PASS undeclared {port}" in text, distro + " undeclared port")
+    for binding in ('"18204/tcp":[{"HostIp":"::","HostPort":"38204"}]',
+                    '"18205/udp":[{"HostIp":"::","HostPort":"38205"}]'):
+        require(binding in text, distro + " IPv6 publication")
+    require("PACKET PASS-LAN" in text, distro + " missing host acknowledgement")
+    print(distro, "four undeclared ports, IPv6 publish metadata and host acknowledgement OK")
+
+
 def verify_v6(folder, distro):
     names = []
     for phase in ("v6", "resume6"):
@@ -229,7 +241,9 @@ if __name__ == "__main__":
     cli.add_argument("--distro", choices=["ubuntu", "debian", "fedora"])
     args = cli.parse_args()
     for distro in ([args.distro] if args.distro else ["ubuntu", "debian", "fedora"]):
-        if args.tag == "v6":
+        if args.tag == "packet":
+            verify_packet(args.logs, distro)
+        elif args.tag == "v6":
             verify_v6(args.logs, distro)
         elif args.tag == "dual":
             verify_dual(args.logs, distro)

@@ -12,7 +12,9 @@ import (
 	"net/netip"
 	"os"
 	"path/filepath"
+	"strconv"
 	"strings"
+	"syscall"
 	"time"
 )
 
@@ -152,6 +154,9 @@ func refresh() error {
 	for _, m := range members {
 		var buf strings.Builder
 		fmt.Fprintf(&buf, "D %d\n", m.udp.LocalAddr().(*net.UDPAddr).Port)
+		for guest, back := range m.Ports {
+			fmt.Fprintf(&buf, "B %d %d %d\n", m.Backend, guest, back)
+		}
 		subnets, prefixes6 := 0, 0
 		for _, b := range groups {
 			for _, cfg := range b.IPAM.Config {
@@ -218,6 +223,9 @@ func refresh() error {
 						port, e = routePort(k, target, active, v6, wildcard)
 						if e != nil {
 							return e
+						}
+						if m == peer {
+							fmt.Fprintf(&buf, "W %d %d\n", guest, port)
 						}
 						fmt.Fprintf(&buf, "6 %s %d %d %s\n", a.IP6, guest, port, peer.Name)
 					}
@@ -322,6 +330,21 @@ func register(m *member) error {
 			return errors.New("backend collision")
 		}
 	}
+	// A previous gateway can have died before retiring temporary
+	// reply grants. No other live lease may own this view at registration.
+	dir := filepath.Dir(m.view())
+	entries, err := os.ReadDir(dir)
+	if err != nil {
+		return err
+	}
+	for _, entry := range entries {
+		name := entry.Name()
+		if strings.HasPrefix(name, ".reply-") || strings.HasPrefix(name, ".bind-") {
+			if err := os.Remove(filepath.Join(dir, name)); err != nil {
+				return err
+			}
+		}
+	}
 	m.links = map[string]attachment{}
 	if err := m.restore(); err != nil {
 		return err
@@ -333,6 +356,93 @@ func register(m *member) error {
 		return err
 	}
 	return nil
+}
+
+// Watch only the private directory pinned by the supervisor. The gateway
+// chooses the backend, so a request cannot supply a host destination.
+func (m *member) discover() {
+	dir := filepath.Dir(m.view())
+	entries, _ := os.ReadDir(dir)
+	for _, item := range entries {
+		name := item.Name()
+		if !strings.HasPrefix(name, ".bind-") {
+			continue
+		}
+		n, e := strconv.ParseUint(name[6:], 10, 16)
+		if e != nil || n == 0 {
+			continue
+		}
+		mu.Lock()
+		g := uint16(n)
+		if members[m.ID] == m && m.Ports[g] == 0 && len(m.Ports) < 16 {
+			if m.Ports == nil {
+				m.Ports = map[uint16]uint16{}
+			}
+			h := g
+			if h < 1024 {
+				h += 64000
+			}
+			for {
+				used := false
+				for _, p := range m.Ports {
+					if p == h {
+						used = true
+						break
+					}
+				}
+				if !used {
+					break
+				}
+				h++
+				if h < 1024 {
+					h = 1024
+				}
+			}
+			m.Ports[g] = h
+			if refresh() != nil {
+				delete(m.Ports, g)
+				refresh()
+			}
+		}
+		os.Remove(filepath.Join(dir, name))
+		mu.Unlock()
+	}
+}
+func (m *member) watchBinds() func() {
+	fd, e := syscall.InotifyInit1(syscall.IN_NONBLOCK | syscall.IN_CLOEXEC)
+	if e == nil {
+		if _, e = syscall.InotifyAddWatch(fd, filepath.Dir(m.view()), syscall.IN_CREATE); e == nil {
+			f := os.NewFile(uintptr(fd), "bind-watch")
+			go func() {
+				buf := make([]byte, 4096)
+				for {
+					n, e := f.Read(buf)
+					if e != nil {
+						return
+					}
+					if strings.Contains(string(buf[:n]), ".bind-") {
+						m.discover()
+					}
+				}
+			}()
+			return func() { f.Close() }
+		}
+		syscall.Close(fd)
+	}
+	done := make(chan struct{})
+	go func() {
+		timer := time.NewTicker(50 * time.Millisecond)
+		defer timer.Stop()
+		for {
+			select {
+			case <-done:
+				return
+			case <-timer.C:
+				m.discover()
+			}
+		}
+	}()
+	return func() { close(done) }
 }
 func handleLease(c net.Conn) {
 	defer c.Close()
@@ -365,6 +475,7 @@ func handleLease(c net.Conn) {
 		return
 	}
 	defer func() { mu.Lock(); defer mu.Unlock(); delete(members, m.ID); os.Remove(m.view()); refresh() }()
+	defer m.watchBinds()()
 	go m.serveDNS()
 	if json.NewEncoder(c).Encode("") == nil {
 		io.Copy(io.Discard, c)

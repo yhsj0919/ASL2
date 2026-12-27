@@ -104,9 +104,21 @@ static void ng_live_peers(struct ng_bridge *b) {
         DIR *dir=fdopendir(fd);
         if(!dir) {close(fd);continue;}
         struct dirent *ent;
-        while(b->npeers<64 && (ent=readdir(dir))) {
-            if(ent->d_name[0]=='.') continue;
-            int f=ng_host_call(SYS_openat,fd,ent->d_name,O_RDONLY|O_NOFOLLOW|O_NONBLOCK|O_CLOEXEC,0,0);
+        // Pin the committed view before parsing. A concurrent network
+        // connect may replace routes while directory enumeration is in flight.
+        int snapshot=ng_host_call(SYS_openat,fd,"routes",O_RDONLY|O_NOFOLLOW|O_NONBLOCK|O_CLOEXEC,0,0);
+        int single=snapshot>=0;
+        while(b->npeers<64) {
+            int f;
+            if(single){
+                if(snapshot<0)break;
+                f=snapshot;snapshot=-1;
+            }else{
+                ent=readdir(dir);
+                if(!ent)break;
+                if(ent->d_name[0]=='.')continue;
+                f=ng_host_call(SYS_openat,fd,ent->d_name,O_RDONLY|O_NOFOLLOW|O_NONBLOCK|O_CLOEXEC,0,0);
+            }
             if(f<0) continue;
             char buf[16384],name[64],*save=NULL;
             ssize_t n=read(f,buf,sizeof(buf)-1);
@@ -115,6 +127,14 @@ static void ng_live_peers(struct ng_bridge *b) {
             buf[n]=0;
             for(char *line=strtok_r(buf,"\n",&save);line && b->npeers<64;line=strtok_r(NULL,"\n",&save)) {
                 unsigned ip,g,h,dest;
+                if(sscanf(line,"B %u %u %u",&ip,&g,&h)==3 && ip>>24==127 && g && g<=65535 && h>=1024 && h<=65535){
+                    unsigned i=0;
+                    while(i<b->nbind && b->binds[i].guest!=g)i++;
+                    if(i==b->nbind && i<16){
+                        b->binds[i].ip=ip;b->binds[i].guest=g;b->binds[i].host=h;b->nbind++;
+                    }
+                    continue;
+                }
                 char addr6[48];
                 unsigned any,local,self;
                 if(sscanf(line,"L %47s %u %u %u %u %u",addr6,&g,&h,&any,&local,&self)==6 &&
@@ -176,8 +196,28 @@ static void ng_live_peers(struct ng_bridge *b) {
                 b->peers[i].guest=g;b->peers[i].host=h;
             }
         }
+        if(snapshot>=0)close(snapshot);
         closedir(dir);
     }
+}
+// Request a backend from the gateway in the pinned per-container directory.
+// Only a route committed by the gateway is authoritative.
+static void ng_discover_bind(struct ng_bridge *b,unsigned port){
+    if(!b || b->network_count!=1 || !port || b->nbind>=16)return;
+    for(unsigned i=0;i<b->nbind;i++)if(b->binds[i].guest==port)return;
+    ng_live_peers(b);
+    if(!b->dns_port)return;
+    char path[40];
+    snprintf(path,sizeof(path),".bind-%u",port);
+    int fd=ng_host_call(SYS_openat,b->live_dir[0],path,O_CREAT|O_WRONLY|O_EXCL|O_CLOEXEC|O_NOFOLLOW,0600,0);
+    if(fd>=0)close(fd);
+    for(unsigned i=0;i<100;i++){
+        int f=ng_host_call(SYS_openat,b->live_dir[0],path,O_PATH|O_CLOEXEC|O_NOFOLLOW,0,0);
+        if(f<0)break;
+        close(f);
+        usleep(2000);
+    }
+    ng_live_peers(b);
 }
 // Guest IPv6 destinations terminate on the network adapter's dual-stack relay.
 static int ng_v6_route(pid_t tid,struct user_pt_regs *regs,struct ng_bridge *b,int arg,struct sockaddr_in6 *ip6,int outbound,int *error){
@@ -185,6 +225,16 @@ static int ng_v6_route(pid_t tid,struct user_pt_regs *regs,struct ng_bridge *b,i
         ng_live_peers(b);
         unsigned port=ntohs(ip6->sin6_port), mapped=0;
         const unsigned char *raw=ip6->sin6_addr.s6_addr;
+        if(regs->regs[8]==SYS_bind){
+            for(int retry=0;!b->dns_port && retry<4;retry++){usleep(1000);ng_live_peers(b);}
+            ng_discover_bind(b,port);
+        }
+        if(regs->regs[8]==SYS_sendto && port>=1024 && IN6_IS_ADDR_LOOPBACK(&ip6->sin6_addr)){
+            char path[64];
+            snprintf(path,sizeof(path),".reply-%u-%u",b->dns_port,port);
+            int f=ng_host_call(SYS_openat,b->live_dir[0],path,O_PATH|O_NOFOLLOW|O_CLOEXEC,0,0);
+            if(f>=0){close(f);return 0;}
+        }
         if(regs->regs[8]==SYS_bind || IN6_IS_ADDR_LOOPBACK(&ip6->sin6_addr)){
             for(unsigned i=0;i<b->nbind6;i++){
                 if(port!=b->binds6[i].guest)continue;
@@ -853,6 +903,7 @@ static int ng_go_events(pid_t root,int *status,int *done,int draining) {
                             }
                             if(!managed && !h && current->outbound && (ip>>24!=127 || ip==INADDR_LOOPBACK)) break;
                         } else if(!ip || ip==INADDR_LOOPBACK) {
+                            if(!ip)ng_discover_bind(b,port);
                             if(port==current->loopback_port) h=current->published_port;
                             if(b) for(unsigned i=0;i<b->nbind;i++) if(b->binds[i].guest==port) {
                                 to=b->binds[i].ip;h=b->binds[i].host;break;

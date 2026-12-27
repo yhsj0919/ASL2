@@ -1,5 +1,12 @@
 # ASL 的本机 Docker 组件
 
+## IPv6 UDP、未声明端口和跨设备入站
+
+1. 同步当前 NG hook、ng-network 和 ng-oci，使用独立验收包。用 ARM64 Ubuntu 24.04 兼容工具链执行 `gcc qa-packet.c -o ng6packet`，放到空间的 `/tmp/ng6packet`。准备 ubuntu:24.04 和空闲的 172.30.86.0/24、fd42:86::/64。
+2. 用一次性授权运行 ContainerTrialActivity 的 `packet`。测试仅发布 IPv6 TCP 38204 和 UDP 38205，短时间监听全部 IPv6 接口，仅在可信测试网络运行。18200 至 18203 不声明也不发布，用第二个容器分别核对两种地址族的 TCP 和 UDP。
+3. 在四个 PASS undeclared 出现后，从另一台机器执行 `python qa-packet-client.py 平板IPv6地址`。客户端使用已连接 UDP 套接字，源地址不匹配会超时。四次 pong 都成功后，在服务空间的 `/home/测试用户/packet-本轮编号/` 创建 done 空文件。脚本约 60 秒后超时清理。使用独立客户端日志作为入站依据。
+4. 按进程保存 packet-ubuntu.log、packet-debian.log、packet-fedora.log，运行 `python verify.py 日志目录 packet` 校验容器结果、发布记录和宿主确认。公网入站还应从不同网络用可路由 IPv6 地址重复第 3 步，局域网测试不能替代。
+
 ## IPv6 与异常退出验收
 
 1. 仅在独立验收空间准备同版 ng-network、NG hook 和 ubuntu:24.04。用 ARM64 Ubuntu 24.04 兼容工具链执行 `gcc qa-ipv6.c -o ng6probe`，将结果放到空间的 `/tmp/ng6probe`。

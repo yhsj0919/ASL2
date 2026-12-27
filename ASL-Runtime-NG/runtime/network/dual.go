@@ -207,13 +207,14 @@ type flowKey struct {
 	six               bool
 }
 type relay struct {
-	tcp     net.Listener
-	udp     *net.UDPConn
-	lock    sync.Mutex
-	closed  bool
-	conns   map[net.Conn]bool
-	target  string
-	native6 []string
+	tcp         net.Listener
+	udp         *net.UDPConn
+	lock        sync.Mutex
+	closed      bool
+	conns       map[net.Conn]bool
+	target      string
+	native6     []string
+	replyPrefix string
 }
 
 var flows = map[flowKey]*relay{}
@@ -271,6 +272,38 @@ func (r *relay) stream(c net.Conn) {
 	c.(*net.TCPConn).CloseWrite()
 	<-done
 }
+
+// Connected UDP relays have a distinct return port per client. Only
+// that port is eligible for sendto from the destination container.
+func (r *relay) dialPacket() (net.Conn, string, error) {
+	for _, addr := range r.native6 {
+		test, e := net.ListenPacket("udp6", addr)
+		if e == nil {
+			test.Close()
+			continue
+		}
+		if !errors.Is(e, syscall.EADDRINUSE) {
+			return nil, "", e
+		}
+		c, e := net.Dial("udp6", addr)
+		if e != nil {
+			return nil, "", e
+		}
+		path := fmt.Sprintf("%s%d", r.replyPrefix, c.LocalAddr().(*net.UDPAddr).Port)
+		f, e := os.OpenFile(path, os.O_CREATE|os.O_EXCL|os.O_WRONLY, 0600)
+		if e != nil {
+			c.Close()
+			return nil, "", e
+		}
+		f.Close()
+		return c, path, nil
+	}
+	if r.target == "" {
+		return nil, "", syscall.ECONNREFUSED
+	}
+	c, e := net.Dial("udp4", r.target)
+	return c, "", e
+}
 func (r *relay) packets() {
 	var lock sync.Mutex
 	peers := map[netip.AddrPort]net.Conn{}
@@ -283,13 +316,20 @@ func (r *relay) packets() {
 		lock.Lock()
 		c := peers[addr]
 		if c == nil {
-			c, e = net.Dial("udp4", r.target)
+			var marker string
+			c, marker, e = r.dialPacket()
 			if e != nil || !r.track(c) {
+				if marker != "" {
+					os.Remove(marker)
+				}
 				lock.Unlock()
 				continue
 			}
 			peers[addr] = c
 			go func() {
+				if marker != "" {
+					defer os.Remove(marker)
+				}
 				defer func() { lock.Lock(); delete(peers, addr); lock.Unlock(); r.drop(c) }()
 				buf := make([]byte, 65535)
 				for {
@@ -326,6 +366,10 @@ func routePort(k flowKey, target string, active map[flowKey]bool, native ...int)
 			continue
 		}
 		r := &relay{tcp: l, udp: u.(*net.UDPConn), target: target, conns: map[net.Conn]bool{}}
+		if k.six {
+			dst := members[k.dst]
+			r.replyPrefix = filepath.Join(filepath.Dir(dst.view()), fmt.Sprintf(".reply-%d-", dst.udp.LocalAddr().(*net.UDPAddr).Port))
+		}
 		for _, port := range native {
 			r.native6 = append(r.native6, fmt.Sprintf("[::1]:%d", port))
 		}

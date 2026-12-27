@@ -111,9 +111,13 @@ func (j *job) publish(self string) error {
 	defer null.Close()
 	files := []*os.File{null, null, null}
 	for i, p := range j.Publish {
+		family := "4"
+		if strings.HasPrefix(p.Address, "[") {
+			family = "6"
+		}
 		var file *os.File
 		if p.Proto == "tcp" {
-			l, e := net.Listen("tcp4", p.Address)
+			l, e := net.Listen("tcp"+family, p.Address)
 			if e != nil {
 				return e
 			}
@@ -121,7 +125,7 @@ func (j *job) publish(self string) error {
 			j.Publish[i].Address = l.Addr().String()
 			l.Close()
 		} else {
-			l, e := net.ListenPacket("udp4", p.Address)
+			l, e := net.ListenPacket("udp"+family, p.Address)
 			if e != nil {
 				return e
 			}
@@ -134,13 +138,6 @@ func (j *job) publish(self string) error {
 		}
 		defer file.Close()
 		files = append(files, file)
-	}
-	data, err := json.Marshal(j)
-	if err != nil {
-		return err
-	}
-	if err = write(filepath.Join(j.Dir, "relay.json"), data); err != nil {
-		return err
 	}
 	if j.Managed {
 		c, e := net.DialTimeout("unix", "/run/asl-docker/net-control.sock", 3*time.Second)
@@ -167,6 +164,35 @@ func (j *job) publish(self string) error {
 		defer f.Close()
 		files = append(files, f)
 	}
+	for i, p := range j.Publish {
+		if !strings.HasPrefix(p.Address, "[") {
+			continue
+		}
+		view := fmt.Sprintf("/var/lib/asl-docker/engine/ng-live/%x/routes", sha256.Sum256([]byte("view-"+j.ID)))
+		routes, e := os.ReadFile(view)
+		if e != nil {
+			return e
+		}
+		found := false
+		for _, line := range strings.Split(string(routes), "\n") {
+			var guest, port uint16
+			if _, e := fmt.Sscanf(line, "W %d %d", &guest, &port); e == nil && strings.HasPrefix(p.Key, fmt.Sprintf("%d/", guest)) && port >= 1024 {
+				j.Publish[i].Target = fmt.Sprintf("[::1]:%d", port)
+				found = true
+				break
+			}
+		}
+		if !found {
+			return errors.New("IPv6 publication requires an IPv6 network")
+		}
+	}
+	data, err := json.Marshal(j)
+	if err != nil {
+		return err
+	}
+	if err = write(filepath.Join(j.Dir, "relay.json"), data); err != nil {
+		return err
+	}
 	proc, err := os.StartProcess(self, []string{self, "__publish", j.Dir}, &os.ProcAttr{Files: files, Env: []string{"GOMAXPROCS=1"}, Sys: &syscall.SysProcAttr{Setsid: true}})
 	if err != nil {
 		return err
@@ -190,7 +216,7 @@ func relayTCP(l net.Listener, target string) {
 		}
 		go func() {
 			defer func() { c.Close(); <-slots }()
-			b, e := net.DialTimeout("tcp4", target, 3*time.Second)
+			b, e := net.DialTimeout("tcp", target, 3*time.Second)
 			if e != nil {
 				return
 			}
@@ -210,16 +236,53 @@ func relayUDP(l net.PacketConn, target string) {
 	var mu sync.Mutex
 	peers := map[string]net.Conn{}
 	buf := make([]byte, 65535)
-	for {
-		n, from, e := l.ReadFrom(buf)
+	// A wildcard IPv6 socket can have multiple local unicast addresses.
+	// Preserve the destination and interface for connected UDP clients.
+	udp, ok := l.(*net.UDPConn)
+	var oob []byte
+	if ok && strings.HasPrefix(l.LocalAddr().String(), "[::]:") {
+		raw, e := udp.SyscallConn()
 		if e != nil {
 			return
 		}
-		key := from.String()
+		var err error
+		if raw.Control(func(fd uintptr) {
+			err = syscall.SetsockoptInt(int(fd), syscall.IPPROTO_IPV6, syscall.IPV6_RECVPKTINFO, 1)
+		}) != nil || err != nil {
+			return
+		}
+		oob = make([]byte, syscall.CmsgSpace(syscall.SizeofInet6Pktinfo))
+	}
+	for {
+		var n int
+		var from net.Addr
+		var e error
+		var packet []byte
+		if oob != nil {
+			var count, flags int
+			n, count, flags, from, e = udp.ReadMsgUDP(buf, oob)
+			if e != nil {
+				return
+			}
+			if flags&syscall.MSG_CTRUNC != 0 {
+				continue
+			}
+			messages, err := syscall.ParseSocketControlMessage(oob[:count])
+			if err != nil || len(messages) != 1 || messages[0].Header.Level != syscall.IPPROTO_IPV6 || messages[0].Header.Type != syscall.IPV6_PKTINFO {
+				continue
+			}
+			packet = append([]byte(nil), oob[:count]...)
+		} else {
+			n, from, e = l.ReadFrom(buf)
+		}
+		if e != nil {
+			return
+		}
+		key := from.String() + string(packet)
 		mu.Lock()
 		c := peers[key]
 		if c == nil && len(peers) < 128 {
-			c, e = net.Dial("udp4", target)
+			c, e = net.Dial("udp", target)
 			if e == nil {
 				peers[key] = c
 				go func() {
@@ -230,7 +293,11 @@ func relayUDP(l net.PacketConn, target string) {
 						if err != nil {
 							return
 						}
-						l.WriteTo(reply[:m], from)
+						if packet != nil {
+							udp.WriteMsgUDP(reply[:m], packet, from.(*net.UDPAddr))
+						} else {
+							l.WriteTo(reply[:m], from)
+						}
 					}
 				}()
 			}
@@ -723,8 +790,8 @@ func (o options) inspect() (*job, error) {
 							binding.HostPort = "0"
 						}
 						local, e := strconv.ParseUint(binding.HostPort, 10, 16)
-						if net.ParseIP(ip).To4() == nil || e != nil || (local != 0 && local < 1024) {
-							return nil, errors.New("NG requires unprivileged IPv4 host ports")
+						if net.ParseIP(ip) == nil || (strings.Contains(ip, ":") && net.ParseIP(ip).To4() != nil) || e != nil || (local != 0 && local < 1024) {
+							return nil, errors.New("NG requires a valid IP and unprivileged host port")
 						}
 						pubs = append(pubs, publication{proto, net.JoinHostPort(ip, binding.HostPort), fmt.Sprintf("127.%d.%d.%d:%d", byte(id>>16), byte(id>>8), byte(id), ports[g]), key})
 					}
