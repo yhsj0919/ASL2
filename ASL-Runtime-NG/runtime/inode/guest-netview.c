@@ -13,6 +13,23 @@ struct ng_domain_mount {
 };
 static struct ng_domain_mount *ng_domain_mounts;
 static int ng_domain_fd=-1;
+static int ng_pid_tree=-1;
+/* Stable identity for processes tracked by this supervisor. This descriptor
+ * does not grant entry into Android namespaces or implement setns. */
+static int ng_pid_tree_fd(const char *path){
+    if(!ng_peer_view || strncmp(path,"/proc/",6))return -2;
+    const char *id=path+6;
+    size_t n=strspn(id,"0123456789");
+    if(strcmp(id,"self/ns/pid") && strcmp(id,"thread-self/ns/pid") &&
+       (!n || n>9 || strcmp(id+n,"/ns/pid") || !ng_go_task_of(atoi(id))))return -2;
+    if(ng_pid_tree<0){
+        int fd=ng_host_call(SYS_memfd_create,"ng-pid-tree",MFD_CLOEXEC|MFD_ALLOW_SEALING,0,0,0);
+        if(fd<0)return -1;
+        if(fcntl(fd,F_ADD_SEALS,F_SEAL_SHRINK|F_SEAL_GROW|F_SEAL_WRITE|F_SEAL_SEAL))return ng_finish(fd,-1);
+        ng_pid_tree=fd;
+    }
+    return ng_pid_tree;
+}
 static unsigned ng_domain_flags=IFF_LOOPBACK|IFF_UP|IFF_RUNNING;
 static int ng_domain_init(void) {
     if(ng_domain_fd>=0) return 0;
@@ -29,6 +46,8 @@ static void ng_domain_clear(void) {
         ng_domain_mounts=m->next;
         close(m->anchor);free(m->name);free(m);
     }
+    if(ng_pid_tree>=0)close(ng_pid_tree);
+    ng_pid_tree=-1;
     if(ng_domain_fd>=0) close(ng_domain_fd);
     ng_domain_fd=-1;
 }
@@ -53,6 +72,16 @@ static int ng_domain_source(const char *name) {
 static int ng_domain_activation(const char *origin,const char *dest) {
     const char *prefix="/run/asl-docker/exec/runtime-runc/moby/ng-tasks/";
     const char *net="/run/asl-docker/exec/netns/";
+    const char *base="/run/asl-docker/";
+    char runtime[160],network[96];
+    if(!strncmp(dest,base,strlen(base)) && !strncmp(dest+strlen(base),"native.",7)){
+        const char *ns=dest+strlen(base);
+        if(strspn(ns+7,"0123456789abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ")!=8 ||
+            strncmp(ns+15,"/exec/netns/",12))return 0;
+        snprintf(runtime,sizeof(runtime),"%s%.15s/exec/runtime-runc/%.15s/ng-tasks/",base,ns,ns);
+        snprintf(network,sizeof(network),"%s%.15s/exec/netns/",base,ns);
+        prefix=runtime;net=network;
+    }
     if(strncmp(dest,net,strlen(net)) || strchr(dest+strlen(net),'/') || strncmp(origin,"/proc/",6)) return 0;
     size_t n=strspn(origin+6,"0123456789");
     if(!n || n>9 || strcmp(origin+6+n,"/ns/net")) return 0;

@@ -8,10 +8,10 @@
 | 构建入口 | 本地 Docker 29.9.3、VFS、原版 BuildKit，docker build 和 docker compose build 无需手写网络参数，不使用经典构建器 | 依赖 NG 的 CLI/Compose 入口、监督器、私有 OCI 工作者与网络服务。原版 CLI 直连、buildx 独立构建器、远端、Compose stdin、up --build 和自定义上下文不在本轮保证内 |
 | 默认构建网络 | NG 适配入口在本地默认构建时为 BuildKit 选择 host 传输，私有 OCI 父进程为联网的 RUN 注册 NG 默认网桥成员和独立 DNS、路由视图，生命周期跟随子进程。构建内解析 example.com 并连接 TCP 443 | Android 未创建内核网桥。Compose 的网络默认值在内存中的配置副本补入。显式参数和自定义构建器不应被重写。逐条 RUN 网络选择和外部参数的优先级组合尚未全测，隔离要求严格时不使用本地适配 |
 | 运行目录 | WORKDIR /sample/work，COPY 相对目标，Java 从工作目录读文件。普通容器继承该工作目录，镜像内查找链接 | 仍需绝对 OCI cwd。已验证相对 PATH、./bin/pwd、readlink 和 find 恢复目录。深层链接、跨挂载 cwd 和复杂脚本未穷尽 |
-| 普通只读卷和元数据 | 三套空间验证 Docker -v 卷名:/store:ro，拒写、拒删、拒 chmod，test -w 为假。重挂可写，跨卷 mv 和 sed -i 保留 0640 | 普通目录卷按最长目标匹配。user.* 和 POSIX ACL 由 NG 代理。文件能力及其他后端未覆盖 |
-| VFS 属性归档 | NG 适配版 dockerd 29.9.3，带 ACL 和二进制 user.* 的两层镜像经 save/load 保留各层差异，export/import 保留最终值 | 不对未适配引擎承诺属性保真 |
-| 特殊挂载 | BuildKit 临时文件属性读写、列举、删除，secret 和单文件绑定属性拒写 | tmpfs 属性存于客体内存 inode，单 inode 合计上限 256 KiB，未支持 tmpfs ACL |
-| 递归传播 | 授权的客体目录绑定支持 rbind、rshared、rslave、rprivate 及卸载，默认容器拒绝 | 同一 OCI 任务树、已固定的目录挂载，最多 16 项，无 Android 或跨容器传播 |
+| 普通只读卷和元数据 | 三套空间验证 Docker -v 卷名:/store:ro，拒写、拒删、拒 chmod，test -w 为假。重挂可写，跨卷 mv 和 sed -i 保留 0640 | 普通目录卷按最长目标匹配。user.* 和 POSIX ACL 由 NG 代理。文件能力仅以客体元数据保留，禁止提升 Android 权限 |
+| VFS 属性归档 | NG 适配版 dockerd 29.9.3，带 ACL、security.capability v2 和二进制 user.* 的两层镜像经 save/load 保留各层差异，export/import 保留最终值 | 不对未适配引擎承诺属性保真。SETFCAP 只管理客体属性，no-new-privileges 保持开启。未验 v3 根身份映射和全部写入清除规则 |
+| 特殊挂载 | BuildKit 临时文件属性读写、列举、删除，secret 和单文件绑定属性拒写 | tmpfs 属性存于客体内存 inode，单 inode 合计上限 256 KiB。普通容器支持默认 ACL、命名用户和掩码，未穷尽多用户及跨目录组合 |
+| 递归传播 | 授权的客体目录绑定支持 rbind、rshared、rslave、rprivate 及卸载，默认容器拒绝 | 同一监督器中对同一目录卷显式设共享的容器也可传播。每容器最多 16 项，未实现跨监督器、宿主传播或 Docker 任意 bind-propagation 组合 |
 | 受限目录解包 | Ubuntu 26.04，verify-dir-mode.sh 验证父目录 0000、子目录 0555 导入及导出，dockurr/windows ARM64 各层拉取成功 | 仅覆盖已测解包路径，fchmodat2 其他形式依赖调用方回退 |
 | 容器 init 与进程信息 | tini -s 使用内核子回收与自身进程组。容器读同任务树 status，容器外 /proc/1/status 返回 ENOENT。只读 mountinfo、mounts 和 statfs 支持查询普通卷 | 部分字段与文件系统类型，未覆盖所有虚拟挂载。CPU 拓扑仍不全 |
 | ARM64 虚拟化（已终止） | 历史实验 以镜像内 QEMU 11.1 TCG 启动 UEFI，QMP running，TianoCore 画面确认 | 未直接获得 KVM。AVF 测试和容器 QEMU 是独立路径。上游 WebSocket 初始化、find 工作目录恢复仍受限 |
@@ -21,7 +21,7 @@
 | 异常恢复 | 步骤 halt(42) 与独立包进程树强停分别验收。恢复后重新获得 locked 缓存并读回检查点，旧 secret、内存文件不可见。引擎启动时确认旧端点已失效，核对记录与配置摘要，清理该执行器的空根目录、配置和关联 hosts 文件 | 验证应用宿主强停，不等于突然断电。未记录、配置变更、非空根目录保留。未验证磁盘损坏与指令级断点续跑 |
 | SSH | Unix socket 转发身份列表和签名，Java 通过公钥验签。测试代理仅用进程内临时 Ed25519 密钥签固定消息 | 未接触用户密钥，未测远程登录、多代理和交互确认 |
 | 嵌套挂载 | 只读 /tree 下建可写 cache，内含只读文件与 tmpfs。相对路径和跨卷原子改名拒绝通过 | 未遍历复杂链接与全部目录枚举组合 |
-| native 快照 | 独立 containerd 命名空间 prepare、写入、commit、view、只读挂载拒写、卸载回收 | 未切换 dockerd，未验证 native 全流程构建或 overlayfs |
+| native 快照 | 独立 containerd 命名空间 prepare、写入、commit、view、只读挂载拒写、卸载回收 | 另起 dockerd 走 native 导入并运行，默认仍为 VFS。未验证 native 全流程构建或 overlayfs |
 | tmpfs 数据页 | 64 KiB 跨文件限额。写入前用 KEEP_SIZE 预分配，4 个线程写不同文件争用 64 KiB，连续 6 轮每轮仅一次成功。共享可写映射触碰首尾字节，读回末字节，另一个文件新增页得到 ENOSPC | ARM64 glibc 普通共享映射通过 userfaultfd WP 按首次写页计费。静态、直接系统调用、特殊映射或缺少内核特性时仍保守预留。未覆盖映射后提权写入、存活映射被打洞、已删除仍打开的文件、短写回退或所有竞态。失败的系统调用可能留下预分配页 |
 | tmpfs inode 与目录 | 256 个 inode 包含根目录、一个子目录、一条符号链接和 253 个文件，满额 ENOSPC，删链接后能新建。两路目录流各读 80 个长名称 | OCI 支持 nr_inodes。实测走 NG 空间默认值，未把它作为 Dockerfile 新参数。按可见目录项计数，硬链接及打开后删除的生命周期未完整覆盖 |
 | 掉电恢复模拟 | 写临时记录、同步、改名发布，同步执行配置和父目录。强停验收包后注入未完成的临时记录与清理到一半的空执行目录，重启后回收，原缓存可重用 | 未对平板物理断电。依赖引擎归属记录可读、旧端点失效，保留无法确认归属的目录。不会修复损坏的 BuildKit 数据库 |

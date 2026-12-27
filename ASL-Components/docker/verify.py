@@ -290,6 +290,32 @@ def verify_bridge(folder, distro):
     print(distro, "two TCP ports, SQLite, three volumes, replacement, split and cleanup OK")
 
 
+def verify_storage(folder, distro):
+    # The dedicated script runs inside the QA helper. Require its own exit
+    # status plus every expected observation, including the second container.
+    checks = {
+        "extra": {"CAP-OK": 2, "ATTR-OK": 2, "ACL-NAMED-OK": 1,
+                  "TMPFS-RO-OK": 1, "SHARED-OK": 2, "NG-EXTRA-OK": 1},
+        "prop": {"NO-MOUNT-OK": 1, "PROPAGATION-OK": 1, "NG-PROP-OK": 1},
+        "native2": {"NG-NATIVE-WRITE": 1, "NG-NATIVE-OK": 1},
+        "layer": {"ATTR-OK": 6, "NG-FLAT-OK": 1, "NG-LAYER-OK": 1},
+    }
+    for name, markers in checks.items():
+        raw = (folder / f"{name}-{distro}.log").read_bytes()
+        text = raw.decode("utf-16" if raw.startswith(b"\xff\xfe") else "utf-8-sig")
+        lines = [line.split("NGDockerQA: IMAGE ", 1)[1].strip()
+                 for line in text.splitlines() if "NGDockerQA: IMAGE " in line]
+        require([line for line in lines if line.startswith("QA-RESULT=")] == ["QA-RESULT=0"],
+                f"{distro} {name} exit")
+        for key, count in markers.items():
+            require(lines.count(key) == count, f"{distro} {name} {key} count")
+        if name == "native2":
+            require(any(line.startswith("native ") and "io.containerd.snapshotter.v1" in line
+                        for line in lines), distro + " snapshotter")
+            require("Loaded image: ubuntu:24.04" in lines, distro + " native import")
+            require("failed to unmount IPC" not in text, distro + " IPC cleanup")
+
+
 if __name__ == "__main__":
     cli = argparse.ArgumentParser()
     cli.add_argument("logs", type=Path)
@@ -298,7 +324,9 @@ if __name__ == "__main__":
     cli.add_argument("--distro", choices=["ubuntu", "debian", "fedora"])
     args = cli.parse_args()
     for distro in ([args.distro] if args.distro else ["ubuntu", "debian", "fedora"]):
-        if args.tag == "image-restart":
+        if args.tag == "storage":
+            verify_storage(args.logs, distro)
+        elif args.tag == "image-restart":
             verify_image(args.logs, distro)
             require("HOST-RESUMED" in (args.logs / f"image-{distro}.log").read_text(encoding="utf-8-sig"),
                     distro + " missing host restart")

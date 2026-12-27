@@ -17,8 +17,7 @@ static void ng_ram_free(struct ng_ram_file *f){
 }
 struct ng_listener {ino_t inode; unsigned port,seen; struct ng_listener *next;};
 struct ng_bridge {
-    int nested,mount_admin;
-    unsigned mount_seq;
+    int nested,mount_admin,has_ram,can_setfcap;
     unsigned ngroups,groups[32];
     struct ng_listener *listeners;
     unsigned server_mode,declared,binds_cap,binds6_cap,peers_cap,peers6_cap;
@@ -174,7 +173,7 @@ static int ng_engine_stat(pid_t tid) {
 }
 struct ng_snapshot {
     struct ng_snapshot *next;
-    int fd, writable, single, secret;
+    int fd, writable, single, secret, native_pin;
     struct ng_ram_file *files;
     char target[PATH_MAX];
     char source[PATH_MAX];
@@ -182,6 +181,10 @@ struct ng_snapshot {
 static struct ng_snapshot *ng_snapshots;
 static void ng_snapshot_remove(struct ng_snapshot **at){
     struct ng_snapshot *v=*at;
+    if(v->native_pin){
+        ng_host_call(SYS_fremovexattr,v->native_pin-1,"user.ng.native.snapshot",0,0,0);
+        close(v->native_pin-1);
+    }
     *at=v->next;ng_ram_free(v->files);close(v->fd);free(v);
 }
 static int ng_mount_location(int fd,char out[PATH_MAX]);
@@ -203,7 +206,48 @@ static int ng_snapshot_mount(pid_t tid,int op,uintptr_t src,uintptr_t dst,unsign
     int secret=!strncmp(path,secretbase,strlen(secretbase));
     if(secret)prefix=secretbase;
     int writable=!strncmp(path,executor,strlen(executor));
-    if(writable){
+    const char *tmp="/var/lib/asl-docker/ctr/tmpmounts/containerd-mount";
+    if(!strncmp(path,"/tmp/containerd-mount",21))tmp="/tmp/containerd-mount";
+    int native_temp=!strncmp(path,tmp,strlen(tmp));
+    const char *rootbase="/var/lib/asl-docker/engine/rootfs/native/";
+    const char *id=NULL;
+    if(!strncmp(path,rootbase,strlen(rootbase)))id=path+strlen(rootbase);
+    const char *testbase="/run/asl-docker/native.";
+    if(!strncmp(path,testbase,strlen(testbase))){
+        const char *name=path+strlen(testbase);
+        const char *sub="/data/rootfs/native/";
+        if(strspn(name,"abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789")==8 &&
+           !strncmp(name+8,sub,strlen(sub)))id=name+8+strlen(sub);
+    }
+    /* Docker probes IPC cleanup even for a private, never-mounted shm.
+     * Report a missing directory or an existing non-mount, never success. */
+    if(op==SYS_umount2 && dst==MNT_DETACH){
+        const char *containers="/var/lib/asl-docker/engine/containers/";
+        const char *cid=NULL;
+        if(!strncmp(path,containers,strlen(containers)))cid=path+strlen(containers);
+        if(!strncmp(path,testbase,strlen(testbase))){
+            const char *name=path+strlen(testbase),*sub="/data/containers/";
+            if(strspn(name,"abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789")==8 &&
+               !strncmp(name+8,sub,strlen(sub)))cid=name+8+strlen(sub);
+        }
+        if(cid && strspn(cid,"0123456789abcdef")==64 && !strcmp(cid+64,"/mounts/shm")){
+            int root=ng_store_open(AT_FDCWD,g_ddnatv_root,O_RDONLY|O_DIRECTORY|O_NOFOLLOW|O_CLOEXEC);
+            if(root<0)return -1;
+            int dir=ng_dir_beneath(root,path);
+            ng_finish(root,dir);
+            if(dir>=0){close(dir);errno=EINVAL;}
+            return -1;
+        }
+    }
+    if(id){
+        if(strlen(id)!=64 || strspn(id,"0123456789abcdef")!=64)return -2;
+        native_temp=1;
+        writable=!(flags&MS_RDONLY);
+    }else if(native_temp){
+        const char *id=path+strlen(tmp);
+        if(!*id || strlen(id)>20 || id[strspn(id,"0123456789")])return -2;
+        writable=!(flags&MS_RDONLY);
+    }else if(writable){
         const char *id=path+strlen(executor);
         size_t n=strspn(id,"0123456789abcdefghijklmnopqrstuvwxyz");
         if(!n || strcmp(id+n,"/rootfs"))return -2;
@@ -238,6 +282,7 @@ static int ng_snapshot_mount(pid_t tid,int op,uintptr_t src,uintptr_t dst,unsign
     }
     if((flags&~MS_REC)!=(writable?MS_BIND:(MS_BIND|MS_RDONLY)))return -2;
     if(ng_string(tid,src,source,sizeof(source)))return -1;
+    if(native_temp && !ng_native_layer(source,0)){errno=EPERM;return -1;}
     const char *base="/var/lib/asl-docker/engine/vfs/dir/";
     if(!writable && !strncmp(source,"/proc/self/fd/",14) && source[14] && strlen(source+14)<10 &&
        !source[14+strspn(source+14,"0123456789")]){
@@ -267,12 +312,18 @@ static int ng_snapshot_mount(pid_t tid,int op,uintptr_t src,uintptr_t dst,unsign
     if(root<0)return -1;
     int target=ng_dir_beneath(root,path);
     if(target<0)return ng_finish(root,-1);
-    close(target);
     int fd=ng_dir_beneath(root,source);
     ng_finish(root,fd);
-    if(fd<0)return -1;
+    if(fd<0)return ng_finish(target,-1);
     struct ng_snapshot *v=calloc(1,sizeof(*v));
-    if(!v)return ng_finish(fd,-1);
+    if(!v){close(target);return ng_finish(fd,-1);}
+    /* Dockerd and the containerd shim can have separate supervisors. */
+    if(id){
+        if(ng_host_call(SYS_fsetxattr,target,"user.ng.native.snapshot",source,strlen(source),0)){
+            free(v);ng_finish(target,-1);return ng_finish(fd,-1);
+        }
+        v->native_pin=target+1;
+    }else close(target);
     v->writable=writable;v->fd=fd;strcpy(v->source,source);strcpy(v->target,path);
     v->next=ng_snapshots;ng_snapshots=v;
     return 0;

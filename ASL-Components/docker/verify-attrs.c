@@ -1,3 +1,4 @@
+#define _GNU_SOURCE
 #include <errno.h>
 #include <fcntl.h>
 #include <stdio.h>
@@ -45,11 +46,77 @@ static int propagation(int privileged) {
   puts("PROPAGATION-OK");
   return 0;
 }
+static int signal_file(const char *name) {
+  int fd = open(name, O_WRONLY | O_CREAT | O_EXCL, 0644);
+  return fd < 0 ? -1 : close(fd);
+}
+static int await_file(const char *name) {
+  for (int i = 0; i < 300; i++) {
+    if (!access(name, F_OK))
+      return 0;
+    usleep(50000);
+  }
+  fprintf(stderr, "timeout %s\n", name);
+  return -1;
+}
+static int shared(int send) {
+  CHECK(!mount(NULL, "/source", NULL, MS_SHARED, NULL));
+  if (send) {
+    CHECK(!await_file("/source/ready"));
+    CHECK(!mount("/new", "/source/sub", NULL, MS_BIND, NULL));
+    CHECK(!await_file("/source/seen"));
+    CHECK(!umount2("/source/sub", 0));
+    CHECK(!signal_file("/source/done"));
+  } else {
+    CHECK(!signal_file("/source/ready"));
+    CHECK(!await_file("/source/sub/marker"));
+    CHECK(!signal_file("/source/seen"));
+    CHECK(!await_file("/source/done"));
+    CHECK(access("/source/sub/marker", F_OK) < 0 && errno == ENOENT);
+  }
+  puts("SHARED-OK");
+  return 0;
+}
+static int caps(int allow) {
+  unsigned data[] = {0x02000001, 1024, 0, 0, 0}, copy[5];
+  const char *key = "security.capability";
+  int fd = open("/tmp/cap", O_CREAT | O_RDWR, 0700);
+  CHECK(fd >= 0);
+  if (allow) {
+    CHECK(fsetxattr(fd, key, data, 19, 0) < 0 && errno == EINVAL);
+    CHECK(!fsetxattr(fd, key, data, 20, 0));
+    CHECK(fgetxattr(fd, key, copy, 20) == 20 && !memcmp(copy, data, 20));
+    CHECK(!fremovexattr(fd, key));
+    CHECK(fgetxattr(fd, key, copy, 20) < 0 && errno == ENODATA);
+  } else
+    CHECK(fsetxattr(fd, key, data, 20, 0) < 0 && errno == EPERM);
+  puts("CAP-OK");
+  return 0;
+}
 int main(int argc, char **argv) {
+  if (argc == 2 && !strcmp(argv[1], "watch"))
+    return shared(0);
+  if (argc == 2 && !strcmp(argv[1], "send"))
+    return shared(1);
+  if (argc == 2 && !strcmp(argv[1], "allow"))
+    return caps(1);
+  if (argc == 2 && !strcmp(argv[1], "drop"))
+    return caps(0);
+
   if (argc == 2 && !strcmp(argv[1], "mount"))
     return propagation(1);
   if (argc == 2 && !strcmp(argv[1], "deny"))
     return propagation(0);
+  if (argc == 2 && !strcmp(argv[1], "named")) {
+    CHECK(!setresgid(1234, 1234, 1234));
+    CHECK(!setresuid(1234, 1234, 1234));
+    int fd = open("/outer/mid/inherit", O_RDONLY);
+    CHECK(fd >= 0);
+    close(fd);
+    CHECK(open("/outer/mid/inherit", O_WRONLY) < 0 && errno == EACCES);
+    puts("ACL-NAMED-OK");
+    return 0;
+  }
   int image = argc == 2 && !strncmp(argv[1], "image-", 6);
   int create = argc == 1 || !strcmp(argv[1], "image-new");
   const char *path = "/outer/mid/file", *key = "user.qa",
@@ -94,6 +161,14 @@ int main(int argc, char **argv) {
     seen++;
   }
   CHECK(seen == 2);
+  if (image && !create) {
+    const char *cap = "security.capability";
+    unsigned data[] = {0x02000001, 1024, 0, 0, 0};
+
+    CHECK(getxattr("/outer/mid/inherit", cap, buf, sizeof(buf)) ==
+              sizeof(data) &&
+          !memcmp(data, buf, sizeof(data)));
+  }
   if (!image)
     CHECK(setxattr("/outer/mid/inner", key, val, sizeof val, 0) < 0 &&
           errno == EROFS);
@@ -102,6 +177,10 @@ int main(int argc, char **argv) {
     CHECK(child >= 0);
     CHECK(fgetxattr(child, access, buf, sizeof buf) == sizeof acl &&
           !memcmp(buf, acl, sizeof acl));
+    if (image) {
+      unsigned data[] = {0x02000001, 1024, 0, 0, 0};
+      CHECK(!fsetxattr(child, "security.capability", data, sizeof(data), 0));
+    }
     close(child);
   }
   if (!create && strcmp(argv[1], "image-change")) {

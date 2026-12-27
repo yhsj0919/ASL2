@@ -770,10 +770,14 @@ func (o options) inspect() (*job, error) {
 		return nil, errors.New("expected no-new-privileges job with absolute cwd without hooks")
 	}
 	// Docker defaults describe guest credentials only. Never install host capabilities.
-	mountAdmin := false
+	mountAdmin, setFcap := false, false
 	for kind, caps := range p.Capabilities {
 		for _, cap := range caps {
 			switch cap {
+			case "CAP_SETFCAP":
+				if strings.EqualFold(kind, "effective") {
+					setFcap = true
+				}
 			case "CAP_SYS_ADMIN":
 				if o.buildStep() {
 					return nil, errors.New("mount administration not available in build steps")
@@ -781,13 +785,34 @@ func (o options) inspect() (*job, error) {
 				if strings.EqualFold(kind, "effective") {
 					mountAdmin = true
 				}
-			case "CAP_CHOWN", "CAP_DAC_OVERRIDE", "CAP_FSETID", "CAP_FOWNER", "CAP_MKNOD", "CAP_NET_RAW", "CAP_SETGID", "CAP_SETUID", "CAP_SETFCAP", "CAP_SETPCAP", "CAP_NET_BIND_SERVICE", "CAP_SYS_CHROOT", "CAP_KILL", "CAP_AUDIT_WRITE":
+			case "CAP_CHOWN", "CAP_DAC_OVERRIDE", "CAP_FSETID", "CAP_FOWNER", "CAP_MKNOD", "CAP_NET_RAW", "CAP_SETGID", "CAP_SETUID", "CAP_SETPCAP", "CAP_NET_BIND_SERVICE", "CAP_SYS_CHROOT", "CAP_KILL", "CAP_AUDIT_WRITE":
 			default:
 				return nil, fmt.Errorf("unsupported guest capability %s", cap)
 			}
 		}
 	}
 	root := s.Root.Path
+	if strings.Contains(root, "/rootfs/native/") && filepath.Clean(root) == root && filepath.IsAbs(root) {
+		pin, err := syscall.Open(root, 0x200000|syscall.O_DIRECTORY|syscall.O_CLOEXEC|syscall.O_NOFOLLOW, 0)
+		if err != nil {
+			return nil, err
+		}
+		defer syscall.Close(pin)
+		target, err := os.Readlink(fmt.Sprintf("/proc/self/fd/%d", pin))
+		if err == nil && target == root {
+			var data [256]byte
+			var n int
+			n, err = syscall.Getxattr(root, "user.ng.native.snapshot", data[:])
+			if err == nil {
+				target = string(data[:n])
+			}
+		}
+		if err != nil || !nativeLayer(target) {
+			return nil, fmt.Errorf("unexpected native root %q: %v", target, err)
+		}
+		root = target
+		s.Root.Path = root
+	}
 	if !filepath.IsAbs(root) || filepath.Clean(root) != root || (!nativeLayer(root) && !strings.Contains(root, "/vfs/dir/")) {
 		return nil, errors.New("a local VFS or native snapshot root is required")
 	}
@@ -1070,6 +1095,9 @@ func (o options) inspect() (*job, error) {
 		network |= 1 << 32
 	}
 	var plan strings.Builder
+	if setFcap {
+		plan.WriteString("C\n")
+	}
 	if mountAdmin {
 		plan.WriteString("M\n")
 	}
@@ -1109,11 +1137,12 @@ func (o options) inspect() (*job, error) {
 	}
 	engine := engineFor(root)
 	for _, m := range s.Mounts {
-		if o.buildStep() && (m.Type == "tmpfs" || m.Type == "bind") {
+		if m.Type == "tmpfs" || (o.buildStep() && m.Type == "bind") {
 			kind := ""
-			if m.Type == "tmpfs" && !strings.HasPrefix(m.Destination, "/dev") {
+			if m.Type == "tmpfs" && m.Destination != "/dev" && !strings.HasPrefix(m.Destination, "/dev/") {
 				kind = "T"
 				var bytes, nodes uint64
+				readOnly := false
 				// Dockerfile only forwards size. Allow an optional space-local
 				// default for nr_inodes, overridden by explicit OCI options.
 				if data, err := os.ReadFile("/run/asl-docker/tmpfs-nr-inodes"); err == nil {
@@ -1125,11 +1154,31 @@ func (o options) inspect() (*job, error) {
 					return nil, err
 				}
 				for _, opt := range m.Options {
+					if opt == "ro" || opt == "rw" {
+						readOnly = opt == "ro"
+					}
 					key, val, ok := strings.Cut(opt, "=")
 					if !ok || (key != "size" && key != "nr_inodes") {
 						continue
 					}
-					n, err := strconv.ParseUint(val, 10, 63)
+					shift := 0
+					if key == "size" && len(val) > 1 {
+						switch strings.ToLower(val[len(val)-1:]) {
+						case "k":
+							shift = 10
+						case "m":
+							shift = 20
+						case "g":
+							shift = 30
+						case "t":
+							shift = 40
+						}
+						if shift > 0 {
+							val = val[:len(val)-1]
+						}
+					}
+					n, err := strconv.ParseUint(val, 10, 63-shift)
+					n <<= shift
 					if err != nil {
 						return nil, fmt.Errorf("invalid tmpfs option %q", opt)
 					}
@@ -1140,6 +1189,9 @@ func (o options) inspect() (*job, error) {
 					}
 				}
 				m.Source = fmt.Sprintf("tmpfs:%d:%d", bytes, nodes)
+				if readOnly {
+					m.Source += ":ro"
+				}
 			} else if strings.HasPrefix(m.Source, engine+"/tmp/buildkit-mount") {
 				kind = "F"
 			} else if strings.HasPrefix(m.Source, engine+"/tmp/buildkit-secrets") {

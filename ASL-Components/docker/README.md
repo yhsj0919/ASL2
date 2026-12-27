@@ -1,5 +1,15 @@
 # ASL 的本机 Docker 组件
 
+## 存储回归（独立验收包）
+
+三个发行版各自的 Docker 客户端、dockerd 和 containerd 在本空间运行，容器统一使用本地 ARM64 ubuntu:24.04。只在独立验收空间使用。保持原来的 VFS 引擎和数据目录，另起 native 引擎时使用不同的套接字、运行目录和 containerd 命名空间。
+
+1. 用 Linux ARM64 的 gcc 编译 `verify-attrs.c`，把结果放到验收空间的 `/home/ng-attr-qa/bin/attr`。启动同版本 NG 监督器和 ng-oci，使用客体管理终端运行以下 Bash 脚本。脚本需要本地 Docker socket。
+2. `verify-extra.sh` 测试 SETFCAP 授权及撤权、tmpfs 默认 ACL 继承、UID 1234 权限、只读挂载和两个容器间的挂载与卸载。仅发送端挂载新卷，接收端通过共享目录确认文件出现和消失。
+3. `verify-propagation.sh` 验证默认拒绝、递归绑定、从属及私有传播。 `verify-layer.sh` 验证两层 VFS 镜像和扁平归档，比较客体文件能力、ACL 和二进制用户属性。脚本清理本次生成的卷、容器和标签。
+4. `verify-native.sh` 用临时 dockerd 指向本空间 containerd 的 native 快照器，检查实际驱动名，再导入、运行、写入和读回。临时目录需要能容纳镜像及其解包内容。退出时移除临时镜像、停止引擎并尝试清理命名空间及临时目录。
+5. 自动验收日志按 `extra`、`prop`、`layer`、`native2` 加 `-ubuntu.log`、`-debian.log`、`-fedora.log` 命名。独立包日志须包含每项的 NGDockerQA IMAGE 标记和脚本返回码 QA-RESULT。执行 `python verify.py 日志目录 storage` 核对。另用 `image-restart` 核对 BuildKit 中断恢复。不得用单条 Loaded image 作为后端验收依据。
+
 ## 本机 Dockerfile 构建
 
 在 ARM64 Ubuntu 中从仓库根构建配额辅助库，随 NG 钩子、ng-oci、ng-bk-probe 和验收 APK 同步更新每套验收空间。

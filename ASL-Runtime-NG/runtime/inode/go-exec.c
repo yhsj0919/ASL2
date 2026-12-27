@@ -400,6 +400,8 @@ static int ng_job_plan(struct ng_guest_mount *view,int fs,const char *root,char 
             b->live_dir[b->network_count++]=fd;
         } else if(!legacy && !strcmp(line,"E")) {
             b->server_mode=1;
+        } else if(!legacy && !strcmp(line,"C")) {
+            b->can_setfcap=1;
         } else if(!legacy && !strcmp(line,"M")) {
             if(b->build_step)return -1;
             b->mount_admin=1;
@@ -438,7 +440,8 @@ static int ng_job_plan(struct ng_guest_mount *view,int fs,const char *root,char 
                 }
             }
             if(!legacy && strchr("FAST",*line)){
-                if(!b->build_step)return -1;
+                if(*line=='T')b->has_ram=1;
+                else if(!b->build_step)return -1;
                 int pin=-1;
                 if(*line=='F'){
                     for(struct ng_snapshot *v=ng_snapshots;v;v=v->next)
@@ -469,6 +472,7 @@ static int ng_job_plan(struct ng_guest_mount *view,int fs,const char *root,char 
                 if(pin<0 && *line!='T')return -1;
                 if(*line=='S' && fcntl(pin,F_ADD_SEALS,F_SEAL_WRITE|F_SEAL_GROW|F_SEAL_SHRINK)<0)return ng_finish(pin,-1);
                 unsigned index=b->nvol++;
+                int readonly=*line!='T';
                 if(*line=='T' && !strncmp(volume,"tmpfs:",6)){
                     char *end;
                     unsigned long long bytes=strtoull(volume+6,&end,10);
@@ -479,12 +483,21 @@ static int ng_job_plan(struct ng_guest_mount *view,int fs,const char *root,char 
                         if(nodes>INT64_MAX)return -1;
                         b->volumes[index].inodes=nodes;
                     }
+                    if(!strcmp(end,":ro")){readonly=1;end+=3;}
                     if(*end || bytes>INT64_MAX)return -1;
                     b->volumes[index].quota=bytes;
                 }
                 b->volumes[index].kind=*line;
-                b->volumes[index].readonly=*line!='T';
+                b->volumes[index].readonly=readonly;
                 b->volumes[index].fd=pin;
+                if(*line=='T'){
+                    int rootfd=ng_host_call(SYS_memfd_create,"ng-step",MFD_CLOEXEC|MFD_ALLOW_SEALING,0,0,0);
+                    if(rootfd<0)return -1;
+                    struct ng_ram_file *dir=calloc(1,sizeof(*dir));
+                    if(!dir)return ng_finish(rootfd,-1);
+                    dir->directory=1;dir->mode=01777;dir->fd=rootfd;
+                    b->volumes[index].files=dir;
+                }
                 strcpy(b->volumes[index].target,target);
                 continue;
             }
