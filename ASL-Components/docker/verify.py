@@ -117,7 +117,14 @@ def verify_image(folder, distro):
     require(ids and ids.group(1) != ids.group(2), distro + " two distinct local images")
     pos = 0
     require("Running in " not in text and "legacy builder" not in text, distro + " unexpected classic builder")
+    for writer in ("one", "two"):
+        require(text.count("SHARED-PRIVATE-" + writer) == 1,
+                distro + " shared/private cache writer " + writer)
+    for count in (1, 2):
+        require(len(re.findall(r"LOCKED-CACHE-EXDEV-" + str(count) + r"\b", text)) == 1,
+                distro + " concurrent cache writer " + str(count))
     for marker in ("IMAGE PASS snapshot EROFS unmount", "IMAGE PASS activation SIGURG",
+                   "FILE-BIND-OK", "SECRET-OK", "CROSS-PATH-OK", "MEMORY-OK", "SSH-LIST-OK", "STEP-CLEAN",
                    "WORKDIR /sample/work", "COPY --chmod=0644 BuildWeb.java", "RUN --mount=type=bind",
                    "--mount=type=cache", "jdk.compiler/com.sun.tools.javac.Main", "WORKDIR-EROFS-CACHE-cli", "BUILD-DNS-TCP-OK",
                    "naming to localhost/build-", "CLI-CLASS-cli", "COPY --chmod=0644 BuildWeb.java",
@@ -128,7 +135,7 @@ def verify_image(folder, distro):
         require(index >= 0, distro + " missing " + marker)
         pos = index + len(marker)
     require("could not bind IPv6" not in text, distro + " IPv6 bind failed")
-    print(distro, "BuildKit, SIGURG, WORKDIR, bind/cache, javac, DNS/TCP, Compose, HTTP and PostgreSQL IPv6 OK")
+    print(distro, "BuildKit, SIGURG, WORKDIR, file bind, secret, SSH, tmpfs, shared/private/locked cache, EXDEV, javac, DNS/TCP, Compose, HTTP and PostgreSQL IPv6 OK")
 
 
 def verify_ports(folder, distro):

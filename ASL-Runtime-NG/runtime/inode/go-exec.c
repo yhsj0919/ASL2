@@ -399,7 +399,7 @@ static int ng_job_plan(struct ng_guest_mount *view,int fs,const char *root,char 
         } else {
             char *target="/data",*volume=line;
             if(!legacy) {
-                if(strncmp(line,"V /",3) && strncmp(line,"K /",3) && strncmp(line,"R /",3)) return -1;
+                if(!strchr("VKRFAST",*line)||line[1]!=' '||line[2]!='/')return -1;
                 target=line+2;volume=strchr(target,' ');
                 if(!volume) return -1;
                 *volume++=0;
@@ -412,7 +412,45 @@ static int ng_job_plan(struct ng_guest_mount *view,int fs,const char *root,char 
                 size_t m=strlen(old),k=m<n?m:n;
                 if(!strncmp(old,target,k) && (m==n || old[k]=='/' || target[k]=='/')) return -1;
             }
-            if(!legacy && (*line=='K'||*line=='R')){
+            if(!legacy && strchr("FAST",*line)){
+                if(!b->build_step)return -1;
+                int pin=-1;
+                if(*line=='F'){
+                    for(struct ng_snapshot *v=ng_snapshots;v;v=v->next)
+                        if(v->single && !strcmp(volume,v->target)){pin=fcntl(v->fd,F_DUPFD_CLOEXEC,3);break;}
+                }else if(*line=='S'){
+                    for(struct ng_snapshot *v=ng_snapshots;v;v=v->next){
+                        size_t len=strlen(v->target);
+                        if(!v->secret || strncmp(volume,v->target,len) || volume[len]!='/')continue;
+                        for(struct ng_ram_file *f=v->files;f;f=f->next)
+                            if(!strcmp(volume+len+1,f->name)){
+                                b->volumes[b->nvol].uid=f->uid;
+                                b->volumes[b->nvol].gid=f->gid;
+                                b->volumes[b->nvol].mode=f->mode;
+                                pin=fcntl(f->fd,F_DUPFD_CLOEXEC,3);break;
+                            }
+                    }
+                }else if(*line=='A'){
+                    const char *base="/var/lib/asl-docker/engine/tmp/.buildkit-ssh-sock";
+                    if(strncmp(volume,base,strlen(base)))return -1;
+                    const char *num=volume+strlen(base);
+                    if(!isdigit(*num)||strcmp(num+strspn(num,"0123456789"),"/ssh_auth_sock"))return -1;
+                    char alias[PATH_MAX];strcpy(alias,volume);
+                    if(ng_unix_alias(alias,0))return -1;
+                    pin=ng_store_open(fs,alias+1,O_PATH|O_NOFOLLOW|O_CLOEXEC);
+                    struct stat st;
+                    if(pin>=0 && (ng_host_call(SYS_fstat,pin,&st,0,0,0)||!S_ISSOCK(st.st_mode)))return ng_finish(pin,-1);
+                }else if(strcmp(volume,"tmpfs"))return -1;
+                if(pin<0 && *line!='T')return -1;
+                if(*line=='S' && fcntl(pin,F_ADD_SEALS,F_SEAL_WRITE|F_SEAL_GROW|F_SEAL_SHRINK)<0)return ng_finish(pin,-1);
+                unsigned index=b->nvol++;
+                b->volumes[index].kind=*line;
+                b->volumes[index].readonly=*line!='T';
+                b->volumes[index].fd=pin;
+                strcpy(b->volumes[index].target,target);
+                continue;
+            }
+            if(!legacy && (*line=='K' ||*line=='R')){
                 struct ng_snapshot *active=ng_snapshots;
                 while(active && (!active->writable || strcmp(active->source,root)))active=active->next;
                 const char *prefix="/var/lib/asl-docker/engine/vfs/dir/";
@@ -983,6 +1021,19 @@ static int ng_go_events(pid_t root,int *status,int *done,int draining) {
                        memchr(local.sun_path,0,sizeof(local.sun_path))) {
                         char name[PATH_MAX];
                         strcpy(name,local.sun_path);
+                        struct ng_bridge *bridge=current->mounts.bridge;
+                        if(bridge && regs.regs[8]==SYS_connect){
+                            for(unsigned i=0;i<bridge->nvol;i++){
+                                if(bridge->volumes[i].kind!='A'||strcmp(name,bridge->volumes[i].target))continue;
+                                int len=snprintf(local.sun_path,sizeof(local.sun_path),"/proc/%d/fd/%d",
+                                    (int)ng_host_call(SYS_getpid,0,0,0,0,0),bridge->volumes[i].fd);
+                                uintptr_t at=(regs.sp-256)&~(uintptr_t)15;
+                                if(regs.sp>256 && ng_guest_copy(tid,&local,at,sizeof(local),1)==sizeof(local)){
+                                    regs.regs[1]=at;regs.regs[2]=offsetof(struct sockaddr_un,sun_path)+len+1;changed=1;
+                                }
+                            }
+                            if(changed)break;
+                        }
                         if(!ng_image_resolve(current->mounts.anchor-1,name,0,current->mounts.bridge)) {
                             int vol=ng_bridge_volume(current->mounts.bridge,name);
                             if(vol>=0 && name[1] && !strchr(name+1,'/') && strcmp(name,"/.") && strcmp(name,"/..")) {

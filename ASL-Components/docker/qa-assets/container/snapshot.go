@@ -3,6 +3,8 @@ package main
 import (
 	"errors"
 	"fmt"
+	"io"
+	"net"
 	"os"
 	"runtime"
 	"strings"
@@ -16,7 +18,30 @@ func must(err error) {
 		panic(err)
 	}
 }
+
+// Test agent exposes no keys, and only accepts a list-identities request.
 func main() {
+	if len(os.Args) == 3 && os.Args[1] == "agent" {
+		l, e := net.Listen("unix", os.Args[2])
+		must(e)
+		defer l.Close()
+		for {
+			c, e := l.Accept()
+			must(e)
+			go func(c net.Conn) {
+				defer c.Close()
+				var b [5]byte
+				for {
+					if _, e := io.ReadFull(c, b[:]); e != nil || b != [5]byte{0, 0, 0, 1, 11} {
+						return
+					}
+					if _, e := c.Write([]byte{0, 0, 0, 5, 12, 0, 0, 0, 0}); e != nil {
+						return
+					}
+				}
+			}(c)
+		}
+	}
 	const root = "/var/lib/asl-docker/engine/"
 	src, e := os.MkdirTemp(root+"vfs/dir", "ngqa")
 	must(e)

@@ -50,6 +50,7 @@ class ContainerTrialActivity : Activity() {
                                 val argv = mutableListOf("/usr/bin/bash","-c",script,test,account.name(),id)
                                 if (test == "image") {
                                     argv.add(assets.open("container/native-pg.yaml").bufferedReader().use { it.readText().replace("\r","") })
+                                    argv.add(assets.open("container/build-mounts.sh").bufferedReader().use { it.readText().replace("\r","") })
                                 }
                                 space.startCommand(argv,mapOf("LC_ALL" to "C")).use {
                                     it.input().close()

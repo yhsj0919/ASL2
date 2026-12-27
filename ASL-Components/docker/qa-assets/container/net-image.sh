@@ -89,6 +89,7 @@ RUN --mount=type=bind,source=.,target=/context --mount=type=cache,target=/cache 
 USER 1000:1000
 ENTRYPOINT ["/usr/lib/jvm/java-21-openjdk-arm64/bin/java","-Djava.net.preferIPv4Stack=true","-cp","/sample:/sample/jdbc.jar","BuildWeb"]
 DOCKER
+bash -c "$4" mounts "$p"
 docker build -t "$tag:cli" .
 docker run --pull never --rm "$tag:cli" check | grep CLI-CLASS-cli
 docker compose build

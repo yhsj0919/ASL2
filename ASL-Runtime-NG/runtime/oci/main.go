@@ -987,6 +987,27 @@ func (o options) inspect() (*job, error) {
 	}
 	engine, _, _ := strings.Cut(root, "/vfs/dir/")
 	for _, m := range s.Mounts {
+		if o.buildStep() && (m.Type == "tmpfs" || m.Type == "bind") {
+			kind := ""
+			if m.Type == "tmpfs" && !strings.HasPrefix(m.Destination, "/dev") {
+				kind = "T"
+				m.Source = "tmpfs"
+			} else if strings.HasPrefix(m.Source, engine+"/tmp/buildkit-mount") {
+				kind = "F"
+			} else if strings.HasPrefix(m.Source, engine+"/tmp/buildkit-secrets") {
+				kind = "S"
+			} else if strings.HasPrefix(m.Source, engine+"/tmp/.buildkit-ssh-sock") {
+				kind = "A"
+			}
+			if kind != "" {
+				if !filepath.IsAbs(m.Destination) || m.Destination == "/" || filepath.Clean(m.Destination) != m.Destination || strings.ContainsAny(m.Source+m.Destination, " \t\n\r") {
+					return nil, errors.New("invalid step mount")
+				}
+				plan.WriteString(kind + " " + m.Destination + " " + m.Source + "\n")
+				volumes++
+				continue
+			}
+		}
 		if m.Type != "bind" && m.Type != "none" {
 			continue
 		}

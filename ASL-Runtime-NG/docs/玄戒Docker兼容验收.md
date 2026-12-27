@@ -8,7 +8,13 @@
 | 构建入口 | 本地 Docker 29.9.3、VFS、原版 BuildKit，docker build 和 docker compose build 无需手写网络参数，不使用经典构建器 | 依赖 NG 的 CLI/Compose 入口、监督器、私有 OCI 工作者与网络服务。原版 CLI 直连、buildx 独立构建器、远端、Compose stdin、up --build 和自定义上下文不在本轮保证内 |
 | 默认构建网络 | NG 适配入口在本地默认构建时为 BuildKit 选择 host 传输，私有 OCI 父进程为联网的 RUN 注册 NG 默认网桥成员和独立 DNS、路由视图，生命周期跟随子进程。构建内解析 example.com 并连接 TCP 443 | Android 未创建内核网桥。Compose 的网络默认值在内存中的配置副本补入。显式参数和自定义构建器不应被重写。逐条 RUN 网络选择和外部参数的优先级组合尚未全测，隔离要求严格时不使用本地适配 |
 | 运行目录 | WORKDIR /sample/work，COPY 相对目标，Java 从工作目录读文件。普通容器继承该工作目录，镜像内查找链接 | 仍需绝对 OCI cwd。相对 PATH 目录、深层链接、跨挂载 cwd、复杂 shell 脚本未逐项覆盖 |
-| 构建挂载 | 同一 RUN 同时绑定上下文目录并挂载 cache。javac 读取绑定源，Java 对只读挂载新建文件得到 EROFS。CLI 写缓存、Compose 校验内容完全相同 | 限本地 VFS 目录。每作业最多 16 个卷，目标短于 128 字节，不可重叠，点开头、空白及特殊路径受限。文件级 bind、子目录选择、tmpfs、secret、ssh、缓存共享策略、并发写、元数据与断电恢复未完整覆盖。不要传入敏感凭据 |
+| 构建挂载 | 同一 RUN 同时绑定上下文目录并挂载 cache。javac 读取绑定源，Java 对只读挂载新建文件得到 EROFS。CLI 写缓存、Compose 校验内容完全相同 | 限本地 VFS 目录。每作业最多 16 个卷，目标短于 128 字节，不可重叠，点开头、空白及特殊路径受限。以下分项沿用这些限制。 |
+| 文件 bind | 按 [BuildKit 子路径处理](https://github.com/moby/buildkit/blob/master/executor/oci/spec_linux.go#L306-L345) 保留只读文件引用，核对源码内容与写入拒绝 | 限本机 VFS。未验 rw、复杂符号链接或其他快照后端 |
+| secret | 合成标记由环境输入，经内存文件只读提供，检查 0400、内容、拒写和下一步不可见 | 未验所有用户映射、异常断电或镜像层取证。勿使用真实敏感凭据 |
+| SSH | 独立空代理经 Unix socket 完成身份列表请求与响应 | 无私钥，未验签名、远程登录和多代理 |
+| tmpfs | 内存文件支持子目录、读写、同挂载原子改名和步骤清理 | 属于受管内存视图。未完整实现内核 tmpfs 的容量、目录枚举和目录 FD 语义 |
+| 并发缓存 | 两个构建同时使用 shared、private 和 locked，分别检查对方可见、私有文件互不覆盖和串行计数 | 调度由 BuildKit 负责。未验断电恢复、缓存驱逐和多守护进程 |
+| 跨挂载路径 | 核对绝对及相对路径的 ..，跨卷原子移动返回 EXDEV 且源保留 | 未保证任意符号链接、嵌套挂载或所有系统调用组合 |
 | 网络与数据库 | IPv4-only 网桥为本容器提供 IPv6 回环及通配监听，不向其他成员发布 IPv6 地址。双栈桥另测独立 psql 以数据库 IPv6 地址执行 SQL，family(inet_server_addr())=6 且计数为 2。Java 按 db 服务名连续写入两次 | 非真实网卡。每容器至多 8 张网桥，IPAM 每网最多 8 个池，路由表、FD 和宿主可用端口受限。公网 IPv6 入站、复杂 DNS 记录、真实内核路由和防火墙未验证 |
 | 镜像与执行 | 本轮使用预置 ARM64 Java 21、JDBC 和 PostgreSQL 16，核对实际启动镜像 ID。NG 支持受管的 ARM64 可执行程序，动态加载器按 glibc 处理 | 其他架构、musl、完整 registry 认证和远端拉取、多平台导出、其他存储后端、任意 OCI hooks 与特权作业不在本轮结论内 |
 | 安全和资源 | 免 Root，工作进程使用 NG 身份、路径视图、受管 FD 及 seccomp。SIGURG 激活回滚探针随每次验收执行 | 共享 Android 应用 UID 和内核，不提供完整内核 namespace、cgroup 配额、冻结、全局 CPU/PSI 统计或通用 rootless 隔离。仅运行可信负载。异常断电和所有竞态没有穷尽 |

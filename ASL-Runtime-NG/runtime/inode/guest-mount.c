@@ -7,6 +7,10 @@
 #include <sched.h>
 /* Shared only by tasks inheriting a pinned OCI root. The supervisor
  * handles creation, inheritance and exit on its single wait loop. */
+struct ng_ram_file { struct ng_ram_file *next; int fd; uid_t uid; gid_t gid; mode_t mode; int directory; char name[PATH_MAX]; };
+static void ng_ram_free(struct ng_ram_file *f){
+    while(f){struct ng_ram_file *next=f->next;close(f->fd);free(f);f=next;}
+}
 struct ng_listener {ino_t inode; unsigned port,seen; struct ng_listener *next;};
 struct ng_bridge {
     struct ng_listener *listeners;
@@ -23,7 +27,7 @@ struct ng_bridge {
     pid_t leader;
     unsigned shm_seq;
     struct { int key, id, fd; size_t size; } shm[16];
-    struct { int fd,readonly; char target[128]; } volumes[16];
+    struct { int fd,readonly; uid_t uid; gid_t gid; mode_t mode; char kind; struct ng_ram_file *files; char target[128]; } volumes[16];
     struct { unsigned ip; unsigned short guest,host; } *binds;
     struct { unsigned ip,dest; unsigned short guest,host; } *peers;
     char hosts[4096];
@@ -36,6 +40,7 @@ static int ng_readonly_volume(struct ng_bridge *b,int fd){
 static int ng_bridge_volume(struct ng_bridge *b,char *path) {
     if(!b) return -1;
     for(unsigned i=0;i<b->nvol;i++) {
+        if(b->volumes[i].kind)continue;
         size_t n=strlen(b->volumes[i].target);
         if(!strncmp(path,b->volumes[i].target,n) && (!path[n] || path[n]=='/')) {
             memmove(path,path+n,strlen(path+n)+1);
@@ -59,7 +64,7 @@ static void ng_mount_release(struct ng_guest_mount *view) {
     if(view->anchor) close(view->anchor-1);
     struct ng_bridge *b=view->bridge;
     if(b && !--b->refs) {
-        for(unsigned i=0;i<b->nvol;i++) close(b->volumes[i].fd);
+        for(unsigned i=0;i<b->nvol;i++){if(b->volumes[i].fd>=0)close(b->volumes[i].fd);ng_ram_free(b->volumes[i].files);}
         for(unsigned i=0;i<16;i++) if(b->shm[i].id) close(b->shm[i].fd);
         for(unsigned i=0;i<32;i++) if(b->pts[i].pin) close(b->pts[i].pin-1);
         for(unsigned i=0;i<b->network_count;i++) close(b->live_dir[i]);
@@ -155,21 +160,26 @@ static int ng_engine_stat(pid_t tid) {
 }
 struct ng_snapshot {
     struct ng_snapshot *next;
-    int fd, writable;
+    int fd, writable, single, secret;
+    struct ng_ram_file *files;
     char target[PATH_MAX];
     char source[PATH_MAX];
 };
 static struct ng_snapshot *ng_snapshots;
 static void ng_snapshot_remove(struct ng_snapshot **at){
     struct ng_snapshot *v=*at;
-    *at=v->next;close(v->fd);free(v);
+    *at=v->next;ng_ram_free(v->files);close(v->fd);free(v);
 }
+static int ng_mount_location(int fd,char out[PATH_MAX]);
 static int ng_snapshot_mount(pid_t tid,int op,uintptr_t src,uintptr_t dst,unsigned long flags){
     char path[PATH_MAX],source[PATH_MAX];
     if(op!=SYS_mount && op!=SYS_umount2)return -2;
     if(ng_string(tid,op==SYS_mount?dst:src,path,sizeof(path)))return -1;
     const char *prefix="/var/lib/asl-docker/engine/tmp/buildkit-mount";
     const char *executor="/var/lib/asl-docker/engine/buildkit/executor/";
+    const char *secretbase="/var/lib/asl-docker/engine/tmp/buildkit-secrets";
+    int secret=!strncmp(path,secretbase,strlen(secretbase));
+    if(secret)prefix=secretbase;
     int writable=!strncmp(path,executor,strlen(executor));
     if(writable){
         const char *id=path+strlen(executor);
@@ -178,7 +188,8 @@ static int ng_snapshot_mount(pid_t tid,int op,uintptr_t src,uintptr_t dst,unsign
     }else{
         if(strncmp(path,prefix,strlen(prefix)))return -2;
         char *suffix=path+strlen(prefix);
-        if(!*suffix || suffix[strspn(suffix,"0123456789")])return -2;
+        size_t digits=strspn(suffix,"0123456789");
+        if(!digits || (suffix[digits] && (secret || strcmp(suffix+digits,"/file"))))return -2;
     }
     struct ng_snapshot **at=&ng_snapshots;
     while(*at && strcmp((*at)->target,path))at=&(*at)->next;
@@ -190,9 +201,41 @@ static int ng_snapshot_mount(pid_t tid,int op,uintptr_t src,uintptr_t dst,unsign
         if((flags&~MS_REC)==(MS_REMOUNT|MS_RDONLY|MS_BIND)){(*at)->writable=0;return 0;}
         errno=EBUSY;return -1;
     }
+    if(secret){
+        if(flags!=(MS_NOEXEC|MS_NOSUID|MS_NODEV)||ng_string(tid,src,source,sizeof(source))||strcmp(source,"tmpfs"))return -2;
+        int root=ng_store_open(AT_FDCWD,g_ddnatv_root,O_RDONLY|O_DIRECTORY|O_NOFOLLOW|O_CLOEXEC);
+        if(root<0)return -1;
+        int fd=ng_dir_beneath(root,path);
+        ng_finish(root,fd);
+        if(fd<0)return -1;
+        struct ng_snapshot *v=calloc(1,sizeof(*v));
+        if(!v)return ng_finish(fd,-1);
+        v->fd=fd;v->secret=1;strcpy(v->target,path);
+        v->next=ng_snapshots;ng_snapshots=v;
+        return 0;
+    }
     if((flags&~MS_REC)!=(writable?MS_BIND:(MS_BIND|MS_RDONLY)))return -2;
     if(ng_string(tid,src,source,sizeof(source)))return -1;
     const char *base="/var/lib/asl-docker/engine/vfs/dir/";
+    if(!writable && !strncmp(source,"/proc/self/fd/",14) && source[14] && strlen(source+14)<10 &&
+       !source[14+strspn(source+14,"0123456789")]){
+        char ref[80],location[PATH_MAX];
+        snprintf(ref,sizeof(ref),"/proc/%d/fd/%d",tid,atoi(source+14));
+        int fd=ng_host_call(SYS_openat,AT_FDCWD,ref,O_PATH|O_CLOEXEC,0,0);
+        if(fd<0)return -1;
+        struct stat st;
+        if(ng_mount_location(fd,location) || ng_host_call(SYS_fstat,fd,&st,0,0,0) || (!S_ISREG(st.st_mode)&&!S_ISDIR(st.st_mode))){
+            errno=EINVAL;return ng_finish(fd,-1);
+        }
+        size_t len=strlen(g_ddnatv_root);
+        if(len && g_ddnatv_root[len-1]=='/')len--;
+        if(strncmp(location,g_ddnatv_root,len)||strncmp(location+len,base,strlen(base))){errno=EXDEV;return ng_finish(fd,-1);}
+        struct ng_snapshot *v=calloc(1,sizeof(*v));
+        if(!v)return ng_finish(fd,-1);
+        v->fd=fd;v->single=S_ISREG(st.st_mode);
+        strcpy(v->target,path);strcpy(v->source,location+len);
+        v->next=ng_snapshots;ng_snapshots=v;return 0;
+    }
     if(strncmp(source,base,strlen(base)))return -2;
     char *id=source+strlen(base);
     if(!*id || id[strspn(id,"0123456789abcdefghijklmnopqrstuvwxyz")])return -2;
@@ -210,7 +253,6 @@ static int ng_snapshot_mount(pid_t tid,int op,uintptr_t src,uintptr_t dst,unsign
     v->next=ng_snapshots;ng_snapshots=v;
     return 0;
 }
-static int ng_mount_location(int fd,char out[PATH_MAX]);
 static int ng_snapshot_path(pid_t tid,int dir,char *path,int write_access){
     if(!ng_snapshots)return 0;
     char ref[80],host[PATH_MAX];
@@ -223,6 +265,7 @@ static int ng_snapshot_path(pid_t tid,int dir,char *path,int write_access){
         host[n]=0;
     }
     for(struct ng_snapshot *v=ng_snapshots;v;v=v->next){
+        if(v->secret)continue;
         if(*path!='/'){
             if(v->writable)continue;
             size_t n=strlen(g_ddnatv_root);
@@ -312,7 +355,13 @@ static int ng_volume_fd_readonly(struct ng_bridge *b,pid_t pid,int fd){
     char ref[64],host[PATH_MAX],base[PATH_MAX];
     snprintf(ref,sizeof(ref),"/proc/%d/fd/%d",pid,fd);
     for(unsigned i=0;i<b->nvol;i++){
-        if(!b->volumes[i].readonly)continue;
+        if(!b->volumes[i].readonly || b->volumes[i].fd<0)continue;
+        if(b->volumes[i].kind){
+            struct stat a,z;
+            if(!ng_host_call(SYS_fstat,b->volumes[i].fd,&a,0,0,0) &&
+               !ng_host_call(SYS_newfstatat,AT_FDCWD,ref,&z,0,0) && a.st_dev==z.st_dev && a.st_ino==z.st_ino)return 1;
+            continue;
+        }
         long n=ng_host_call(SYS_readlinkat,AT_FDCWD,ref,host,sizeof(host)-1,0);
         if(n<=0 || ng_mount_location(b->volumes[i].fd,base))return 1;
         host[n]=0;
@@ -330,7 +379,7 @@ static int ng_volume_at(struct ng_bridge *b,pid_t tid,int dir,char *path) {
     int ok=!ng_mount_location(fd,here);
     close(fd);
     if(ok) for(unsigned i=0;i<b->nvol;i++) {
-        if(ng_mount_location(b->volumes[i].fd,base)) continue;
+        if(b->volumes[i].kind || ng_mount_location(b->volumes[i].fd,base)) continue;
         size_t n=strlen(base);
         if(!strncmp(here,base,n) && (!here[n] || here[n]=='/')) return b->volumes[i].fd;
     }
