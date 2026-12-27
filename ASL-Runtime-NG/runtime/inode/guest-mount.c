@@ -205,6 +205,19 @@ static int ng_snapshot_mount(pid_t tid,int op,uintptr_t src,uintptr_t dst,unsign
     const char *secretbase="/var/lib/asl-docker/engine/tmp/buildkit-secrets";
     int secret=!strncmp(path,secretbase,strlen(secretbase));
     if(secret)prefix=secretbase;
+    const char *instance="/run/asl-docker/native.";
+    char worker[128],scratch[128],secrets[128];
+    if(!strncmp(path,instance,strlen(instance)) &&
+       strspn(path+strlen(instance),"abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789")==8 &&
+       path[strlen(instance)+8]=='/'){
+        int n=strlen(instance)+8;
+        snprintf(worker,sizeof(worker),"%.*s/data/buildkit/executor/",n,path);
+        snprintf(scratch,sizeof(scratch),"%.*s/data/tmp/buildkit-mount",n,path);
+        snprintf(secrets,sizeof(secrets),"%.*s/data/tmp/buildkit-secrets",n,path);
+        executor=worker;
+        secret=!strncmp(path,secrets,strlen(secrets));
+        prefix=secret?secrets:scratch;
+    }
     int writable=!strncmp(path,executor,strlen(executor));
     const char *tmp="/var/lib/asl-docker/ctr/tmpmounts/containerd-mount";
     if(!strncmp(path,"/tmp/containerd-mount",21))tmp="/tmp/containerd-mount";

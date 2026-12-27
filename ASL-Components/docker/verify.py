@@ -316,6 +316,40 @@ def verify_storage(folder, distro):
             require("failed to unmount IPC" not in text, distro + " IPC cleanup")
 
 
+def verify_build_storage(folder, distro):
+    raw = (folder / f"bench-{distro}.log").read_text(encoding="utf-8-sig")
+    lines = [line.split("NGDockerQA: IMAGE ", 1)[1].strip()
+             for line in raw.splitlines() if "NGDockerQA: IMAGE " in line]
+    require("NG-BENCH-OK" in lines and "QA-RESULT=0" in lines, distro + " build exit")
+    require(any(line.startswith("native ") and "io.containerd.snapshotter.v1" in line
+                for line in lines), distro + " native driver")
+    disk = (folder / f"disk-{distro}.log").read_text(encoding="utf-8-sig").splitlines()
+    require(len(disk) == 3, distro + " disk samples")
+    usage = []
+    for phase, row in zip(("start", "afterNative", "afterVfs"), disk):
+        key, engine, path, ctr, store, data, location = row.split()
+        require(key == phase and path == "var/lib/asl-docker/engine" and
+                store == "var/lib/asl-docker/ctr", distro + " disk paths")
+        ns = location.split("/")[2]
+        require(location == f"run/asl-docker/{ns}/data" and
+                f"DISK {phase} {ns}" in lines, distro + " instance")
+        usage.append((int(engine), int(ctr) + int(data)))
+    start = 0
+    for backend, delta in (("native", usage[1][1] - usage[0][1]),
+                           ("vfs", usage[2][0] - usage[1][0])):
+        elapsed = []
+        for mode in ("cold", "warm"):
+            prefix = f"TIME {backend} {mode} "
+            end, line = next((i, s) for i, s in enumerate(lines) if s.startswith(prefix))
+            step = next(s.split()[0] for s in lines[start:end] if " RUN --mount=type=tmpfs" in s)
+            require((f"{step} CACHED" in lines[start:end]) == (mode == "warm"),
+                    distro + " " + backend + " cache state")
+            elapsed.append(int(line.split()[3]))
+            start = end + 1
+        require(f"RUN-OK {backend}" in lines[start:], distro + " " + backend + " output")
+        print(distro, backend, *elapsed, "ms", round(delta / 1024, 1), "MiB")
+
+
 if __name__ == "__main__":
     cli = argparse.ArgumentParser()
     cli.add_argument("logs", type=Path)
@@ -324,7 +358,9 @@ if __name__ == "__main__":
     cli.add_argument("--distro", choices=["ubuntu", "debian", "fedora"])
     args = cli.parse_args()
     for distro in ([args.distro] if args.distro else ["ubuntu", "debian", "fedora"]):
-        if args.tag == "storage":
+        if args.tag == "build-storage":
+            verify_build_storage(args.logs, distro)
+        elif args.tag == "storage":
             verify_storage(args.logs, distro)
         elif args.tag == "image-restart":
             verify_image(args.logs, distro)

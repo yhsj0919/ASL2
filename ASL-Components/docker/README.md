@@ -1,5 +1,9 @@
 # ASL 的本机 Docker 组件
 
+## 双后端 BuildKit 对照
+
+独立验收包使用匹配版本的 NG 与 ng-oci。在 image 验收入口的临时探针中执行 Bash 脚本 `verify-storage-build.sh`，由外层输出 QA-RESULT 返回码。仅在独立验收空间运行。启动 Activity 后立即执行 `./verify-storage-build.ps1 -Serial 设备序列号 -Distro ubuntu -Logs 日志目录`，另两个空间用 debian 和 fedora。采样器每次完成 du 后通知脚本继续，每个检查点最长等约 45 秒。执行 `python verify.py 日志目录 build-storage` 核对两端 RUN 缓存状态和镜像输出。脚本退出时清理临时 native 引擎，VFS 用例结束后在独立空间执行 `docker builder prune -af`。Android 侧 overlay-probe.go 单文件交叉编译为 linux/arm64，仅在独立包 cache 目录运行。
+
 ## 存储回归（独立验收包）
 
 三个发行版各自的 Docker 客户端、dockerd 和 containerd 在本空间运行，容器统一使用本地 ARM64 ubuntu:24.04。只在独立验收空间使用。保持原来的 VFS 引擎和数据目录，另起 native 引擎时使用不同的套接字、运行目录和 containerd 命名空间。

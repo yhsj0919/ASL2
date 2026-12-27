@@ -581,7 +581,7 @@ func engineFor(root string) string {
 	return path
 }
 
-const buildDir = "/var/lib/asl-docker/engine/buildkit/executor/"
+var buildDir = "/var/lib/asl-docker/engine/buildkit/executor/"
 
 func (o options) buildStep() bool {
 	return len(o.id) > 0 && strings.Trim(o.id, "abcdefghijklmnopqrstuvwxyz0123456789") == "" && o.cmd == "run" && o.bundle == buildDir+o.id
@@ -589,7 +589,7 @@ func (o options) buildStep() bool {
 
 // A crash can leave an empty executor root and a config containing build
 // environment values. Only reclaim a journalled, unchanged NG executor.
-const stepJournal = "/run/asl-docker/build-steps"
+var stepJournal = "/run/asl-docker/build-steps"
 
 func syncBuildPath(p string) error {
 	f, err := os.Open(p)
@@ -682,7 +682,7 @@ func (o options) superviseStep() error {
 	}
 	runtime.LockOSThread()
 	const exe = "/usr/local/bin/ng-oci"
-	child, err := os.StartProcess(exe, []string{exe, "__step", o.id}, &os.ProcAttr{Files: []*os.File{os.Stdin, os.Stdout, os.Stderr}, Sys: &syscall.SysProcAttr{Pdeathsig: syscall.SIGKILL}})
+	child, err := os.StartProcess(exe, []string{exe, "__step", o.id, o.bundle}, &os.ProcAttr{Files: []*os.File{os.Stdin, os.Stdout, os.Stderr}, Sys: &syscall.SysProcAttr{Pdeathsig: syscall.SIGKILL}})
 	if err != nil {
 		return err
 	}
@@ -1882,8 +1882,28 @@ func (o options) run() error {
 	}
 	return errors.New("unsupported action: " + o.cmd)
 }
+
+// Resolve only private engine instances beneath the NG run directory.
+func selectExecutor(bundle string) {
+	const base = "/run/asl-docker/native."
+	suffix, ok := strings.CutPrefix(bundle, base)
+	if !ok {
+		return
+	}
+	name, rest, ok := strings.Cut(suffix, "/")
+	if !ok || len(name) != 8 || strings.Trim(name, "0123456789abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ") != "" || !strings.HasPrefix(rest, "data/buildkit/executor/") {
+		return
+	}
+	buildDir = base + name + "/data/buildkit/executor/"
+	stepJournal = base + name + "/build-steps"
+}
+
 func main() {
-	if len(os.Args) == 3 && os.Args[1] == "__step" {
+	if len(os.Args) == 4 && os.Args[1] == "__step" {
+		selectExecutor(os.Args[3])
+		if buildDir+os.Args[2] != os.Args[3] {
+			os.Exit(126)
+		}
 		o := options{cmd: "run", id: os.Args[2], bundle: buildDir + os.Args[2]}
 		if !o.buildStep() {
 			os.Exit(126)
@@ -1916,6 +1936,7 @@ func main() {
 	}
 	o := parse(os.Args[1:])
 	if filepath.Base(os.Args[0]) == "runc" {
+		selectExecutor(o.bundle)
 		if o.buildStep() {
 			if err := o.superviseStep(); err != nil {
 				if state, ok := err.(*stepExit); ok {
