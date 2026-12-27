@@ -217,10 +217,22 @@ static int ng_go_path(pid_t tid, struct user_pt_regs *regs, int *path_errno) {
         /* Use the actual private cwd. Never translate a rooted O_PATH
          * lookup via the top-level workspace or outside bind mounts. */
         int root=view->anchor-1;
-        if(!cd || path[0]!='/') {
-            *path_errno=EOPNOTSUPP;regs->regs[index]=0;return 1;
+        int volume=ng_volume_at(view->bridge,tid,cd?AT_FDCWD:(int)regs->regs[0],path);
+        if(volume>=0) root=volume;
+        int fd;
+        if(!cd) {
+            int dir=ng_mount_parent(root,tid,(int)regs->regs[0],path,!!(regs->regs[2]&O_NOFOLLOW));
+            if(dir<0) {*path_errno=errno;regs->regs[index]=0;return 1;}
+            fd=ng_host_call(SYS_openat,dir,path,O_PATH|O_CLOEXEC|O_NOFOLLOW|(regs->regs[2]&O_DIRECTORY),0,0);
+            ng_finish(dir,fd);
+            regs->regs[2]|=O_NOFOLLOW;
+        } else if(path[0]=='/') fd=ng_dir_beneath(root,path);
+        else {
+            int dir=ng_mount_child(root,tid,AT_FDCWD,path);
+            if(dir<0) {*path_errno=errno;regs->regs[index]=0;return 1;}
+            fd=ng_dir_beneath(dir,path);
+            ng_finish(dir,fd);
         }
-        int fd=ng_dir_beneath(root,path);
         if(fd<0 || ng_mount_location(fd,resolved)) {
             *path_errno=errno;regs->regs[index]=0;
             if(fd>=0) close(fd);
@@ -263,6 +275,71 @@ static int ng_translate_go_exec(pid_t pid,struct user_pt_regs *regs) {
     struct ng_go_task *task=ng_go_task_of(pid);
     if(!task) return -1;
     if(task->mounts.rooted) {
+        char script[PATH_MAX]="",line[257]={0};
+        const char *opt=NULL;
+        int root=task->mounts.anchor-1;
+        if(!task->job_root || !g_exec_loader[0] || ng_string(pid,regs->regs[0],program,sizeof(program)) ||
+           program[0]!='/' || ng_image_resolve(root,program,1,NULL)) goto reject_exec;
+        char path[PATH_MAX],loader[PATH_MAX]="/lib/ld-linux-aarch64.so.1";
+    check_program:
+        strcpy(path,program);
+        int parent=ng_mount_parent(root,pid,AT_FDCWD,path,1);
+        if(parent<0) goto reject_exec;
+        char guest[32];
+        int fd=ng_reference(parent,path,guest)?ng_guest_open(guest,O_RDONLY|O_CLOEXEC,0):
+            ng_store_open(parent,path,O_RDONLY|O_NOFOLLOW|O_CLOEXEC|O_NONBLOCK);
+        ng_finish(parent,fd);
+        if(fd<0) goto reject_exec;
+        struct stat st;
+        struct ddnatv_phdr segments[64];
+        uint16_t arch=0;
+        int valid=!fstat(fd,&st) && S_ISREG(st.st_mode) && !(st.st_mode&(S_ISUID|S_ISGID)) && (st.st_mode&1);
+        if(valid && !script[0] && pread(fd,line,256,0)>2 && !strncmp(line,"#!",2)) {
+            close(fd);
+            char *end=strchr(line,'\n');
+            if(!end) goto reject_exec;
+            *end=0;
+            char *interp=line+2+strspn(line+2," \t");
+            char *split=interp+strcspn(interp," \t");
+            if(*split) {
+                *split++=0;split+=strspn(split," \t");
+                if(*split) opt=split;
+            }
+            if(*interp!='/' || ng_string(pid,regs->regs[0],script,sizeof(script))) goto reject_exec;
+            strcpy(program,interp);
+            if(ng_image_resolve(root,program,1,NULL)) goto reject_exec;
+            goto check_program;
+        }
+        int count=valid?read_elf_phdrs(fd,&arch,segments,64):0;
+        close(fd);
+        if(count<=0 || arch!=EM_AARCH64 || ng_image_resolve(root,loader,1,NULL)) goto reject_exec;
+        uintptr_t original[512],out[524];
+        ssize_t bytes=ng_guest_copy(pid,original,regs->regs[1],sizeof(original),0);
+        if(bytes<8) goto reject_exec;
+        size_t n=0;
+        while(n<(size_t)bytes/8 && original[n]) n++;
+        if(!n || n==(size_t)bytes/8) goto reject_exec;
+        const char *words[]={g_exec_loader,loader,loader,"--preload","/run/ng-accept.so","--argv0",NULL,program,opt,script};
+        uintptr_t at=regs->sp-128;
+        int prefix=0;
+        for(int i=0;i<10;i++) {
+            if(i==6) {if(!*script){out[prefix++]=original[0];continue;} words[i]=program;}
+            if(!words[i] || !*words[i]) continue;
+            size_t len=strlen(words[i])+1;
+            at-=len;
+            if(ng_guest_copy(pid,(void*)words[i],at,len,1)!=(ssize_t)len) goto reject_exec;
+            out[prefix++]=at;
+        }
+        memcpy(out+prefix,original+1,n*8);
+        size_t size=(n+prefix)*8;
+        at=(at-size)&~(uintptr_t)15;
+        if(ng_guest_copy(pid,out,at,size,1)!=(ssize_t)size) goto reject_exec;
+        free(task->pending);
+        task->pending=strdup(program);
+        if(!task->pending) return -1;
+        regs->regs[0]=out[0];regs->regs[1]=at;
+        return 1;
+    reject_exec:
         regs->regs[0]=0;task->path_errno=EACCES;return 1;
     }
     free(task->pending);
@@ -347,6 +424,13 @@ static int ng_go_events(pid_t root,int *status,int *done,int draining) {
         }
         if(!WIFSTOPPED(event)) {
             if(tid==root) {*status=event;*done=1;}
+            struct ng_go_task *ended=ng_go_task_of(tid);
+            struct ng_bridge *job=ended?ended->mounts.bridge:NULL;
+            if(job && job->leader==tid) {
+                job->leader=0;
+                for(struct ng_go_task *t=ng_go_tasks;t;t=t->next)
+                    if(t!=ended && t->mounts.bridge==job) kill(t->tid,SIGKILL);
+            }
             ng_go_forget(tid);
             continue;
         }
@@ -372,7 +456,10 @@ static int ng_go_events(pid_t root,int *status,int *done,int draining) {
                 if(!t) return -1;
                 if(t->tid!=tid) {ng_go_forget(tid);t->tid=tid;}
                 if(t->pending) {free(t->image);t->image=t->pending;t->pending=NULL;}
-                if(t->job_root) t->mounts.rooted=1;
+                if(t->job_root) {
+                    if(!t->mounts.rooted && t->mounts.bridge) t->mounts.bridge->leader=tid;
+                    t->mounts.rooted=1;
+                }
             } else {
                 struct ng_go_task *t=ng_go_task_of(tid);
                 struct ng_go_task *born=ng_go_task_of((pid_t)other);
@@ -476,6 +563,19 @@ static int ng_go_events(pid_t root,int *status,int *done,int draining) {
                 else if(current->socket_name.op) ng_socket_return(tid,&current->socket_name,regs.regs[0]);
                 if(current->netlink.op) ng_nl_output(tid,&current->netlink,regs.regs[0]);
             } else switch(regs.regs[8]) {
+            case SYS_kill: {
+                /* Only a live task in this exact inherited job can be addressed.
+                 * Never forward wildcard/group signals to Android. */
+                pid_t target=(pid_t)regs.regs[0];
+                struct ng_go_task *peer=target>0 ? ng_go_task_of(target) : NULL;
+                if(!peer || !current->job_root || !current->mounts.rooted ||
+                   !current->mounts.bridge || current->mounts.bridge!=peer->mounts.bridge ||
+                   current->euid!=peer->euid) {
+                    regs.regs[0]=0;regs.regs[1]=UINT_MAX;
+                    current->path_errno=target<=0?EPERM:ESRCH;changed=1;
+                }
+                break;
+            }
             case SYS_unshare:
                 ng_mount_start(&current->mounts,&regs);
                 changed=current->mounts.changing;
@@ -494,6 +594,31 @@ static int ng_go_events(pid_t root,int *status,int *done,int draining) {
                 break;
             case SYS_connect: case SYS_bind:
                 if(current->job_root && current->mounts.rooted) {
+                    struct sockaddr_un local={0};
+                    if(regs.regs[2]>offsetof(struct sockaddr_un,sun_path) && regs.regs[2]<=sizeof(local) &&
+                       ng_guest_copy(tid,&local,regs.regs[1],regs.regs[2],0)==(ssize_t)regs.regs[2] &&
+                       local.sun_family==AF_UNIX && local.sun_path[0]=='/' &&
+                       memchr(local.sun_path,0,sizeof(local.sun_path))) {
+                        char name[PATH_MAX];
+                        strcpy(name,local.sun_path);
+                        if(!ng_image_resolve(current->mounts.anchor-1,name,0,current->mounts.bridge)) {
+                            int vol=ng_bridge_volume(current->mounts.bridge,name);
+                            if(vol>=0 && name[1] && !strchr(name+1,'/') && strcmp(name,"/.") && strcmp(name,"/..")) {
+                                struct stat st;
+                                int found=!ng_host_call(SYS_newfstatat,vol,name+1,&st,AT_SYMLINK_NOFOLLOW,0);
+                                if((!found && errno==ENOENT) || (found && S_ISSOCK(st.st_mode))) {
+                                    int len=snprintf(local.sun_path,sizeof(local.sun_path),"/proc/%d/fd/%d/%s",
+                                        (int)ng_host_call(SYS_getpid,0,0,0,0,0),vol,name+1);
+                                    uintptr_t at=(regs.sp-256)&~(uintptr_t)15;
+                                    if(len>0 && len<(int)sizeof(local.sun_path) && regs.sp>256 &&
+                                       ng_guest_copy(tid,&local,at,sizeof(local),1)==sizeof(local)) {
+                                        regs.regs[1]=at;regs.regs[2]=offsetof(struct sockaddr_un,sun_path)+len+1;
+                                        changed=1;break;
+                                    }
+                                }
+                            }
+                        }
+                    }
                     struct sockaddr_in dest={0};
                     if(regs.regs[2]==sizeof(dest) &&
                        ng_guest_copy(tid,&dest,regs.regs[1],sizeof(dest),0)==sizeof(dest) &&

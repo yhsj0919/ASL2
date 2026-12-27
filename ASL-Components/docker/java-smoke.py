@@ -23,7 +23,7 @@ def put(out, name, data, mode=0o644):
     out.addfile(entry, io.BytesIO(data))
 
 
-def layer(path, package, system, web=False, bridge=None, pg=None):
+def layer(path, package, system, web=False, bridge=None, pg=None, jdbc=None):
     if checksum(package) != SHA:
         raise ValueError("unexpected JRE")
     with tarfile.open(path, "w", format=tarfile.GNU_FORMAT) as out:
@@ -46,6 +46,9 @@ def layer(path, package, system, web=False, bridge=None, pg=None):
                 put(out, dest + lib, src.extractfile(info).read(), 0o755)
         with tempfile.TemporaryDirectory(dir=path.parent) as tmp:
             if web:
+                if jdbc:
+                    put(out, "sample/jdbc.jar", jdbc.read_bytes())
+                    put(out, "audit/.keep", b"")
                 if pg:
                     put(out, "sample/jdbc.jar", (pg / "jdbc.jar").read_bytes())
                     put(out, "sample/node", (pg / "node_modules/node-linux-arm64/bin/node").read_bytes(), 0o755)
@@ -74,10 +77,10 @@ def layer(path, package, system, web=False, bridge=None, pg=None):
             put(out, "sample/NgCheck.class", source.with_suffix(".class").read_bytes())
 
 
-def build(deb, rootfs, output, *, web=False, bridge=None, pg=None):
+def build(deb, rootfs, output, *, web=False, bridge=None, pg=None, jdbc=None):
     with tempfile.TemporaryDirectory(dir=output.parent) as tmp:
         payload = Path(tmp) / "layer.tar"
-        layer(payload, deb, rootfs, web, bridge, pg)
+        layer(payload, deb, rootfs, web, bridge, pg, jdbc)
         metadata = {
             "architecture": "arm64", "os": "linux",
             "config": {"Entrypoint": ["/usr/lib/jvm/java-21-openjdk-arm64/bin/java"],
@@ -91,8 +94,8 @@ def build(deb, rootfs, output, *, web=False, bridge=None, pg=None):
         tag = "localhost/asl-ng-web:1" if web else TAG
         if bridge:
             tag = "localhost/asl-ng-bridge:1"
-        if pg:
-            tag = "localhost/asl-ng-pg:1"
+        if pg or jdbc:
+            tag = "localhost/asl-ng-jdbc:1" if jdbc else "localhost/asl-ng-pg:1"
             metadata["config"]["Cmd"][2] = "/sample:/sample/jdbc.jar"
         manifest = [{"Config": "config.json", "RepoTags": [tag], "Layers": ["layer.tar"]}]
         with tarfile.open(output, "x") as outer:
@@ -108,5 +111,6 @@ def build(deb, rootfs, output, *, web=False, bridge=None, pg=None):
 if __name__ == "__main__":
     bridge = Path(sys.argv[2]) if sys.argv[1:2] == ["--bridge"] else None
     pg = Path(sys.argv[2]) if sys.argv[1:2] == ["--pg"] else None
-    web = bool(bridge or pg) or sys.argv[1:2] == ["--web"]
-    build(*(Path(p) for p in sys.argv[3 if bridge or pg else 2 if web else 1:]), web=web, bridge=bridge, pg=pg)
+    jdbc = Path(sys.argv[2]) if sys.argv[1:2] == ["--jdbc"] else None
+    web = bool(bridge or pg or jdbc) or sys.argv[1:2] == ["--web"]
+    build(*(Path(p) for p in sys.argv[3 if bridge or pg or jdbc else 2 if web else 1:]), web=web, bridge=bridge, pg=pg, jdbc=jdbc)

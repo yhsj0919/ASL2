@@ -1,6 +1,17 @@
 # ASL 的本机 Docker 组件
 
 
+## 原生 PostgreSQL 验收
+
+[原配置](qa-assets/container/native-pg.yaml) 使用 Docker Official Images 的 ARM64 postgres:16-bookworm。固定清单 sha256:5ed4c76b6cf3d3e56b8f2472a25d1313f73cf4465ec22ddb0cc1033264cadacd。镜像不修改入口、二进制和镜像层。Web 镜像只包含 Java 应用、JRE、运行库和 JDBC 驱动。测试密码按项目随机生成，只在两容器的环境中使用。
+
+```sh
+python3 ASL-Components/docker/postgres-image.py "$D/registry" "$D/native-pg.tar"
+python3 ASL-Components/docker/java-smoke.py --jdbc "$PG/jdbc.jar" "$D/openjdk21-arm64.deb" "$D/ubuntu.tar.gz" "$D/jdbc.tar"
+```
+
+在各独立测试空间的 /tmp 放置这两份归档。先安装配套 ng-oci、ng-compose、ng-accept.so 和 NG 监督器，用例名为 native-pg。每个项目用独立的数据库、Unix 套接字、临时目录、业务和审计卷。原生数据库进程按镜像内 postgres 用户 999:999 运行。只在可信工作负载使用，受管进程共享 Android 内核和应用 UID。此处为本机用户态兼容，不能据此推断内核命名空间隔离。
+
 ## 终端直接运行 Compose
 
 在独立空间安装 ng-compose、ng-oci 和上游 Docker 工具，启动本机引擎。安装脚本把原版插件保存在 /usr/local/libexec/ng-upstream/docker-compose。进入放有 [pg.yaml](qa-assets/container/pg.yaml) 的目录，已导入对应本地镜像后执行以下命令。
@@ -96,7 +107,7 @@ python3 ASL-Components/docker/java-smoke.py --bridge "$D" "$D/openjdk21-arm64.de
 [示例配置](qa-assets/container/web.yaml)使用原版 OpenJDK 21 和 [HTTP 服务](qa/VolumeWeb.java)。在仓库根目录重建 ng-oci 后，用 ARM64 Linux 编译器构建 NG 的动态链接适配库。镜像构建机需要 JDK 17 以上的 javac。
 
 ```sh
-gcc -shared -fPIC -O2 -nostdlib -Wl,-z,max-page-size=16384 ASL-Runtime-NG/runtime/oci/compat/accept.c -o "$D/ng-accept.so"
+gcc -shared -fPIC -O2 -mno-outline-atomics -nostdlib -Wl,-z,max-page-size=16384 ASL-Runtime-NG/runtime/oci/compat/accept.c -o "$D/ng-accept.so"
 python3 ASL-Components/docker/java-smoke.py --web "$D/openjdk21-arm64.deb" "$D/ubuntu.tar.gz" "$D/web.tar"
 ```
 

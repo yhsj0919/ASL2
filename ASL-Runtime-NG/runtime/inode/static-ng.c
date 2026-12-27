@@ -73,6 +73,7 @@ static int ng_string(pid_t,uintptr_t,char *,size_t);
 static int ng_child_fd(pid_t,int,int);
 #ifndef NG_SCOPED_ABI
 static int ng_peer_view;
+#define NG_JOB_SHM 0x4e475348u
 #define NG_GUEST_EXEC_VIEW 0x4e474556u
 #endif
 #include "guest-netlink.c"
@@ -101,8 +102,9 @@ static int ng_listener(int trace_go) {
 #ifndef NG_SCOPED_ABI
         GO_TRACE(execve), GO_TRACE(chdir), GO_TRACE(bind), GO_TRACE(connect),
         GO_TRACE(getsockname), GO_TRACE(getpeername),
-        BPF_JUMP(BPF_JMP|BPF_JEQ|BPF_K,SYS_prctl,0,4),
+        BPF_JUMP(BPF_JMP|BPF_JEQ|BPF_K,SYS_prctl,0,5),
         BPF_STMT(BPF_LD|BPF_W|BPF_ABS,offsetof(struct seccomp_data,args[0])),
+        BPF_JUMP(BPF_JMP|BPF_JEQ|BPF_K,NG_JOB_SHM,1,0),
         BPF_JUMP(BPF_JMP|BPF_JEQ|BPF_K,NG_GUEST_EXEC_VIEW,0,1),
         BPF_STMT(BPF_RET|BPF_K,(trace_go && ng_peer_view)?SECCOMP_RET_USER_NOTIF:SECCOMP_RET_ALLOW),
         BPF_STMT(BPF_RET|BPF_K,SECCOMP_RET_ALLOW),
@@ -225,9 +227,50 @@ static long ng_static_request(int listener, struct seccomp_notif *q, unsigned *f
 #ifndef NG_SCOPED_ABI
     struct ng_guest_mount *mount_view=ng_go_mount(pid);
     int rooted=mount_view && mount_view->rooted;
-    if(nr==SYS_prctl) return ng_job_prepare(pid,a);
+    if(nr==SYS_prctl && a[0]==NG_GUEST_EXEC_VIEW) return ng_job_prepare(pid,a);
     struct ng_go_task *job=rooted?ng_go_task_of(pid):NULL;
     if(job && !job->job_root) job=NULL;
+    if(nr==SYS_prctl) {
+        struct ng_bridge *b=job?job->mounts.bridge:NULL;
+        if(!b || a[0]!=NG_JOB_SHM || !b->nbind) {errno=EPERM;return -1;}
+        /* The listener serializes the namespace. FD installation is atomic
+         * with the reply. IPC_RMID drops the key, existing mappings survive. */
+        int vacant=-1;
+        size_t total=0;
+        for(int i=0;i<16;i++) {
+            if(!b->shm[i].id) {vacant=i;continue;}
+            total+=b->shm[i].size;
+            if(a[1]==0) {
+                if(!(int)a[2] || b->shm[i].key!=(int)a[2]) continue;
+                if((a[4]&03000)==03000) {errno=EEXIST;return -1;}
+                if(a[3]>b->shm[i].size) {errno=EINVAL;return -1;}
+                return b->shm[i].id;
+            }
+            if(b->shm[i].id!=(int)a[2]) continue;
+            if(a[1]==1) {
+                struct seccomp_notif_addfd add={.id=q->id,.srcfd=b->shm[i].fd,
+                    .newfd_flags=O_CLOEXEC,.flags=SECCOMP_ADDFD_FLAG_SEND};
+                return ioctl(listener,SECCOMP_IOCTL_NOTIF_ADDFD,&add);
+            }
+            if(a[1]==2) {
+                close(b->shm[i].fd);
+                b->shm[i].id=0;
+                return 0;
+            }
+            if(a[1]==3) return b->shm[i].size;
+        }
+        if(a[1]!=0) {errno=EINVAL;return -1;}
+        if((int)a[2] && !(a[4]&01000)) {errno=ENOENT;return -1;}
+        if(!a[3] || (a[4]&~03777UL)) {errno=EINVAL;return -1;}
+        if(vacant<0 || a[3]>(256UL<<20)-total || b->shm_seq==INT_MAX) {errno=ENOSPC;return -1;}
+        int fd=ng_host_call(SYS_memfd_create,"ng-job-shm",MFD_CLOEXEC|MFD_ALLOW_SEALING,0,0,0);
+        if(fd<0) return -1;
+        if(ftruncate(fd,a[3]) || fcntl(fd,F_ADD_SEALS,F_SEAL_GROW|F_SEAL_SHRINK|F_SEAL_SEAL)<0)
+            return ng_finish(fd,-1);
+        b->shm[vacant].fd=fd;b->shm[vacant].key=(int)a[2];b->shm[vacant].size=a[3];
+        b->shm[vacant].id=++b->shm_seq;
+        return b->shm[vacant].id;
+    }
     if(job) {
         /* Named-volume metadata. Resolve once under the pinned volume and
          * operate on that inode only. Never chmod the mountpoint or image. */
@@ -235,11 +278,19 @@ static long ng_static_request(int listener, struct seccomp_notif *q, unsigned *f
             char name[PATH_MAX];
             if(!a[1]) {errno=ENOTSUP;return -1;}
             if(ng_string(pid,a[1],name,sizeof(name))) return -1;
-            int root=ng_bridge_volume(job->mounts.bridge,name);
-            if(root<0 || !strcmp(name,"/")) {errno=EROFS;return -1;}
+            if(ng_image_resolve(mount_view->anchor-1,name,0,job->mounts.bridge)) return -1;
+            int root=ng_volume_at(job->mounts.bridge,pid,a[0],name);
+            if(root<0) {errno=EROFS;return -1;}
+            if(!strcmp(name,"/")) {
+                if(nr!=SYS_fchmodat || (a[2]&0700)!=0700) {errno=EPERM;return -1;}
+                return fchmod(root,a[2]&0777);
+            }
             int dir=ng_mount_child(root,pid,a[0],name);
             if(dir<0) return -1;
             if(!strcmp(name,".")) {errno=EINVAL;return ng_finish(dir,-1);}
+            struct stat entry;
+            if(nr==SYS_fchmodat && !ng_host_call(SYS_newfstatat,dir,name,&entry,AT_SYMLINK_NOFOLLOW,0) && S_ISSOCK(entry.st_mode))
+                return ng_finish(dir,ng_host_call(SYS_fchmodat,dir,name,a[2]&0777,0,0));
             int target=ng_host_call(SYS_openat,dir,name,O_RDONLY|O_NOFOLLOW|O_NONBLOCK|O_CLOEXEC,0,0);
             ng_finish(dir,target);
             if(target<0) return -1;
@@ -301,11 +352,26 @@ static long ng_static_request(int listener, struct seccomp_notif *q, unsigned *f
                     .flags=SECCOMP_ADDFD_FLAG_SEND};
                 return ng_finish(fd,ioctl(listener,SECCOMP_IOCTL_NOTIF_ADDFD,&add));
             }
+            if(!strncmp(requested,"/dev/fd/",8) && requested[8] &&
+               strlen(requested+8)<=9 && strspn(requested+8,"0123456789")==strlen(requested+8) &&
+               !(a[2]&~(unsigned long)(O_CLOEXEC|O_NONBLOCK|O_LARGEFILE))) {
+                char pipepath[64];struct stat st;
+                snprintf(pipepath,sizeof(pipepath),"/proc/%d/fd/%d",pid,atoi(requested+8));
+                if(ng_host_call(SYS_newfstatat,AT_FDCWD,pipepath,&st,0,0) || !S_ISFIFO(st.st_mode))
+                    {errno=EACCES;return -1;}
+                int fd=ng_store_open(AT_FDCWD,pipepath,O_RDONLY|O_NONBLOCK|O_CLOEXEC);
+                if(fd<0) return -1;
+                if(ng_host_call(SYS_fstat,fd,&st,0,0,0) || !S_ISFIFO(st.st_mode) ||
+                   fcntl(fd,F_SETFL,a[2]&O_NONBLOCK)<0) {errno=EACCES;return ng_finish(fd,-1);}
+                struct seccomp_notif_addfd add={.id=q->id,.srcfd=fd,.newfd_flags=a[2]&O_CLOEXEC,
+                    .flags=SECCOMP_ADDFD_FLAG_SEND};
+                return ng_finish(fd,ioctl(listener,SECCOMP_IOCTL_NOTIF_ADDFD,&add));
+            }
             /* A private, read-only job may discard output or read EOF.
              * Install a new descriptor to this one fixed device only. */
             if(!strcmp(requested,"/dev/null") &&
-               !(a[2]&~(unsigned long)(O_ACCMODE|O_CLOEXEC|O_NONBLOCK|O_NOCTTY|O_LARGEFILE|O_NOFOLLOW|O_APPEND))) {
-                int fd=ng_host_call(SYS_openat,AT_FDCWD,"/dev/null",a[2]|O_CLOEXEC|O_NOFOLLOW,0,0);
+               !(a[2]&~(unsigned long)(O_ACCMODE|O_CLOEXEC|O_NONBLOCK|O_NOCTTY|O_LARGEFILE|O_NOFOLLOW|O_APPEND|O_CREAT|O_TRUNC))) {
+                int fd=ng_host_call(SYS_openat,AT_FDCWD,"/dev/null",(a[2]&~(O_CREAT|O_TRUNC))|O_CLOEXEC|O_NOFOLLOW,0,0);
                 if(fd<0) return -1;
                 struct seccomp_notif_addfd add={.id=q->id,.srcfd=fd,.newfd_flags=a[2]&O_CLOEXEC,
                     .flags=SECCOMP_ADDFD_FLAG_SEND};
@@ -413,7 +479,13 @@ static long ng_static_request(int listener, struct seccomp_notif *q, unsigned *f
         char name[PATH_MAX]="";
         if(a[1] && ng_string(pid,a[1],name,sizeof(name))) return -1;
         if(!a[1] && (a[3] || (int)a[0]==AT_FDCWD)) {errno=EINVAL;return -1;}
-        int dir=ng_child_base(pid,a[0],name);
+        int dir;
+#ifndef NG_SCOPED_ABI
+        if(rooted && *name && (a[3]&AT_SYMLINK_NOFOLLOW))
+            dir=ng_mount_parent(mount_view->anchor-1,pid,a[0],name,1);
+        else
+#endif
+        dir=ng_child_base(pid,a[0],name);
         if(dir==-1) return -1;
         int r;
         if(*name) {
@@ -443,10 +515,24 @@ static long ng_static_request(int listener, struct seccomp_notif *q, unsigned *f
             char root[PATH_MAX];
             if(ng_mount_location(mount_view->anchor-1,root)) return -1;
             length=ng_host_call(SYS_readlinkat,AT_FDCWD,proc,cwd,sizeof(cwd)-1,0);
+            struct ng_bridge *b=mount_view->bridge;
+            if(b && length>0) for(unsigned i=0;i<b->nvol;i++) {
+                char base[PATH_MAX];
+                if(ng_mount_location(b->volumes[i].fd,base)) continue;
+                ssize_t prefix=strlen(base);
+                if(length<prefix || memcmp(cwd,base,prefix) || (length>prefix && cwd[prefix]!='/')) continue;
+                size_t dest=strlen(b->volumes[i].target);
+                if(dest+length-prefix>=sizeof(cwd)) {errno=ENAMETOOLONG;return -1;}
+                memmove(cwd+dest,cwd+prefix,length-prefix);
+                memcpy(cwd,b->volumes[i].target,dest);
+                length=dest+length-prefix;
+                goto cwd_ready;
+            }
             ssize_t n=strlen(root);
             if(length<n || memcmp(cwd,root,n) || (length>n && cwd[n]!='/')) {errno=ENOENT;return -1;}
             if(length==n) {cwd[0]='/';length=1;}
             else {length-=n;memmove(cwd,cwd+n,length);}
+        cwd_ready: ;
         }
 #endif
         if(length<0) return -1;
@@ -511,17 +597,93 @@ static long ng_static_request(int listener, struct seccomp_notif *q, unsigned *f
     int volume_fd=-1;
     if(nr!=SYS_fstat && ng_string(pid,a[1],path,sizeof(path))) return -1;
 #ifndef NG_SCOPED_ABI
-    if(job && job->image && !strcmp(path,job->image)) {
+    if(job && (int)a[0]>=0 && (nr==SYS_fstat ||
+       (nr==SYS_newfstatat && !*path && (a[3]&AT_EMPTY_PATH)) ||
+       (nr==SYS_statx && !*path && (a[2]&AT_EMPTY_PATH)))) {
+        char label[64];struct stat special;
+        snprintf(label,sizeof(label),"/proc/%d/fd/%d",pid,(int)a[0]);
+        if(!ng_host_call(SYS_newfstatat,AT_FDCWD,label,&special,0,0) &&
+           (S_ISFIFO(special.st_mode) || S_ISSOCK(special.st_mode) || S_ISCHR(special.st_mode))) {
+            if(nr==SYS_statx) {
+                struct statx sx={0};
+                if(ng_host_call(SYS_statx,AT_FDCWD,label,0,a[3],&sx)) return -1;
+                sx.stx_uid=job->euid;sx.stx_gid=job->egid;
+                if(ng_guest_copy(pid,&sx,a[4],sizeof(sx),1)!=sizeof(sx)) {errno=EFAULT;return -1;}
+            } else {
+                special.st_uid=job->euid;special.st_gid=job->egid;
+                if(ng_guest_copy(pid,&special,a[nr==SYS_fstat?1:2],sizeof(special),1)!=sizeof(special)) {errno=EFAULT;return -1;}
+            }
+            return 0;
+        }
+    }
+    if(job && job->image && !strncmp(job->image,job->job_root,strlen(job->job_root)) && !strcmp(path,job->image)) {
         size_t n=strlen(job->job_root);
         if(strncmp(path,job->job_root,n) || path[n]!='/') {errno=EACCES;return -1;}
         memmove(path,path+n,strlen(path+n)+1);
     }
     if(job) {
-        volume_fd=ng_bridge_volume(job->mounts.bridge,path);
+        volume_fd=ng_volume_at(job->mounts.bridge,pid,a[0],path);
+        if(volume_fd<0 && *path=='/') {
+            int follow=!(nr==SYS_openat && (a[2]&O_NOFOLLOW)) &&
+                !(nr==SYS_newfstatat && (a[3]&AT_SYMLINK_NOFOLLOW)) &&
+                !(nr==SYS_statx && (a[2]&AT_SYMLINK_NOFOLLOW));
+            if(ng_image_resolve(mount_view->anchor-1,path,follow,job->mounts.bridge)) return -1;
+            volume_fd=ng_volume_at(job->mounts.bridge,pid,a[0],path);
+        }
         if((nr==SYS_openat && (a[2]&(O_CREAT|O_TRUNC|O_ACCMODE|O_APPEND))) ||
            nr==SYS_renameat || nr==SYS_renameat2 || nr==SYS_unlinkat || nr==SYS_mkdirat) {
             if(volume_fd<0 || !strcmp(path,"/")) {errno=EROFS;return -1;}
         }
+    }
+    /* Go's archive extractor pins /proc/self/fd before chroot for the
+     * fchmodat2 fallback. Only accept that exact directory and an inode
+     * proven to belong to this extraction root. */
+    if(rooted && !job && nr==SYS_fchmodat && (int)a[0]>=0 && *path &&
+       strspn(path,"0123456789")==strlen(path) && strlen(path)<=9) {
+        int dir=ng_child_fd(pid,a[0],1);
+        if(dir<0) return -1;
+        /* A helper inherits the descriptor from dockerd, so its own Tgid
+         * can differ. The descriptor number belongs to the caller's table. */
+        char label[PATH_MAX];
+        int proc=!ng_mount_location(dir,label) && !strncmp(label,"/proc/",6) &&
+            strspn(label+6,"0123456789")>0 &&
+            !strcmp(label+6+strspn(label+6,"0123456789"),"/fd");
+        if(proc) {
+            char pinned[80];
+            snprintf(pinned,sizeof(pinned),"/proc/%d/fd/%d",pid,atoi(path));
+            int target=ng_store_open(AT_FDCWD,pinned,O_PATH|O_CLOEXEC);
+            ng_finish(dir,target);
+            if(target<0) return -1;
+            char root[PATH_MAX],actual[PATH_MAX];
+            struct stat st;
+            if(ng_mount_location(mount_view->anchor-1,root) || ng_mount_location(target,actual) ||
+               strncmp(actual,root,strlen(root)) || actual[strlen(root)]!='/' ||
+               ng_host_call(SYS_fstat,target,&st,0,0,0)) {
+                errno=EXDEV;return ng_finish(target,-1);
+            }
+            if(S_ISLNK(st.st_mode)) {
+                char *leaf=actual+strlen(root),guest[32];
+                int parent=ng_mount_parent(mount_view->anchor-1,pid,AT_FDCWD,leaf,1);
+                ng_finish(target,parent);
+                if(parent<0) return -1;
+                struct stat now;
+                if(ng_host_call(SYS_newfstatat,parent,leaf,&now,AT_SYMLINK_NOFOLLOW,0) ||
+                   st.st_dev!=now.st_dev || st.st_ino!=now.st_ino || !ng_reference(parent,leaf,guest)) {
+                    errno=ELOOP;return ng_finish(parent,-1);
+                }
+                return ng_finish(parent,ng_guest_mode(guest,a[2]));
+            }
+            if(!S_ISREG(st.st_mode) && !S_ISDIR(st.st_mode)) {errno=EPERM;return ng_finish(target,-1);}
+            int live=ng_child_fd(pid,atoi(path),0);
+            ng_finish(target,live);
+            if(live<0) return -1;
+            struct stat now;
+            if(ng_host_call(SYS_fstat,live,&now,0,0,0) || now.st_dev!=st.st_dev || now.st_ino!=st.st_ino) {
+                errno=ESTALE;return ng_finish(live,-1);
+            }
+            return ng_finish(live,fchmod(live,a[2]));
+        }
+        close(dir);
     }
     const char *image=rooted?NULL:ng_go_exe_of(pid,path);
     if(image && nr==SYS_readlinkat) {
@@ -587,7 +749,23 @@ static long ng_static_request(int listener, struct seccomp_notif *q, unsigned *f
         if(fs<0) return -1;
         base=ng_mount_child(fs,pid,a[0],path);
         ng_finish(fs,base);
+    } else if(rooted && *path && ((nr==SYS_fchownat && (a[4]&AT_SYMLINK_NOFOLLOW)) ||
+              (nr==SYS_newfstatat && (a[3]&AT_SYMLINK_NOFOLLOW)) ||
+              (nr==SYS_statx && (a[2]&AT_SYMLINK_NOFOLLOW)) || nr==SYS_unlinkat)) {
+        base=ng_mount_parent(volume_fd>=0?volume_fd:mount_view->anchor-1,pid,a[0],path,1);
     } else if(volume_fd>=0) base=ng_mount_child(volume_fd,pid,a[0],path);
+    else if(job && *path && (nr==SYS_openat || nr==SYS_newfstatat || nr==SYS_statx || nr==SYS_faccessat || nr==SYS_faccessat2)) {
+        base=ng_mount_parent(mount_view->anchor-1,pid,a[0],path,1);
+        if(base<0) return -1;
+        struct stat raw;
+        if(!ng_host_call(SYS_newfstatat,base,path,&raw,AT_SYMLINK_NOFOLLOW,0) && S_ISLNK(raw.st_mode)) {
+            char guest[32];
+            if(!ng_reference(base,path,guest)) {errno=ELOOP;return ng_finish(base,-1);}
+            close(base);
+            base=AT_FDCWD;
+            strcpy(path,guest);
+        }
+    }
     else
 #endif
     base=ng_child_base(pid,a[0],path);
@@ -658,12 +836,18 @@ static long ng_static_request(int listener, struct seccomp_notif *q, unsigned *f
         struct stat st;
         int direct=nr==SYS_fstat || (!*path && (a[3]&AT_EMPTY_PATH));
         r=direct?fstat(base,&st):fstatat(base,path,&st,a[3]);
+#ifndef NG_SCOPED_ABI
+        if(!r && volume_fd>=0 && job) {st.st_uid=job->euid;st.st_gid=job->egid;}
+#endif
         if(!r && ng_guest_copy(pid,&st,a[nr==SYS_fstat?1:2],sizeof(st),1)!=sizeof(st)) { errno=EFAULT; r=-1; }
         break;
     }
     case SYS_statx: {
         struct statx st={0};
         r=statx(base,path,a[2],a[3],&st);
+#ifndef NG_SCOPED_ABI
+        if(!r && volume_fd>=0 && job) {st.stx_uid=job->euid;st.stx_gid=job->egid;}
+#endif
         if(!r && ng_guest_copy(pid,&st,a[4],sizeof(st),1)!=sizeof(st)) { errno=EFAULT; r=-1; }
         break;
     }
@@ -674,7 +858,7 @@ static long ng_static_request(int listener, struct seccomp_notif *q, unsigned *f
         int other;
 #ifndef NG_SCOPED_ABI
         if(volume_fd>=0) {
-            if(ng_bridge_volume(job->mounts.bridge,dst)!=volume_fd || !strcmp(dst,"/")) {errno=EXDEV;break;}
+            if(ng_volume_at(job->mounts.bridge,pid,a[2],dst)!=volume_fd || !strcmp(dst,"/")) {errno=EXDEV;break;}
             other=ng_mount_child(volume_fd,pid,a[2],dst);
         } else
 #endif
@@ -759,6 +943,9 @@ static void ng_static_serve(int listener,pid_t child,const char *executable,int 
         ng_status_origin=q.pid;
         long result=ng_static_request(listener,&q,&reply.flags,executable);
         ng_status_origin=0;
+        #ifndef NG_SCOPED_ABI
+        if(result>=0 && q.data.nr==SYS_prctl && q.data.args[0]==NG_JOB_SHM && q.data.args[1]==1) continue;
+#endif
         if(result>=0 && (q.data.nr==SYS_openat || q.data.nr==SYS_socket) && !reply.flags) continue;
         if(result<0) reply.error=-errno;
         else reply.val=result;

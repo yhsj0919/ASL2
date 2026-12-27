@@ -130,6 +130,122 @@ func write(path string, b []byte) error {
 	}
 	return err
 }
+
+// Resolve image symlinks relative to the image, including absolute targets.
+// The container root is private and read-only before starting the first task.
+func imagePath(root, path string) (string, error) {
+	if !filepath.IsAbs(path) {
+		return "", syscall.EINVAL
+	}
+	rest := strings.Split(path, "/")
+	base := "/"
+	links := 0
+	for len(rest) > 0 {
+		part := rest[0]
+		rest = rest[1:]
+		if part == "" || part == "." {
+			continue
+		}
+		if part == ".." {
+			base = filepath.Dir(base)
+			continue
+		}
+		next := filepath.Join(base, part)
+		file := filepath.Join(root, next)
+		st, err := os.Lstat(file)
+		if err != nil {
+			return "", err
+		}
+		if st.Mode()&os.ModeSymlink != 0 {
+			links++
+			if links > 40 {
+				return "", syscall.ELOOP
+			}
+			target, err := os.Readlink(file)
+			if err != nil {
+				return "", err
+			}
+			if filepath.IsAbs(target) {
+				base = "/"
+			}
+			rest = append(strings.Split(target, "/"), rest...)
+			continue
+		}
+		if len(rest) > 0 && !st.IsDir() {
+			return "", syscall.ENOTDIR
+		}
+		base = next
+	}
+	return base, nil
+}
+
+func imageCommand(root string, env, args []string) ([]string, error) {
+	path := "/usr/local/bin:/usr/bin:/bin"
+	for _, v := range env {
+		if strings.HasPrefix(v, "PATH=") {
+			path = v[5:]
+		}
+	}
+	for depth := 0; depth < 5; depth++ {
+		name := args[0]
+		var choices []string
+		if strings.Contains(name, "/") {
+			choices = []string{filepath.Join("/", name)}
+		} else {
+			for _, dir := range filepath.SplitList(path) {
+				if filepath.IsAbs(dir) {
+					choices = append(choices, filepath.Join(dir, name))
+				}
+			}
+		}
+		var file string
+		for _, candidate := range choices {
+			resolved, err := imagePath(root, candidate)
+			if err != nil {
+				continue
+			}
+			st, err := os.Lstat(filepath.Join(root, resolved))
+			if err == nil && st.Mode().IsRegular() && st.Mode().Perm()&1 != 0 && st.Mode()&(os.ModeSetuid|os.ModeSetgid) == 0 {
+				file = resolved
+				break
+			}
+		}
+		if file == "" {
+			return nil, fmt.Errorf("executable %q not found in image", name)
+		}
+		f, err := os.Open(filepath.Join(root, file))
+		if err != nil {
+			return nil, err
+		}
+		var buf [256]byte
+		n, err := f.Read(buf[:])
+		f.Close()
+		if err != nil {
+			return nil, err
+		}
+		args[0] = file
+		if !strings.HasPrefix(string(buf[:n]), "#!") {
+			return args, nil
+		}
+		line, _, ok := strings.Cut(string(buf[2:n]), "\n")
+		if !ok {
+			return nil, syscall.ENOEXEC
+		}
+		fields := strings.Fields(line)
+		if len(fields) == 0 || !filepath.IsAbs(fields[0]) {
+			return nil, syscall.ENOEXEC
+		}
+		if fields[0] == "/usr/bin/env" && len(fields) == 2 && !strings.HasPrefix(fields[1], "-") {
+			fields = fields[1:]
+		}
+		if len(fields) > 2 {
+			fields = []string{fields[0], strings.TrimSpace(strings.TrimPrefix(strings.TrimSpace(line), fields[0]))}
+		}
+		args = append(fields, args...)
+	}
+	return nil, syscall.ELOOP
+}
+
 func (o options) inspect() (*job, error) {
 	var s config
 	if err := load(filepath.Join(o.bundle, "config.json"), &s); err != nil {
@@ -156,6 +272,11 @@ func (o options) inspect() (*job, error) {
 			return nil, errors.New("joining an existing namespace is unsupported")
 		}
 	}
+	resolvedArgs, resolveErr := imageCommand(root, p.Env, p.Args)
+	if resolveErr != nil {
+		return nil, resolveErr
+	}
+	p.Args = resolvedArgs
 	if !filepath.IsAbs(p.Args[0]) || filepath.Clean(p.Args[0]) != p.Args[0] {
 		return nil, errors.New("absolute executable path required")
 	}
@@ -193,7 +314,11 @@ func (o options) inspect() (*job, error) {
 		if err != nil || string(raw) != glibc+"\x00" {
 			return nil, errors.New("unsupported ARM64 image interpreter")
 		}
-		loader := filepath.Join(root, glibc)
+		link, err := imagePath(root, glibc)
+		if err != nil {
+			return nil, err
+		}
+		loader := filepath.Join(root, link)
 		if d, err := os.Lstat(filepath.Dir(loader)); err != nil || !d.IsDir() {
 			return nil, errors.New("missing image interpreter directory or unsupported link")
 		}
@@ -214,7 +339,7 @@ func (o options) inspect() (*job, error) {
 				return nil, errors.New("nested image interpreter")
 			}
 		}
-		p.Args = append([]string{glibc, "--inhibit-cache", "--argv0", p.Args[0]}, p.Args...)
+		p.Args = append([]string{link, "--inhibit-cache", "--argv0", p.Args[0]}, p.Args...)
 		name = loader
 		dynamic = true
 		break
@@ -388,7 +513,7 @@ func (o options) create() error {
 }
 
 // profile adds a real, inherited kernel filter on the exec thread. There
-// are no mount, namespace, fork, ptrace or signal-send calls.
+// are no mount, namespace or ptrace calls. NG mediates process signals.
 // The caller has only the shim's stdin, stdout and stderr after exec.
 func profile(port uint16, volume bool, network uint64) error {
 	runtime.LockOSThread()
@@ -457,14 +582,15 @@ func profile(port uint16, volume bool, network uint64) error {
 			syscall.SockFilter{Code: equal, K: syscall.AF_UNIX, Jt: 1},
 			syscall.SockFilter{Code: ret, K: deny},
 			syscall.SockFilter{Code: ret, K: permit},
-			syscall.SockFilter{Code: equal, K: syscall.SYS_SOCKET, Jf: 4},
+			syscall.SockFilter{Code: equal, K: syscall.SYS_SOCKET, Jf: 5},
 			syscall.SockFilter{Code: load, K: 16},
+			syscall.SockFilter{Code: equal, K: syscall.AF_UNIX, Jt: 2},
 			syscall.SockFilter{Code: equal, K: syscall.AF_INET, Jt: 1},
 			syscall.SockFilter{Code: ret, K: deny},
 			syscall.SockFilter{Code: ret, K: permit})
 	}
 	if volume {
-		for _, nr := range []uint32{syscall.SYS_FCHMODAT, syscall.SYS_UTIMENSAT, syscall.SYS_PWRITE64, syscall.SYS_FTRUNCATE, syscall.SYS_UNLINKAT, syscall.SYS_MKDIRAT, syscall.SYS_RENAMEAT, 276, syscall.SYS_FSYNC, syscall.SYS_FDATASYNC} {
+		for _, nr := range []uint32{syscall.SYS_FCHMODAT, syscall.SYS_UTIMENSAT, syscall.SYS_PWRITE64, syscall.SYS_FTRUNCATE, syscall.SYS_UNLINKAT, syscall.SYS_MKDIRAT, syscall.SYS_RENAMEAT, 276, syscall.SYS_FSYNC, syscall.SYS_FDATASYNC, syscall.SYS_SYNC_FILE_RANGE, syscall.SYS_MSYNC} {
 			filters = append(filters, syscall.SockFilter{Code: equal, K: nr, Jf: 1}, syscall.SockFilter{Code: ret, K: permit})
 		}
 	}
@@ -482,18 +608,46 @@ func profile(port uint16, volume bool, network uint64) error {
 	// skip the entire block without disturbing the accumulator.
 	const prSVEGetVL = 51 // Linux arm64 PR_SVE_GET_VL
 	filters = append(filters,
-		syscall.SockFilter{Code: equal, K: syscall.SYS_PRCTL, Jf: 6},
+		syscall.SockFilter{Code: equal, K: syscall.SYS_PRCTL, Jf: 8},
 		syscall.SockFilter{Code: load, K: 20},
-		syscall.SockFilter{Code: equal, K: 0, Jf: 2},
+		syscall.SockFilter{Code: equal, K: 0, Jf: 4},
 		syscall.SockFilter{Code: load, K: 16},
+		syscall.SockFilter{Code: equal, K: syscall.PR_SET_PDEATHSIG, Jt: 3},
+		syscall.SockFilter{Code: equal, K: 0x4e475348, Jt: 2}, // NG_JOB_SHM
 		syscall.SockFilter{Code: equal, K: prSVEGetVL, Jt: 1},
 		syscall.SockFilter{Code: ret, K: deny},
 		syscall.SockFilter{Code: ret, K: permit},
 	)
+	if port == 0 && volume && network&(1<<34) != 0 {
+		// Operations for supervised server jobs only. A missing tracer makes
+		// SECCOMP_RET_TRACE fail closed. No CLONE_PARENT or CLONE_UNTRACED.
+		for _, nr := range []uint32{syscall.SYS_SIGNALFD4, syscall.SYS_WAIT4, syscall.SYS_WAITID, syscall.SYS_GETPGID, syscall.SYS_GETSID, syscall.SYS_SETSID, syscall.SYS_UMASK, syscall.SYS_SETITIMER, syscall.SYS_RT_SIGSUSPEND, syscall.SYS_RT_SIGTIMEDWAIT, syscall.SYS_RT_SIGPENDING, syscall.SYS_CHDIR, syscall.SYS_DUP, syscall.SYS_DUP3, syscall.SYS_PREADV, syscall.SYS_PWRITEV, syscall.SYS_FLOCK} {
+			filters = append(filters, syscall.SockFilter{Code: equal, K: nr, Jf: 1}, syscall.SockFilter{Code: ret, K: permit})
+		}
+		// Connected write only. No destination pointer can escape the route check.
+		filters = append(filters,
+			syscall.SockFilter{Code: equal, K: syscall.SYS_SENDTO, Jf: 5},
+			syscall.SockFilter{Code: load, K: 48}, syscall.SockFilter{Code: equal, K: 0, Jf: 3},
+			syscall.SockFilter{Code: load, K: 52}, syscall.SockFilter{Code: equal, K: 0, Jf: 1},
+			syscall.SockFilter{Code: ret, K: permit}, syscall.SockFilter{Code: load, K: 0})
+		const fork = uint32(syscall.SIGCHLD)
+		filters = append(filters,
+			syscall.SockFilter{Code: equal, K: syscall.SYS_KILL, Jf: 1},
+			syscall.SockFilter{Code: ret, K: 0x7ff00000},
+			syscall.SockFilter{Code: equal, K: syscall.SYS_CLONE, Jf: 7},
+			syscall.SockFilter{Code: load, K: 20},
+			syscall.SockFilter{Code: equal, K: 0, Jf: 5},
+			syscall.SockFilter{Code: load, K: 16},
+			syscall.SockFilter{Code: equal, K: fork | syscall.CLONE_VM | syscall.CLONE_VFORK, Jt: 2},
+			syscall.SockFilter{Code: equal, K: fork, Jt: 1},
+			syscall.SockFilter{Code: equal, K: fork | syscall.CLONE_CHILD_SETTID | syscall.CLONE_CHILD_CLEARTID, Jf: 1},
+			syscall.SockFilter{Code: ret, K: permit},
+			syscall.SockFilter{Code: load, K: 0})
+	}
 	if port == 0 {
 		// Allow a thread that shares the process address space, descriptors,
 		// filesystem state, signal table and semaphore state. Check both words
-		// of args[0]. Never accept process creation or namespace flags.
+		// of args[0]. Reject all other clone combinations.
 		const threads = syscall.CLONE_VM | syscall.CLONE_FS | syscall.CLONE_FILES |
 			syscall.CLONE_SIGHAND | syscall.CLONE_SYSVSEM | syscall.CLONE_THREAD
 		filters = append(filters,

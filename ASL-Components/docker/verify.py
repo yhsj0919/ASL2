@@ -110,6 +110,25 @@ def verify_web(folder, distro, local_only):
         print(distro, "outbound HTTP OK")
 
 
+def verify_native(folder, distro):
+    raw = (folder / f"native-{distro}.log").read_bytes()
+    text = raw.decode("utf-16" if raw.startswith(b"\xff\xfe") else "utf-8-sig")
+    require("TRIAL_ERROR" not in text and f"END {distro} native-pg code=0" in text, distro + " final state")
+    for key in ("web", "db"):
+        ids = re.findall(rf"NGDockerQA: ps -q {key} ([0-9a-f]{{64}})\b", text)
+        require(len(set(ids)) == 2, distro + " " + key + " replacement")
+    pos = 0
+    for marker in ("WEB_OUTBOUND HTTP/1.1 200", "BRIDGE_PORTS_OK",
+                   "Three concurrent PostgreSQL backends", "kill -s SIGKILL db",
+                   "automatic recovery in progress", "BRIDGE_RECREATE_OK"):
+        pos = text.find(marker, pos)
+        require(pos >= 0, distro + " " + marker)
+    require("PGlite" not in text and re.search(r"web-1\s+\| PostgreSQL 16\.", text), distro + " PostgreSQL 16")
+    events = re.findall(r"BRIDGE_VOLUMES (asl-[0-9a-f]{16}) ([05])\b", text)
+    require(len(events) == 3 and events == [(events[0][0], n) for n in "550"], distro + " volumes")
+    print(distro, "native PostgreSQL, concurrent JDBC, SIGKILL, WAL recovery and cleanup OK")
+
+
 def verify_pg(folder, distro):
     raw = (folder / f"pg-{distro}.log").read_bytes()
     text = raw.decode("utf-16" if raw.startswith(b"\xff\xfe") else "utf-8-sig")
@@ -154,7 +173,9 @@ if __name__ == "__main__":
     cli.add_argument("--distro", choices=["ubuntu", "debian", "fedora"])
     args = cli.parse_args()
     for distro in ([args.distro] if args.distro else ["ubuntu", "debian", "fedora"]):
-        if args.tag == "pg":
+        if args.tag == "native":
+            verify_native(args.logs, distro)
+        elif args.tag == "pg":
             verify_pg(args.logs, distro)
         elif args.tag == "bridge":
             verify_bridge(args.logs, distro)

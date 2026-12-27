@@ -1,0 +1,47 @@
+x-common: &common
+  image: localhost/asl-ng-jdbc:1
+  pull_policy: never
+  runtime: ng
+  ipc: none
+  read_only: true
+  user: "1000:1000"
+  cap_drop: [ALL]
+  security_opt: ["no-new-privileges:true"]
+services:
+  db:
+    <<: *common
+    image: postgres:16-bookworm
+    user: "999:999"
+    environment:
+      POSTGRES_PASSWORD: "${NG_TEST_PASSWORD:?required}"
+    expose: ["5432"]
+    networks: [backend]
+    volumes:
+      - { type: volume, source: sock, target: /run/postgresql, volume: { nocopy: true } }
+      - { type: volume, source: temp, target: /tmp, volume: { nocopy: true } }
+      - { type: volume, source: sql, target: /var/lib/postgresql/data, volume: { nocopy: true } }
+  web:
+    <<: *common
+    depends_on: [db]
+    networks: [backend]
+    ports:
+      - "127.0.0.1:18763:18080"
+      - { target: 18081, published: "18764", host_ip: "127.0.0.1", protocol: tcp }
+    annotations:
+      dev.asl.ng.outbound: ipv4
+    environment:
+      PGPASSWORD: "${NG_TEST_PASSWORD:?required}"
+      PG_JDBC: "1"
+      QA_SECOND_PORT: "1"
+    volumes:
+      - { type: volume, source: records, target: /data, volume: { nocopy: true } }
+      - audit:/audit
+networks:
+  backend:
+    driver: bridge
+volumes:
+  temp: {}
+  sock: {}
+  sql: {}
+  records: {}
+  audit: {}

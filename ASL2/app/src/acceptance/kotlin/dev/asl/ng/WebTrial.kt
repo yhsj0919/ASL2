@@ -22,9 +22,10 @@ internal object WebTrial {
         }
     }
 
-    fun run(space: LinuxSpace, template: String, name: String? = null, isolated: Boolean = false, terminal: Boolean = false, postgres: Boolean = false) = ServerSocket(0, 1, InetAddress.getByName("127.0.0.1")).use { server ->
+    fun run(space: LinuxSpace, template: String, name: String? = null, isolated: Boolean = false, terminal: Boolean = false, postgres: Boolean = false, nativePg: Boolean = false) = ServerSocket(0, 1, InetAddress.getByName("127.0.0.1")).use { server ->
         val yaml = template.replace("QA_CALLBACK_PORT: \"0\"", "QA_CALLBACK_PORT: \"${server.localPort}\"")
         val project = name ?: "qa" + UUID.randomUUID().toString().replace("-", "")
+        val password = UUID.randomUUID().toString()
         fun compose(action: String): String {
             val script = if (terminal) """
                 set -eu
@@ -44,7 +45,7 @@ internal object WebTrial {
                 timeout 60 docker -H unix:///run/docker.sock compose -p $project -f - $action <<'END'
             """.trimIndent() + "\n" + yaml.trimEnd() + "\nEND\n"
             val argv = listOf("/usr/bin/bash", "-c", script)
-            space.startCommand(argv, mapOf("LC_ALL" to "C")).use {
+            space.startCommand(argv, mapOf("LC_ALL" to "C", "NG_TEST_PASSWORD" to password)).use {
                 it.input().close()
                 val output = it.output().bufferedReader().readText()
                 Log.i("NGDockerQA", "$action ${output.takeLast(1800)}")
@@ -60,7 +61,7 @@ internal object WebTrial {
                 it.input().close()
                 val names = it.output().bufferedReader().readLines().filter { row -> row.isNotBlank() }.toSet()
                 check(it.await().succeeded()) { "volume ls failed $names" }
-                val expectedNames = if (expected) setOf("${project}_sql","${project}_records","${project}_audit") else emptySet()
+                val expectedNames = if (expected && nativePg) setOf("sql","records","audit","temp","sock").map { "${project}_$it" }.toSet() else if (expected) setOf("${project}_sql","${project}_records","${project}_audit") else emptySet()
                 check(names == expectedNames) { "unexpected volumes $names" }
                 Log.i("NGDockerQA","BRIDGE_VOLUMES $project ${names.size}")
             }
@@ -69,11 +70,15 @@ internal object WebTrial {
             compose("up -d --pull never --no-build")
             val id = compose("ps -q web")
             check(id.matches(Regex("[0-9a-f]{12,64}")))
+            val readyDeadline = System.nanoTime() + 55_000_000_000L
             repeat(120) {
                 try {
                     val health = request("health")
-                    if (postgres && !compose("logs --tail 10 db").contains("Ready for JDBC")) {
-                        check(it < 8) { "PostgreSQL startup failed" }
+                    val log = if (postgres) compose("logs --tail 18 db") else ""
+                    val ready = if (nativePg) log.substringAfterLast("listening on IPv4 address", "")
+                        .contains("ready to accept connections") else log.contains("Ready for JDBC")
+                    if (postgres && !ready) {
+                        check(System.nanoTime() < readyDeadline && compose("ps -q db").isNotBlank()) { "PostgreSQL startup failed" }
                         Thread.sleep(1000)
                     } else return id to health
                 }
@@ -111,12 +116,19 @@ internal object WebTrial {
                 } else {
                     try { check(request("database", value) == value) }
                     finally { if (postgres) compose("logs --tail 22 web") }
-                    if (postgres) check(compose("logs --tail 8 db").contains("New cluster"))
+                    if (postgres && !nativePg) check(compose("logs --tail 8 db").contains("New cluster"))
                     else compose("logs --tail 8 db")
+                    if (nativePg) {
+                        check(compose("logs --tail 30 web").contains("Three concurrent PostgreSQL backends"))
+                        compose("kill -s SIGKILL db")
+                        check(compose("ps -q db").isEmpty())
+                        check(request("health") == first.second)
+                    }
                     compose("down --timeout 3")
                     checkVolumes(true)
                     val after = start()
-                    if (postgres) check(compose("logs --tail 8 db").contains("Existing cluster"))
+                    if (nativePg) check(compose("logs --tail 40 db").contains("automatic recovery in progress"))
+                    else if (postgres) check(compose("logs --tail 8 db").contains("Existing cluster"))
                     check(first.first != after.first && first.second != after.second && dbId() != before)
                     check(request("database") == "$value|web-$value|audit-$value")
                     Log.i("NGDockerQA","BRIDGE_RECREATE_OK")

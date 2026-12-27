@@ -21,11 +21,29 @@ public final class VolumeWeb {
         }
     }
 
+    private static java.sql.Connection pg() throws java.sql.SQLException {
+        return java.sql.DriverManager.getConnection(
+            "jdbc:postgresql://db:5432/postgres?sslmode=disable&connectTimeout=4&socketTimeout=10",
+            "postgres", System.getenv().getOrDefault("PGPASSWORD", ""));
+    }
+
+    private static int backend(java.sql.Connection conn) throws java.sql.SQLException {
+        try (var query = conn.createStatement(); var rows = query.executeQuery("SELECT pg_backend_pid()")) {
+            rows.next();
+            return rows.getInt(1);
+        }
+    }
+
     private static String db(String value) throws IOException {
         if (System.getenv("PG_JDBC") != null) {
-            try (var conn = java.sql.DriverManager.getConnection(
-                    "jdbc:postgresql://db:5432/postgres?sslmode=disable&connectTimeout=4&socketTimeout=10", "postgres", "");
-                 var stmt = conn.createStatement()) {
+            try (var conn = pg(); var stmt = conn.createStatement()) {
+                if (System.getenv("PGPASSWORD") != null) {
+                    try (var second = pg(); var third = pg()) {
+                        if (java.util.Set.of(backend(conn), backend(second), backend(third)).size() != 3)
+                            throw new IOException("backend count");
+                        System.out.println("Three concurrent PostgreSQL backends");
+                    }
+                }
                 System.out.println("PostgreSQL " + conn.getMetaData().getDatabaseProductVersion());
                 if (value != null) {
                     stmt.execute("CREATE TABLE trial (id uuid primary key)");

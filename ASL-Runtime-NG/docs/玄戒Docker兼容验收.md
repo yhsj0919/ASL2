@@ -1,5 +1,32 @@
 # 玄戒本机 Docker 兼容验收
 
+## 原版 PostgreSQL 多进程服务
+
+2026-12-27 玄戒独立包按下表顺序执行。每轮均验证 db:5432、两个回环端口、三个不同的数据库后端 PID、强杀数据库后重建及已提交数据读回。五个卷在重建时保留，最后通过 down -v 清理。
+
+| 测试空间 | 设备结束时间 | 项目标识 | 日志复核 |
+| --- | --- | --- | --- |
+| Ubuntu 26.04 | 10:10:22 | asl-fd5c1106233c40fa | 通过 |
+| Debian 13 | 10:13:23 | asl-c058535b464344d4 | 通过 |
+| Fedora 43 | 10:16:14 | asl-b36a63eb81bd41cf | 通过 |
+
+本次覆盖数据库进程异常退出，未模拟设备断电。IPC_STAT 的附加计数、时间字段仍未完整实现。
+
+2026-12-27，玄戒 M367FC，独立包 dev.asl.ng.acceptance。使用 [native-pg.yaml](../../ASL-Components/docker/qa-assets/container/native-pg.yaml) 和 [镜像归档脚本](../../ASL-Components/docker/postgres-image.py)。官方 postgres:16-bookworm 的 ARM64 清单为 `sha256:5ed4c76b6cf3d3e56b8f2472a25d1313f73cf4465ec22ddb0cc1033264cadacd`。镜像内 PostgreSQL 为 16.16，原始入口、启动命令和各层未改。没有指定共享内存类型，没有禁用 fsync。Web 镜像使用 OpenJDK 21 和 JDBC 42.7.7，不含 Node 或 PGlite。旧的 PGlite 用例仍可单独运行。
+
+### 兼容处理
+
+1. NG 处理 Docker 解包中的符号链接自身操作、O_PATH、预打开的 proc FD 目录、托管 inode 和权限变更。镜像根内解析相对和绝对链接，跨入卷时切换到对应的固定目录。支持从卷内 cwd 和目录 FD 读写。
+2. NG 的 OCI 运行时按镜像 PATH 找入口，解析脚本和 ARM64 ELF。监督器接管后续 exec 的路径和解释器交接。官方入口实际经过 bash、initdb、pg_ctl、Perl 包装的 psql 和 postgres。
+3. NG 允许受管服务使用指定 fork 和 vfork 标志、等待子进程、signalfd 和父进程退出通知。kill 目标按同一作业和用户核对，主进程结束时清理同一进程树。支持卷内 Unix 套接字和连接后的无目标地址发送。数据恢复使用内核 sync_file_range 和 msync。
+4. NG 的 glibc 适配库将 shmget、shmat、shmdt 和部分 shmctl 交给监督器。每个作业独立保存共享段键和 memfd，内核 MAP_SHARED 提供共享映射，移除键后已有映射仍可用。上限为每作业 16 个已登记段、累计 256 MiB，每进程 64 个显式附加。IPC_STAT 提供段大小和客体属主，附加计数、时间和其他字段未完整实现。暂不宣称通用 SysV IPC 或静态程序支持。
+
+### 验收判据
+
+在空间内用 bash 直接运行 Compose。Android 访问 127.0.0.1 的 18763 和 18764，服务端口分别为 18080 和 18081。Java 通过 db:5432 同时持有三条 JDBC 连接，查询三个不同的 pg_backend_pid()，提交随机 UUID。只对 db 执行 SIGKILL，再访问原 Web 实例。down 不删卷，重建两容器，核对两个容器 ID 都变化、PostgreSQL 日志出现自动恢复、SQL 和业务及审计文件读回同一个 UUID。最后 down -v 并核对项目卷数量从 5 到 5 再到 0。使用 `python ASL-Components/docker/verify.py 日志目录 native` 复核。
+
+仅验收可信服务在非 root 用户、只读根、固定 TCP 端口、五个命名卷下运行。没有验证宿主断电、任意 OCI 镜像、跨主机网络或内核级容器安全隔离。下文历史用例的限制按各自测试版本理解。
+
 
 ## 终端原始 Compose 文件与 PostgreSQL
 

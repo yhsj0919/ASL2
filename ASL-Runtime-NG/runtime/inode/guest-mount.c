@@ -9,6 +9,9 @@
  * handles creation, inheritance and exit on its single wait loop. */
 struct ng_bridge {
     unsigned refs, nvol, nbind, npeers;
+    pid_t leader;
+    unsigned shm_seq;
+    struct { int key, id, fd; size_t size; } shm[16];
     struct { int fd; char target[128]; } volumes[16];
     struct { unsigned ip; unsigned short guest,host; } binds[16];
     struct { unsigned ip,dest; unsigned short guest,host; } peers[64];
@@ -41,6 +44,7 @@ static void ng_mount_release(struct ng_guest_mount *view) {
     struct ng_bridge *b=view->bridge;
     if(b && !--b->refs) {
         for(unsigned i=0;i<b->nvol;i++) close(b->volumes[i].fd);
+        for(unsigned i=0;i<16;i++) if(b->shm[i].id) close(b->shm[i].fd);
         free(b);
     }
     if(view->root_bind) close(view->root_bind-1);
@@ -144,7 +148,87 @@ static int ng_mount_location(int fd,char out[PATH_MAX]) {
     if(out[0]!='/') {errno=ENOTDIR;return -1;}
     return 0;
 }
-static int ng_mount_child(int root,pid_t tid,int dir,char *path) {
+/* Relative lookups must stay on the volume that contains cwd/dirfd.
+ * ng_mount_parent revalidates the live descriptor before the operation. */
+static int ng_volume_at(struct ng_bridge *b,pid_t tid,int dir,char *path) {
+    if(!b || !b->nvol || !*path) return -1;
+    if(*path=='/') return ng_bridge_volume(b,path);
+    int fd=ng_child_fd(tid,dir,1);
+    if(fd<0) return -1;
+    char here[PATH_MAX],base[PATH_MAX];
+    int ok=!ng_mount_location(fd,here);
+    close(fd);
+    if(ok) for(unsigned i=0;i<b->nvol;i++) {
+        if(ng_mount_location(b->volumes[i].fd,base)) continue;
+        size_t n=strlen(base);
+        if(!strncmp(here,base,n) && (!here[n] || here[n]=='/')) return b->volumes[i].fd;
+    }
+    return -1;
+}
+/* Walk read-only image links with guest-root semantics. Never pass an
+ * absolute link target to the Android path walker. Re-open each directory
+ * with O_NOFOLLOW. The final component is still checked by ng_mount_parent. */
+static int ng_image_resolve(int root,char *path,int follow,struct ng_bridge *b) {
+    if(*path!='/') return 0;
+    char rest[PATH_MAX],prefix[PATH_MAX]="/",link[PATH_MAX],next[PATH_MAX];
+    strcpy(rest,path);
+    unsigned links=0;
+    for(;;) {
+        char *part=rest+strspn(rest,"/");
+        if(!*part) break;
+        char *tail=part+strcspn(part,"/");
+        int more=*tail!=0;
+        if(more) *tail++=0;
+        if(strlen(part)>NAME_MAX) {errno=ENAMETOOLONG;return -1;}
+        if(!strcmp(part,"..")) {
+            char *prev=strrchr(prefix,'/');
+            if(prev==prefix) prefix[1]=0;else *prev=0;
+        } else if(strcmp(part,".")) {
+            if(follow || more) {
+                int dir=ng_dir_beneath(root,prefix);
+                if(dir<0) return -1;
+                ssize_t n=ng_host_call(SYS_readlinkat,dir,part,link,sizeof(link)-1,0);
+                int saved=errno;
+                close(dir);
+                if(n>=0) {
+                    if(++links>40) {errno=ELOOP;return -1;}
+                    if(n>=sizeof(link)-1) {errno=ENAMETOOLONG;return -1;}
+                    link[n]=0;
+                    /* NG stores guest-absolute links with the outer space
+                     * prefix. Rebase their original spelling into the image. */
+                    if(g_ddnatv_root_len && n>=g_ddnatv_root_len &&
+                       !strncmp(link,g_ddnatv_root,g_ddnatv_root_len) &&
+                       (!link[g_ddnatv_root_len] || link[g_ddnatv_root_len]=='/')) {
+                        memmove(link,link+g_ddnatv_root_len,n-g_ddnatv_root_len+1);
+                        if(!*link) strcpy(link,"/");
+                    }
+                    if(!strncmp(link,".ng-ref-",8)) {
+                        if(more) {errno=ENOTDIR;return -1;}
+                    } else {
+                        if(link[0]=='/') prefix[1]=0;
+                        if(snprintf(next,sizeof(next),"%s%s%s",link,more?"/":"",tail)>=(int)sizeof(next))
+                            {errno=ENAMETOOLONG;return -1;}
+                        strcpy(rest,next);
+                        continue;
+                    }
+                } else if(saved!=EINVAL && saved!=ENOENT) {errno=saved;return -1;}
+            }
+            if(strlen(prefix)+strlen(part)+2>sizeof(prefix)) {errno=ENAMETOOLONG;return -1;}
+            if(prefix[1]) strcat(prefix,"/");
+            strcat(prefix,part);
+        }
+        if(b && more) for(unsigned j=0;j<b->nvol;j++) {
+            if(!strcmp(prefix,b->volumes[j].target)) {
+                if(snprintf(path,PATH_MAX,"%s/%s",prefix,tail)>=PATH_MAX){errno=ENAMETOOLONG;return -1;}
+                return 0;
+            }
+        }
+        memmove(rest,tail,strlen(tail)+1);
+    }
+    strcpy(path,prefix);
+    return 0;
+}
+static int ng_mount_parent(int root,pid_t tid,int dir,char *path,int nofollow) {
     int base=root;
     char base_path[PATH_MAX], target[PATH_MAX];
     if(*path!='/') {
@@ -169,9 +253,12 @@ static int ng_mount_child(int root,pid_t tid,int dir,char *path) {
     if(parent<0) return -1;
     if(!strcmp(path,"..")) {errno=EXDEV;return ng_finish(parent,-1);}
     struct stat st;
-    if(!ng_host_call(SYS_newfstatat,parent,path,&st,AT_SYMLINK_NOFOLLOW,0) && S_ISLNK(st.st_mode)) {
+    if(!nofollow && !ng_host_call(SYS_newfstatat,parent,path,&st,AT_SYMLINK_NOFOLLOW,0) && S_ISLNK(st.st_mode)) {
         errno=ELOOP;return ng_finish(parent,-1);
     }
     return parent;
+}
+static int ng_mount_child(int root,pid_t tid,int dir,char *path) {
+    return ng_mount_parent(root,tid,dir,path,0);
 }
 #endif

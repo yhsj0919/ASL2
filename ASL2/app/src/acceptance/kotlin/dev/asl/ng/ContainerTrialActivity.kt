@@ -18,14 +18,14 @@ class ContainerTrialActivity : Activity() {
         val test = intent.getStringExtra("test")
         if (packageName != "dev.asl.ng.acceptance" || distribution == null || test == null ||
             distribution !in setOf("ubuntu", "debian", "fedora") ||
-            test !in setOf("cli", "pg", "bridge", "web", "client", "linux-languages", "rootless", "engine", "native-uid", "setup-uid", "reset-uid", "caps", "repeat",
+            test !in setOf("cli", "pg", "native-pg", "bridge", "web", "client", "linux-languages", "rootless", "engine", "native-uid", "setup-uid", "reset-uid", "caps", "repeat",
                 "cleanup", "cleanup-engine", "cleanup-uid", "ui-install", "ui-config", "ui-seed", "ui-clean", "ui-check") ||
             !File(cacheDir, "allow-container-$distribution-$test").delete()
         ) {
             finish()
             return
         }
-        if (test in setOf("web", "bridge", "cli", "pg")) {
+        if (test in setOf("web", "bridge", "cli", "pg", "native-pg")) {
             try {
                 startForegroundService(android.content.Intent(this, WebTrialService::class.java))
             } catch (e: IllegalStateException) {
@@ -39,20 +39,30 @@ class ContainerTrialActivity : Activity() {
                     else LinuxSpace.distribution(this, distribution)
                 val account = checkNotNull(SpaceAccounts(space).selected())
                 check(account.name() == if (distribution == "ubuntu") "ngfusionqa" else "nguserqa")
-                if (test in setOf("web", "bridge", "cli", "pg")) {
+                if (test in setOf("web", "bridge", "cli", "pg", "native-pg")) {
                     kotlinx.coroutines.runBlocking {
                         SpaceEngine.start(space, account.name())
                         try {
                             val api = LocalDocker(space)
-                            if (test == "cli" || test == "pg") {
-                                val sample = if (test == "cli") "bridge" else "pg"
+                            if (test in setOf("cli", "pg", "native-pg")) {
+                                val sample = if (test == "cli") "bridge" else test
                                 val yaml = assets.open("container/$sample.yaml").bufferedReader().use { it.readText() }
                                 val project = "asl-" + java.util.UUID.randomUUID().toString().replace("-", "").take(16)
-                                if (test == "pg") {
+                                if (test != "cli") {
                                     val root = if (distribution == "ubuntu") "ubuntu-root-51" else "ng-$distribution"
-                                    api.loadImage(api.inspect()) { File(filesDir, "$root/tmp/pg.tar").inputStream() }
+                                    if(test == "native-pg") {
+                                        if ("localhost/asl-ng-jdbc:1" !in api.inspect().images) api.loadImage(api.inspect()) { File(filesDir, "$root/tmp/jdbc.tar").inputStream() }
+                                        if ("postgres:16-bookworm" !in api.inspect().images) space.startCommand(listOf("/usr/bin/bash","-c",
+                                            "cd / && HOME=/root timeout 150 /usr/local/bin/docker -H unix:///run/docker.sock load -i /tmp/native-pg.tar"),
+                                            mapOf("LC_ALL" to "C")).use { command ->
+                                            command.input().close()
+                                            val result = command.output().bufferedReader().readText()
+                                            Log.i(tag,"NATIVE_LOAD " + result.takeLast(1400))
+                                            check(command.await().succeeded())
+                                        }
+                                    } else api.loadImage(api.inspect()) { File(filesDir, "$root/tmp/$test.tar").inputStream() }
                                 }
-                                WebTrial.run(space, yaml, project, terminal = true, postgres = test == "pg")
+                                WebTrial.run(space, yaml, project, terminal = true, postgres = test != "cli", nativePg = test == "native-pg")
                                 return@runBlocking
                             }
                             val state = api.inspect()
@@ -183,7 +193,7 @@ class ContainerTrialActivity : Activity() {
             } catch (e: Exception) {
                 Log.e(tag, "TRIAL_ERROR $distribution $test", e)
             } finally {
-                if (test in setOf("web", "bridge", "cli", "pg")) stopService(android.content.Intent(this, WebTrialService::class.java))
+                if (test in setOf("web", "bridge", "cli", "pg", "native-pg")) stopService(android.content.Intent(this, WebTrialService::class.java))
                 runOnUiThread { finish() }
             }
         }, "ng-container-qa").start()
