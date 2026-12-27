@@ -450,6 +450,13 @@ static int ng_job_plan(struct ng_guest_mount *view,int fs,const char *root,char 
                 if(*line=='T' && !strncmp(volume,"tmpfs:",6)){
                     char *end;
                     unsigned long long bytes=strtoull(volume+6,&end,10);
+                    if(*end==':'){
+                        char *count=end+1;
+                        if(!isdigit(*count))return -1;
+                        unsigned long long nodes=strtoull(count,&end,10);
+                        if(nodes>INT64_MAX)return -1;
+                        b->volumes[index].inodes=nodes;
+                    }
                     if(*end || bytes>INT64_MAX)return -1;
                     b->volumes[index].quota=bytes;
                 }

@@ -9,7 +9,9 @@
 python -B verify.py $logs image-restart
 ```
 
-第二行用于三轮全部结束后统一复核。每轮分别保存中断前和重启后的日志，检查 PID 变化、相同缓存 ID、检查点命中、原执行目录消失和后续服务可用。VFS 每轮会新增数 GiB 构建缓存，运行前检查可用空间。
+第二行用于三轮全部结束后统一复核。每轮保存中断前和重启后的日志，检查 PID 变化、相同缓存 ID、检查点命中、原执行目录消失和后续服务可用。脚本另注入两个独立残留项，模拟记录写到一半和清理中断。测试完成后在各独立测试空间执行 `docker builder prune --all --force` 回收闲置缓存，不对正式空间执行。
+
+NG 的 tmpfs 支持 OCI 数字选项 `size` 和 `nr_inodes`。未给出 inode 上限时读取本空间可选的 `/run/asl-docker/tmpfs-nr-inodes` 十进制值，缺省或 0 不另设上限。验收脚本临时设置 256，请勿在已有此配置的空间运行。共享可写映射按文件内映射范围预留，范围和已知差异详见中文矩阵。
 
 NG 使用同一个 `ng-compose` 二进制提供两个入口。安装到 `/usr/local/bin/docker` 和 `/usr/local/lib/docker/cli-plugins/docker-compose`，相应的原版程序保存在 `/usr/local/libexec/ng-upstream/docker` 和 `/usr/local/libexec/ng-upstream/docker-compose`。独立验收安装流程见 [trial.sh](qa-assets/container/trial.sh)。已有空间升级要保留原版程序，不能把适配入口自身再次复制到上游目录。
 

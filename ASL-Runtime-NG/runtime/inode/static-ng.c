@@ -93,6 +93,13 @@ static int ng_listener(int trace_go) {
         BPF_STMT(BPF_RET|BPF_K,SECCOMP_RET_USER_NOTIF),
 #ifndef NG_SCOPED_ABI
 #define STEP_IO(x) BPF_JUMP(BPF_JMP|BPF_JEQ|BPF_K,SYS_##x,0,1), BPF_STMT(BPF_RET|BPF_K,(trace_go && ng_peer_view)?SECCOMP_RET_USER_NOTIF:SECCOMP_RET_ALLOW)
+        /* Only shared file mappings can dirty the underlying tmpfs. */
+        BPF_JUMP(BPF_JMP|BPF_JEQ|BPF_K,SYS_mmap,0,5),
+        BPF_STMT(BPF_LD|BPF_W|BPF_ABS,offsetof(struct seccomp_data,args[3])),
+        BPF_JUMP(BPF_JMP|BPF_JSET|BPF_K,MAP_ANONYMOUS,2,0),
+        BPF_JUMP(BPF_JMP|BPF_JSET|BPF_K,MAP_SHARED,0,1),
+        BPF_STMT(BPF_RET|BPF_K,(trace_go && ng_peer_view)?SECCOMP_RET_USER_NOTIF:SECCOMP_RET_ALLOW),
+        BPF_STMT(BPF_RET|BPF_K,SECCOMP_RET_ALLOW),
         STEP_IO(write), STEP_IO(pwrite64), STEP_IO(writev), STEP_IO(pwritev), STEP_IO(fallocate),
 #undef STEP_IO
 #endif
@@ -248,6 +255,11 @@ static int ng_step_space(struct ng_bridge *b,unsigned ix,struct ng_ram_file *fil
         }
         len=total;
     }
+    if(nr==SYS_mmap){
+        off=a[5];len=a[1];
+        if(!(a[2]&PROT_WRITE)||off%getpagesize()||off>=(uint64_t)st.st_size)return 0;
+        if(len>(uint64_t)st.st_size-off)len=st.st_size-off;
+    }
     if(nr==SYS_fallocate){
         if(a[1]&2 /* FALLOC_FL_PUNCH_HOLE */)return 0;
         off=a[2];len=a[3];
@@ -270,6 +282,9 @@ static int ng_step_space(struct ng_bridge *b,unsigned ix,struct ng_ram_file *fil
         need-=(p>end?end:p)-(uint64_t)data/page;
     }
     if(used+need>limit){errno=ENOSPC;return -1;}
+    /* The single notification loop reserves pages before releasing a writer.
+     * KEEP_SIZE leaves EOF to the guest write and the actual mapping. */
+    if(need && ng_host_call(SYS_fallocate,file->fd,1,off,len,0))return -1;
     return 0;
 }
 static struct ng_ram_file *ng_step_fd(struct ng_bridge *b,pid_t pid,int fd,unsigned *index,int *cursor){
@@ -516,6 +531,12 @@ static long ng_step_io(int listener,struct seccomp_notif *q,struct ng_go_task *j
         if((nr==SYS_openat && (a[2]&O_CREAT)) || mkdir || sym || !*tail){
             if(file && (mkdir || (nr==SYS_openat && (a[2]&O_CREAT) && (a[2]&O_EXCL)))){errno=EEXIST;return -1;}
             if(!file){
+                if(ram>=0 && *tail && b->volumes[ram].inodes){
+                    uint64_t count=1; /* mount root, even before its first stat */
+                    for(struct ng_ram_file *it=b->volumes[ram].files;it;it=it->next)
+                        if(*it->name)count++;
+                    if(count>=b->volumes[ram].inodes){errno=ENOSPC;return -1;}
+                }
                 int fd=ng_host_call(SYS_memfd_create,"ng-step",MFD_CLOEXEC|MFD_ALLOW_SEALING,0,0,0);
                 if(fd<0)return -1;
                 created=1;
@@ -679,12 +700,12 @@ static long ng_static_request(int listener, struct seccomp_notif *q, unsigned *f
     int rooted=mount_view && mount_view->rooted;
     if(nr==SYS_prctl && a[0]==NG_GUEST_EXEC_VIEW) return ng_job_prepare(pid,a);
     struct ng_go_task *job=rooted?ng_go_task_of(pid):NULL;
-    if(nr==SYS_write || nr==SYS_pwrite64 || nr==SYS_writev || nr==SYS_pwritev || nr==SYS_fallocate){
+    if(nr==SYS_mmap || nr==SYS_write || nr==SYS_pwrite64 || nr==SYS_writev || nr==SYS_pwritev || nr==SYS_fallocate){
         struct ng_bridge *b=job?job->mounts.bridge:NULL;
         if(b && b->build_step){
             for(unsigned i=0;i<b->nvol;i++)if(b->volumes[i].quota){
                 unsigned ix;
-                struct ng_ram_file *f=ng_step_fd(b,pid,a[0],&ix,NULL);
+                struct ng_ram_file *f=ng_step_fd(b,pid,a[nr==SYS_mmap?4:0],&ix,NULL);
                 if(f && ng_step_space(b,ix,f,pid,nr,a))return -1;
                 break;
             }

@@ -568,6 +568,14 @@ func (o options) buildStep() bool {
 // environment values. Only reclaim a journalled, unchanged NG executor.
 const stepJournal = "/run/asl-docker/build-steps"
 
+func syncBuildPath(p string) error {
+	f, err := os.Open(p)
+	if err != nil {
+		return err
+	}
+	defer f.Close()
+	return f.Sync()
+}
 func trackStep(id string) (func(), error) {
 	if err := os.MkdirAll(stepJournal, 0700); err != nil {
 		return nil, err
@@ -577,19 +585,38 @@ func trackStep(id string) (func(), error) {
 		return nil, err
 	}
 	path := stepJournal + "/" + id
-	file, err := os.OpenFile(path, os.O_CREATE|os.O_EXCL|os.O_WRONLY, 0600)
+	// Do not publish a short record after a power loss.
+	tmp, err := os.CreateTemp(stepJournal, ".pending-"+id+"-")
 	if err != nil {
 		return nil, err
 	}
-	cleanup := func() { os.Remove(path) }
-	_, err = fmt.Fprintf(file, "%x", sha256.Sum256(raw))
+	defer os.Remove(tmp.Name())
+	_, err = fmt.Fprintf(tmp, "%x", sha256.Sum256(raw))
 	if err == nil {
-		err = file.Sync()
+		err = tmp.Sync()
 	}
-	file.Close()
+	if e := tmp.Close(); err == nil {
+		err = e
+	}
 	if err != nil {
-		cleanup()
 		return nil, err
+	}
+	if _, err = os.Lstat(path); !os.IsNotExist(err) {
+		return nil, errors.New("build journal conflict")
+	}
+	if err = os.Rename(tmp.Name(), path); err != nil {
+		return nil, err
+	}
+	cleanup := func() {
+		if os.Remove(path) == nil {
+			syncBuildPath(stepJournal)
+		}
+	}
+	for _, p := range []string{buildDir + id + "/config.json", buildDir + id, buildDir, stepJournal, filepath.Dir(stepJournal)} {
+		if err = syncBuildPath(p); err != nil {
+			cleanup()
+			return nil, fmt.Errorf("sync build journal %s: %w", p, err)
+		}
 	}
 	return cleanup, nil
 }
@@ -1038,16 +1065,33 @@ func (o options) inspect() (*job, error) {
 			kind := ""
 			if m.Type == "tmpfs" && !strings.HasPrefix(m.Destination, "/dev") {
 				kind = "T"
-				m.Source = "tmpfs"
+				var bytes, nodes uint64
+				// Dockerfile only forwards size. Allow an optional space-local
+				// default for nr_inodes, overridden by explicit OCI options.
+				if data, err := os.ReadFile("/run/asl-docker/tmpfs-nr-inodes"); err == nil {
+					nodes, err = strconv.ParseUint(strings.TrimSpace(string(data)), 10, 63)
+					if err != nil {
+						return nil, fmt.Errorf("invalid tmpfs inode policy: %w", err)
+					}
+				} else if !os.IsNotExist(err) {
+					return nil, err
+				}
 				for _, opt := range m.Options {
-					if strings.HasPrefix(opt, "size=") {
-						size, err := strconv.ParseUint(strings.TrimPrefix(opt, "size="), 10, 63)
-						if err != nil {
-							return nil, fmt.Errorf("invalid tmpfs size %q", opt)
-						}
-						m.Source = fmt.Sprintf("tmpfs:%d", size)
+					key, val, ok := strings.Cut(opt, "=")
+					if !ok || (key != "size" && key != "nr_inodes") {
+						continue
+					}
+					n, err := strconv.ParseUint(val, 10, 63)
+					if err != nil {
+						return nil, fmt.Errorf("invalid tmpfs option %q", opt)
+					}
+					if key == "size" {
+						bytes = n
+					} else {
+						nodes = n
 					}
 				}
+				m.Source = fmt.Sprintf("tmpfs:%d:%d", bytes, nodes)
 			} else if strings.HasPrefix(m.Source, engine+"/tmp/buildkit-mount") {
 				kind = "F"
 			} else if strings.HasPrefix(m.Source, engine+"/tmp/buildkit-secrets") {

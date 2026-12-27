@@ -32,6 +32,12 @@ foreach ($phase in 'host','image') {
             Invoke-QADevice "am force-stop $package"
             Start-Sleep -Seconds 2
             Invoke-QADevice "! pidof ${package}:container_qa"
+            # Inject only newly-created fixtures, never mutate the live record.
+            $stub = "qa${cycle}0000000000000"
+            $records = "$root/run/asl-docker/build-steps"
+            $incomplete = "$records/.pending-$stub-123"
+            $empty = "$root/var/lib/asl-docker/engine/buildkit/executor/$stub"
+            Invoke-QADevice "run-as $package sh -c 'set -C; mkdir $empty && echo short > $incomplete && cp $records/$key $records/$stub'"
             break
         }
         if ($phase -eq 'image' -and ($lines -match "END $Distro image code=0")) { break }
@@ -40,5 +46,7 @@ foreach ($phase in 'host','image') {
     if ($i -eq 120) { throw "Timed out. See $log" }
 }
 Invoke-QADevice "run-as $package sh -c 'test ! -e $root/run/asl-docker/build-steps/$key && test ! -e $root/var/lib/asl-docker/engine/buildkit/executor/$key'"
+Invoke-QADevice "run-as $package sh -c 'test ! -e $empty && test ! -e $records/$stub && test ! -e $incomplete'"
+Write-Output "Interrupted journal write and partial cleanup recovered"
 python -B "$PSScriptRoot/verify.py" $Logs image-restart --distro $Distro
 if ($LASTEXITCODE) { throw 'Build recovery verification failed' }

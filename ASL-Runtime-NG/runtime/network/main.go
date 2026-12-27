@@ -406,7 +406,19 @@ func saveOwner() error {
 	if closeErr != nil {
 		return closeErr
 	}
-	return os.Rename(f.Name(), ownerFile)
+	if err := os.Rename(f.Name(), ownerFile); err != nil {
+		return err
+	}
+	return syncDir(filepath.Dir(ownerFile))
+}
+
+func syncDir(dir string) error {
+	f, e := os.Open(dir)
+	if e != nil {
+		return e
+	}
+	defer f.Close()
+	return f.Sync()
 }
 
 // Called only after confirming that the recorded engine endpoints are dead.
@@ -421,8 +433,13 @@ func recoverBuildSteps() {
 	}
 	entries, _ := os.ReadDir(records)
 	valid := regexp.MustCompile("^[a-z0-9]{25}$")
+	pending := regexp.MustCompile("^[.]pending-[a-z0-9]{25}-[0-9]+$")
 	for _, entry := range entries {
 		id := entry.Name()
+		if entry.Type().IsRegular() && pending.MatchString(id) {
+			os.Remove(filepath.Join(records, id))
+			continue
+		}
 		if !entry.Type().IsRegular() || !valid.MatchString(id) {
 			continue
 		}
@@ -435,7 +452,14 @@ func recoverBuildSteps() {
 			continue
 		}
 		path := filepath.Join(bundle, "config.json")
-		if st, e := os.Lstat(path); e != nil || !st.Mode().IsRegular() {
+		if st, e := os.Lstat(path); os.IsNotExist(e) {
+			// Resume if power was lost after unlinking config but before rmdir.
+			digest, err := os.ReadFile(record)
+			if err == nil && len(digest) == 64 && strings.Trim(string(digest), "0123456789abcdef") == "" && os.Remove(bundle) == nil && syncDir(dir) == nil {
+				os.Remove(record)
+			}
+			continue
+		} else if e != nil || !st.Mode().IsRegular() {
 			continue
 		}
 		raw, e := os.ReadFile(path)
@@ -467,8 +491,7 @@ func recoverBuildSteps() {
 				}
 			}
 		}
-		if os.Remove(path) == nil {
-			os.Remove(bundle)
+		if syncDir(bundle) == nil && os.Remove(path) == nil && os.Remove(bundle) == nil && syncDir(dir) == nil {
 			os.Remove(record)
 		}
 	}
@@ -513,7 +536,10 @@ func recoverOwner() error {
 		}
 	}
 	recoverBuildSteps()
-	return os.Remove(ownerFile)
+	if err := os.Remove(ownerFile); err != nil {
+		return err
+	}
+	return syncDir(filepath.Dir(ownerFile))
 }
 func main() {
 	if len(os.Args) == 2 && os.Args[1] == "--recover" {

@@ -30,7 +30,7 @@ struct ng_bridge {
     pid_t leader;
     unsigned shm_seq;
     struct { int key, id, fd; size_t size; } shm[16];
-    struct { int fd,readonly; uint64_t quota; uid_t uid; gid_t gid; mode_t mode; char kind; struct ng_ram_file *files; char target[128]; } volumes[16];
+    struct { int fd,readonly; uint64_t quota,inodes; uid_t uid; gid_t gid; mode_t mode; char kind; struct ng_ram_file *files; char target[128]; } volumes[16];
     struct { unsigned ip; unsigned short guest,host; } *binds;
     struct { unsigned ip,dest; unsigned short guest,host; } *peers;
     char hosts[4096];

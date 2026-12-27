@@ -60,7 +60,48 @@ class MountCheck {
      try{Files.write(spill,new byte[]{1});throw new Exception("quota ignored");}
      catch(java.io.IOException expected){if(!expected.getMessage().contains("No space"))throw expected;}
      Files.delete(ram);Files.write(spill,block);
-     System.out.println("TMPFS-QUOTA-OK");return;
+     System.out.println("TMPFS-QUOTA-OK");
+     Files.delete(spill);
+     try(var mapFile=FileChannel.open(ram,StandardOpenOption.CREATE,StandardOpenOption.READ,StandardOpenOption.WRITE)){
+       var mapped=mapFile.map(FileChannel.MapMode.READ_WRITE,0,65536);
+       mapped.put(0,(byte)11);mapped.put(65535,(byte)22);mapped.force();
+       if(Files.readAllBytes(ram)[65535]!=22)throw new Exception("map readback");
+       try{Files.write(spill,new byte[]{1});throw new Exception("mmap reservation missing");}
+       catch(java.io.IOException expected){if(!expected.getMessage().contains("No space"))throw expected;}
+       mapFile.truncate(0);
+     }
+     Files.delete(ram);Files.deleteIfExists(spill);
+     System.out.println("MMAP-BUDGET-OK");
+     var pool=java.util.concurrent.Executors.newFixedThreadPool(4);
+     try{
+       for(int turn=0;turn<6;turn++){
+         var gate=new java.util.concurrent.CyclicBarrier(4);
+         var writes=new java.util.ArrayList<java.util.concurrent.Future<Integer>>();
+         for(int i=0;i<4;i++){
+           var path=ram.resolveSibling("writer"+i);
+           writes.add(pool.submit(()->{
+             try(var ch=FileChannel.open(path,StandardOpenOption.CREATE_NEW,StandardOpenOption.WRITE)){
+               gate.await(10,java.util.concurrent.TimeUnit.SECONDS);
+               if(ch.write(java.nio.ByteBuffer.wrap(block))!=block.length)throw new Exception("short");
+               return 1;
+             }catch(java.io.IOException e){if(!e.getMessage().contains("No space"))throw e;return 0;}
+           }));
+         }
+         int won=0; for(var f:writes)won+=f.get();
+         if(won!=1)throw new Exception("reservations "+won);
+         for(int i=0;i<4;i++)Files.delete(ram.resolveSibling("writer"+i));
+       }
+     }finally{pool.shutdownNow();}
+     System.out.println("PARALLEL-BUDGET-OK");return;
+   }
+   if(args.length>0 && args[0].equals("inode")){
+     Files.createDirectory(ram);
+     Files.createSymbolicLink(ram.resolve("link"),Path.of("target"));
+     for(int i=0;i<253;i++)Files.createFile(ram.resolve("n"+i));
+     try{Files.createFile(ram.resolve("full"));throw new Exception("inode budget ignored");}
+     catch(java.io.IOException expected){if(!expected.getMessage().contains("No space"))throw expected;}
+     Files.delete(ram.resolve("link"));Files.createFile(ram.resolve("back"));
+     System.out.println("INODE-BUDGET-OK");return;
    }
    if(args.length>0 && args[0].equals("groups")){
      if(!Files.readString(secret).startsWith("test-build-"))throw new Exception("supplementary group");
@@ -212,6 +253,7 @@ RUN --mount=type=tmpfs,target=/ram --mount=type=cache,id=RECOVERY,target=/resume
 RUN --mount=type=bind,source=MountCheck.java,target=/one --mount=type=tmpfs,target=/ram --mount=type=secret,id=marker,required=true --mount=type=ssh,required=true ["/usr/lib/jvm/java-21-openjdk-arm64/bin/java","MountCheck.java"]
 RUN ["/usr/lib/jvm/java-21-openjdk-arm64/bin/java","MountCheck.java","clean"]
 RUN --mount=type=tmpfs,target=/ram,size=65536 ["/usr/lib/jvm/java-21-openjdk-arm64/bin/java","MountCheck.java","quota"]
+RUN --mount=type=tmpfs,target=/ram ["/usr/lib/jvm/java-21-openjdk-arm64/bin/java","MountCheck.java","inode"]
 USER 1011:1012
 RUN --mount=type=tmpfs,target=/ram --mount=type=secret,id=marker,uid=1011 --mount=type=secret,id=marker,target=/run/secrets/group,gid=1012,mode=0040 --mount=type=secret,id=marker,target=/run/secrets/other,uid=1013 ["/usr/lib/jvm/java-21-openjdk-arm64/bin/java","MountCheck.java","user"]
 USER 0:0
@@ -223,7 +265,12 @@ DOCKER
 echo 'qauser:x:1011:1012::/tmp:/bin/sh' >TestPasswd
 printf 'primary:x:1012:\nsupplement:x:2020:qauser\nforeign:x:2021:\n' >TestGroup
 sed -i "s/RECOVERY/$1-recover/g" Mountfile
+policy=/run/asl-docker/tmpfs-nr-inodes
+(set -C; echo 256 > "$policy")
+trap 'rm -f "$policy"' ERR
 docker build -t "$tag:mounts" --secret id=marker,env=NG_MARKER --ssh default="$sock" -f Mountfile .
+rm -f "$policy"
+trap - ERR
 cat >Mountfile <<'DOCKER'
 FROM localhost/asl-ng-jdbc:1
 USER 0:0
