@@ -1,6 +1,9 @@
 package main
 
 import (
+	"bytes"
+	"crypto/ed25519"
+	"encoding/binary"
 	"errors"
 	"fmt"
 	"io"
@@ -19,9 +22,18 @@ func must(err error) {
 	}
 }
 
-// Test agent exposes no keys, and only accepts a list-identities request.
+// Ephemeral QA key. Sign only the fixed, non-authentication test message.
+func field(data []byte) []byte {
+	return append(binary.BigEndian.AppendUint32(nil, uint32(len(data))), data...)
+}
 func main() {
 	if len(os.Args) == 3 && os.Args[1] == "agent" {
+		pub, key, err := ed25519.GenerateKey(nil)
+		must(err)
+		alg := field([]byte("ssh-ed25519"))
+		blob := append(alg, field(pub)...)
+		message := []byte("ASL-BuildKit-test")
+		request := append(append(field(blob), field(message)...), 0, 0, 0, 0)
 		l, e := net.Listen("unix", os.Args[2])
 		must(e)
 		defer l.Close()
@@ -30,12 +42,26 @@ func main() {
 			must(e)
 			go func(c net.Conn) {
 				defer c.Close()
-				var b [5]byte
+				var header [4]byte
 				for {
-					if _, e := io.ReadFull(c, b[:]); e != nil || b != [5]byte{0, 0, 0, 1, 11} {
+					if _, err := io.ReadFull(c, header[:]); err != nil {
 						return
 					}
-					if _, e := c.Write([]byte{0, 0, 0, 5, 12, 0, 0, 0, 0}); e != nil {
+					n := binary.BigEndian.Uint32(header[:])
+					if n == 0 || n > 4096 {
+						return
+					}
+					packet := make([]byte, n)
+					if _, err := io.ReadFull(c, packet); err != nil {
+						return
+					}
+					answer := []byte{5}
+					if packet[0] == 11 && n == 1 {
+						answer = append(append([]byte{12, 0, 0, 0, 1}, field(blob)...), field(nil)...)
+					} else if packet[0] == 13 && bytes.Equal(packet[1:], request) {
+						answer = append([]byte{14}, field(append(alg, field(ed25519.Sign(key, message))...))...)
+					}
+					if _, err := c.Write(field(answer)); err != nil {
 						return
 					}
 				}

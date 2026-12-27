@@ -14,7 +14,7 @@ docker compose up -d --no-build
 
 本机适配入口在构建未指定网络时使用 BuildKit 的 host 传输选项，交给私有 OCI 工作进程申请 NG 默认桥接网络租约。每个联网步骤有自己的名称、地址、路由视图和 DNS。内核 bridge 和 iptables 仍禁用。显式离线构建可用 docker build --network=none，Compose 使用 build.network: none。不要据此假定 Dockerfile 中逐条网络指令与命令行覆盖组合均已验证。远端、独立 buildx 和其他构建器不在本机验收范围。
 
-WORKDIR 在镜像根内解析。RUN --mount 已测试 VFS 目录 bind 只读、文件只读绑定、内存文件、临时 secret、SSH 空代理和三种缓存策略。独立验收包的 image 用例自动运行 `build-mounts.sh`，需要同步重编下述探针。仅使用合成标记，不要传入真实凭据。未覆盖的挂载和运行条件集中见[当前能力边界](../../ASL-Runtime-NG/docs/玄戒Docker兼容验收.md)。
+WORKDIR 在镜像根内解析。RUN --mount 已测试 VFS 目录 bind 只读、文件只读绑定、内存文件、临时 secret、SSH 临时签名验签和三种缓存策略。独立验收包的 image 用例自动运行 `build-mounts.sh`，需要同步重编下述探针。步骤异常恢复用例先确认退出码 42，再以同一个 cache ID 重试。每轮使用独立标记使 RUN 实际执行，恢复用例不能用 `--no-cache` 重置缓存。仅使用合成标记和进程内临时密钥，不要传入真实凭据。未覆盖的挂载和运行条件集中见[当前能力边界](../../ASL-Runtime-NG/docs/玄戒Docker兼容验收.md)。
 
 验收前执行 `GOOS=linux GOARCH=arm64 CGO_ENABLED=0 go build -o ng-bk-probe qa-assets/container/snapshot.go`，在独立空间安装到 /usr/local/bin/ng-bk-probe。脚本核对只读挂载、SIGURG 中断激活、构建期 javac、工作目录、只读错误、缓存读回、DNS/TCP 和跨容器 IPv6 数据库查询。构建时连接 example.com 的 443 端口，不发送业务数据。
 

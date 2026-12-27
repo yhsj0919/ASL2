@@ -124,7 +124,8 @@ def verify_image(folder, distro):
         require(len(re.findall(r"LOCKED-CACHE-EXDEV-" + str(count) + r"\b", text)) == 1,
                 distro + " concurrent cache writer " + str(count))
     for marker in ("IMAGE PASS snapshot EROFS unmount", "IMAGE PASS activation SIGURG",
-                   "FILE-BIND-OK", "SECRET-OK", "CROSS-PATH-OK", "MEMORY-OK", "SSH-LIST-OK", "STEP-CLEAN",
+                   "INTERRUPT-42", "RECOVERED-OK", "FILE-BIND-OK", "SECRET-OK", "DIR-LINKS-OK",
+                   "CROSS-PATH-OK", "MEMORY-OK", "SSH-SIGNED-OK", "SSH-LIST-OK", "STEP-CLEAN", "MULTIUSER-OK",
                    "WORKDIR /sample/work", "COPY --chmod=0644 BuildWeb.java", "RUN --mount=type=bind",
                    "--mount=type=cache", "jdk.compiler/com.sun.tools.javac.Main", "WORKDIR-EROFS-CACHE-cli", "BUILD-DNS-TCP-OK",
                    "naming to localhost/build-", "CLI-CLASS-cli", "COPY --chmod=0644 BuildWeb.java",
@@ -135,7 +136,7 @@ def verify_image(folder, distro):
         require(index >= 0, distro + " missing " + marker)
         pos = index + len(marker)
     require("could not bind IPv6" not in text, distro + " IPv6 bind failed")
-    print(distro, "BuildKit, SIGURG, WORKDIR, file bind, secret, SSH, tmpfs, shared/private/locked cache, EXDEV, javac, DNS/TCP, Compose, HTTP and PostgreSQL IPv6 OK")
+    print(distro, "BuildKit, SIGURG, WORKDIR, file bind, secret DAC, SSH signature, tmpfs dirfd/symlinks, retry, shared/private/locked cache, EXDEV, javac, DNS/TCP, Compose, HTTP and PostgreSQL IPv6 OK")
 
 
 def verify_ports(folder, distro):

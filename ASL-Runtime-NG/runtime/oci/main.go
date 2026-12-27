@@ -606,10 +606,14 @@ func (o options) superviseStep() error {
 		return err
 	}
 	if !status.Success() {
-		return fmt.Errorf("build step: %s", status)
+		return &stepExit{status}
 	}
 	return nil
 }
+
+type stepExit struct{ *os.ProcessState }
+
+func (s *stepExit) Error() string { return "build step: " + s.String() }
 func (o options) runStep() error {
 	j, err := o.inspect()
 	if err != nil {
@@ -1679,6 +1683,14 @@ func main() {
 	if filepath.Base(os.Args[0]) == "runc" {
 		if o.buildStep() {
 			if err := o.superviseStep(); err != nil {
+				if state, ok := err.(*stepExit); ok {
+					if code := state.ExitCode(); code > 0 {
+						os.Exit(code)
+					}
+					if w, ok := state.Sys().(syscall.WaitStatus); ok && w.Signaled() {
+						os.Exit(128 + int(w.Signal()))
+					}
+				}
 				fmt.Fprintln(os.Stderr, "NG build:", err)
 				os.Exit(1)
 			}

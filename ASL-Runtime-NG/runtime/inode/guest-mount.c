@@ -7,9 +7,9 @@
 #include <sched.h>
 /* Shared only by tasks inheriting a pinned OCI root. The supervisor
  * handles creation, inheritance and exit on its single wait loop. */
-struct ng_ram_file { struct ng_ram_file *next; int fd; uid_t uid; gid_t gid; mode_t mode; int directory; char name[PATH_MAX]; };
+struct ng_ram_file { struct ng_ram_file *next; int fd; uid_t uid; gid_t gid; mode_t mode; int directory; char *link; char name[PATH_MAX]; };
 static void ng_ram_free(struct ng_ram_file *f){
-    while(f){struct ng_ram_file *next=f->next;close(f->fd);free(f);f=next;}
+    while(f){struct ng_ram_file *next=f->next;close(f->fd);free(f->link);free(f);f=next;}
 }
 struct ng_listener {ino_t inode; unsigned port,seen; struct ng_listener *next;};
 struct ng_bridge {

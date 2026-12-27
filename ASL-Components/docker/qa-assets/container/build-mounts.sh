@@ -1,7 +1,7 @@
 set -eu
 export NG_MARKER="test-$1"
 tag=localhost/$1
-trap 'docker image rm "$tag:mounts" "$tag:writer1" "$tag:writer2" >/dev/null 2>&1 || :;if [ -n "${agent:-}" ];then kill "$agent" 2>/dev/null || :;wait "$agent" || :;fi;rm -f Mountfile MountCheck.java "$sock"' EXIT
+trap 'docker image rm "$tag:mounts" "$tag:writer1" "$tag:writer2" >/dev/null 2>&1 || :;if [ -n "${agent:-}" ];then kill "$agent" 2>/dev/null || :;wait "$agent" || :;fi;rm -f Mountfile Retryfile "$sock.log" MountCheck.java "$sock"' EXIT
 sock=/tmp/$1.sock
 /usr/local/bin/ng-bk-probe agent "$sock" &
 agent=$!
@@ -11,6 +11,11 @@ import java.nio.file.*;
 import java.net.*;
 import java.nio.channels.*;
 class MountCheck {
+ static byte[] field(java.io.DataInputStream d)throws Exception{
+   int n=d.readInt();if(n<0||n>4096)throw new Exception("field");
+   byte[] v=new byte[n];d.readFully(v);return v;
+ }
+ static java.io.DataInputStream data(byte[] v){return new java.io.DataInputStream(new java.io.ByteArrayInputStream(v));}
  public static void main(String[] args) throws Exception {
    var one=Path.of("/one");
    var secret=Path.of("/run/secrets/marker");
@@ -46,6 +51,26 @@ class MountCheck {
      }finally{Files.delete(lock);}
      return;
    }
+   if(args.length>0 && args[0].equals("user")){
+     if(!Files.readString(secret).startsWith("test-build-") || (int)Files.getAttribute(secret,"unix:uid")!=1011)throw new Exception("uid");
+     if(!Files.readString(secret.resolveSibling("group")).startsWith("test-build-"))throw new Exception("gid");
+     try{Files.readString(secret.resolveSibling("other"));throw new Exception("foreign read");}catch(AccessDeniedException expected){}
+     Files.writeString(ram,"mine");
+     Files.setPosixFilePermissions(ram,java.nio.file.attribute.PosixFilePermissions.fromString("r--------"));
+     try{Files.writeString(ram,"bad");throw new Exception("mode ignored");}catch(AccessDeniedException expected){}
+     if((int)Files.getAttribute(ram,"unix:uid")!=1011)throw new Exception("owner");
+     System.out.println("MULTIUSER-OK");return;
+   }
+   if(args.length>0 && args[0].equals("abort")){
+     Files.writeString(ram,"abort");
+     Files.writeString(Path.of("/resume/check"),"held");
+     if(!Files.readString(secret).startsWith("test-build-"))throw new Exception("missing");
+     System.out.println("INTERRUPT-ARMED");Runtime.getRuntime().halt(42);
+   }
+   if(args.length>0 && args[0].equals("retry")){
+     if(Files.exists(ram)||Files.exists(secret)||!Files.readString(Path.of("/resume/check")).equals("held"))throw new Exception("retry");
+     System.out.println("RECOVERED-OK");return;
+   }
    if(args.length!=0){
      for(var path:new Path[]{one,secret,ram,agent}) if(Files.exists(path)) throw new Exception("leaked "+path);
      System.out.println("STEP-CLEAN"); return;
@@ -63,6 +88,25 @@ class MountCheck {
    Files.writeString(Path.of("/ram/sub/data"),"ram-test");
    Files.move(Path.of("/ram/sub/data"),ram,StandardCopyOption.ATOMIC_MOVE);
    Files.delete(Path.of("/ram/sub"));
+   try(var entries=Files.list(Path.of("/ram"))){if(!entries.toList().equals(java.util.List.of(ram)))throw new Exception("directory");}
+   try(var listing=Files.newDirectoryStream(Path.of("/ram"))){
+     if(!(listing instanceof SecureDirectoryStream<Path> dir))throw new Exception("directory fd");
+     try(var ch=dir.newByteChannel(Path.of("item"),java.util.Set.of(StandardOpenOption.READ))){
+       if(ch.size()!=8)throw new Exception("relative fd");
+     }
+   }
+   Files.createDirectory(Path.of("/ram/a"));
+   Files.createDirectory(Path.of("/ram/a/b"));
+   Files.createSymbolicLink(Path.of("/ram/branch"),Path.of("a/b"));
+   Files.createSymbolicLink(Path.of("/ram/a/up"),Path.of("../../one"));
+   if(!Files.readString(Path.of("/ram/branch/../up")).equals(Files.readString(one)))throw new Exception("link parent");
+   var alias=Path.of("/ram/alias");
+   Files.createSymbolicLink(alias,Path.of("item"));
+   Files.createSymbolicLink(Path.of("/ram/hop"),Path.of("/ram/alias"));
+   if(!Files.readString(Path.of("/ram/hop")).equals("ram-test")||!Files.readSymbolicLink(alias).toString().equals("item"))throw new Exception("links");
+   Files.createSymbolicLink(Path.of("/ram/loop"),Path.of("loop"));
+   try{Files.readString(Path.of("/ram/loop"));throw new Exception("loop");}catch(FileSystemException e){if(!e.getReason().contains("Too many"))throw e;}
+   System.out.println("DIR-LINKS-OK");
    if(!Files.readString(Path.of("/ram/../one")).equals(Files.readString(one)))throw new Exception("mount parent");
    if(!Files.readString(Path.of("../../one")).equals(Files.readString(one)))throw new Exception("relative");
    System.out.println("CROSS-PATH-OK");
@@ -72,9 +116,27 @@ class MountCheck {
      c.connect(UnixDomainSocketAddress.of(agent));
      var out=java.nio.ByteBuffer.wrap(new byte[]{0,0,0,1,11});
      while(out.hasRemaining())c.write(out);
-     var in=java.nio.ByteBuffer.allocate(9);
-     while(in.hasRemaining())if(c.read(in)<0)throw new Exception("agent eof");
-     if(!java.util.Arrays.equals(in.array(),new byte[]{0,0,0,5,12,0,0,0,0}))throw new Exception("agent reply");
+     var in=new java.io.DataInputStream(Channels.newInputStream(c));
+     var reply=data(field(in));
+     if(reply.read()!=12||reply.readInt()!=1)throw new Exception("identities");
+     byte[] key=field(reply), msg="ASL-BuildKit-test".getBytes();
+     var k=data(key);
+     if(!new String(field(k)).equals("ssh-ed25519"))throw new Exception("key type");
+     var raw=field(k);
+     var req=new java.io.DataOutputStream(Channels.newOutputStream(c));
+     req.writeInt(13+key.length+msg.length);req.writeByte(13);
+     req.writeInt(key.length);req.write(key);req.writeInt(msg.length);req.write(msg);req.writeInt(0);
+     var signed=data(field(in));
+     if(signed.read()!=14)throw new Exception("sign");
+     var sig=data(field(signed));
+     if(!new String(field(sig)).equals("ssh-ed25519"))throw new Exception("signature type");
+     var der=java.util.Arrays.copyOf(java.util.HexFormat.of().parseHex("302a300506032b6570032100"),44);
+     System.arraycopy(raw,0,der,12,32);
+     var verifier=java.security.Signature.getInstance("Ed25519");
+     verifier.initVerify(java.security.KeyFactory.getInstance("Ed25519").generatePublic(new java.security.spec.X509EncodedKeySpec(der)));
+     verifier.update(msg);
+     if(!verifier.verify(field(sig)))throw new Exception("verification failed");
+     System.out.println("SSH-SIGNED-OK");
    }
    System.out.println("SSH-LIST-OK");
  }
@@ -85,10 +147,23 @@ FROM localhost/asl-ng-jdbc:1
 USER 0:0
 WORKDIR /sample/work
 COPY --chmod=0644 MountCheck.java .
+DOCKER
+echo "ENV QA_RECOVERY=$1" >>Mountfile
+cp Mountfile Retryfile
+echo 'RUN --mount=type=tmpfs,target=/ram --mount=type=secret,id=marker,required=true --mount=type=cache,id=RECOVERY,target=/resume,sharing=locked ["/usr/lib/jvm/java-21-openjdk-arm64/bin/java","MountCheck.java","abort"]' >> Retryfile
+sed -i "s/RECOVERY/$1-recover/g" Retryfile
+if docker build --secret id=marker,env=NG_MARKER -f Retryfile . >"$sock.log" 2>&1;then exit 1;fi
+if ! grep -q INTERRUPT-ARMED "$sock.log" || ! grep -q 'exit code: 42' "$sock.log";then tail -20 "$sock.log";exit 1;fi
+echo INTERRUPT-42
+cat >>Mountfile <<'DOCKER'
+RUN --mount=type=tmpfs,target=/ram --mount=type=cache,id=RECOVERY,target=/resume,sharing=locked ["/usr/lib/jvm/java-21-openjdk-arm64/bin/java","MountCheck.java","retry"]
 RUN --mount=type=bind,source=MountCheck.java,target=/one --mount=type=tmpfs,target=/ram --mount=type=secret,id=marker,required=true --mount=type=ssh,required=true ["/usr/lib/jvm/java-21-openjdk-arm64/bin/java","MountCheck.java"]
 RUN ["/usr/lib/jvm/java-21-openjdk-arm64/bin/java","MountCheck.java","clean"]
+USER 1011:1012
+RUN --mount=type=tmpfs,target=/ram --mount=type=secret,id=marker,uid=1011 --mount=type=secret,id=marker,target=/run/secrets/group,gid=1012,mode=0040 --mount=type=secret,id=marker,target=/run/secrets/other,uid=1013 ["/usr/lib/jvm/java-21-openjdk-arm64/bin/java","MountCheck.java","user"]
 DOCKER
-docker build -t "$tag:mounts" --no-cache --secret id=marker,env=NG_MARKER --ssh default="$sock" -f Mountfile .
+sed -i "s/RECOVERY/$1-recover/g" Mountfile
+docker build -t "$tag:mounts" --secret id=marker,env=NG_MARKER --ssh default="$sock" -f Mountfile .
 cat >Mountfile <<'DOCKER'
 FROM localhost/asl-ng-jdbc:1
 USER 0:0
