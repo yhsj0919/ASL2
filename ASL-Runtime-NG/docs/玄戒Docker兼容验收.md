@@ -1,6 +1,20 @@
 # 玄戒本机 Docker 兼容验收
 
-## 2026-12-27 官方 Ubuntu 24.04 ARM64 交互容器
+## 2026-12-27 官方 Ubuntu 24.04 ARM64 三空间复测
+
+玄戒独立验收包运行 ContainerTrialActivity 的 noble 用例。三个空间均复用已导入的官方 ubuntu:24.04 镜像，使用 --pull never。下表端口由测试程序选定后显式传给 Docker。
+
+| NG 空间 | 安卓回环 TCP → 容器 | 随机标记读回 | 用例退出码 |
+| --- | --- | --- | --- |
+| Ubuntu 26.04 | 42535 → 18080 | 一致 | 0 |
+| Debian 13 | 38429 → 18080 | 一致 | 0 |
+| Fedora 43 | 38393 → 18080 | 一致 | 0 |
+
+三轮均在带 TTY 的容器内用 script 再分配 PTY，运行 apt-get update 并安装 hello 和 netcat-traditional，执行 hello，再从安卓连接容器监听端口。另起无 TTY 容器执行 getent ahostsv4 example.com。绑定目录内普通文件为 0644，目录为 0755，改为 umask 077 后新文件为 0600，空间侧读数相同。
+
+本轮验证显式 127.0.0.1 高位 TCP 端口映射和用户态出站。安卓内核 IPv4 转发未开启，Docker 仍会发出告警。未验证通用三层转发、自动分配宿主端口、UDP 发布和局域网入站。
+
+## 2026-12-27 官方 Ubuntu 24.04 ARM64 交互容器（早期记录，权限和 PTY 见上）
 
 在玄戒独立验收包 dev.asl.ng.acceptance 使用 Docker Official Images 的 library/ubuntu:24.04。ARM64 清单为 sha256:90aa95dc2dc1c90f4757324b71c82f19bcafc69e46b22ac44fa3aeef7541a563。按清单校验原始配置和层摘要，封装为 Docker 可加载归档。三个空间均从 Docker 页通过 Android 文件选择器导入下载目录中的 ng-ubuntu24-90aa95dc.tar。镜像内显示 Ubuntu 24.04.5 LTS。
 

@@ -18,14 +18,14 @@ class ContainerTrialActivity : Activity() {
         val test = intent.getStringExtra("test")
         if (packageName != "dev.asl.ng.acceptance" || distribution == null || test == null ||
             distribution !in setOf("ubuntu", "debian", "fedora") ||
-            test !in setOf("cli", "pg", "native-pg", "bridge", "web", "client", "linux-languages", "rootless", "engine", "native-uid", "setup-uid", "reset-uid", "caps", "repeat",
+            test !in setOf("noble", "cli", "pg", "native-pg", "bridge", "web", "client", "linux-languages", "rootless", "engine", "native-uid", "setup-uid", "reset-uid", "caps", "repeat",
                 "cleanup", "cleanup-engine", "cleanup-uid", "ui-install", "ui-config", "ui-seed", "ui-clean", "ui-check") ||
             !File(cacheDir, "allow-container-$distribution-$test").delete()
         ) {
             finish()
             return
         }
-        if (test in setOf("web", "bridge", "cli", "pg", "native-pg")) {
+        if (test in setOf("noble", "web", "bridge", "cli", "pg", "native-pg")) {
             try {
                 startForegroundService(android.content.Intent(this, WebTrialService::class.java))
             } catch (e: IllegalStateException) {
@@ -39,12 +39,70 @@ class ContainerTrialActivity : Activity() {
                     else LinuxSpace.distribution(this, distribution)
                 val account = checkNotNull(SpaceAccounts(space).selected())
                 check(account.name() == if (distribution == "ubuntu") "ngfusionqa" else "nguserqa")
-                if (test in setOf("web", "bridge", "cli", "pg", "native-pg")) {
+                if (test in setOf("noble", "web", "bridge", "cli", "pg", "native-pg")) {
                     kotlinx.coroutines.runBlocking {
                         SpaceEngine.start(space, account.name())
                         try {
                             val api = LocalDocker(space)
-                            if (test in setOf("cli", "pg", "native-pg")) {
+                            if (test == "noble") {
+                                val port = java.net.ServerSocket(0, 1, java.net.InetAddress.getByName("127.0.0.1")).use { it.localPort }
+                                val marker = java.util.UUID.randomUUID().toString()
+                                val script = """
+                                    set -eu
+                                    export PATH=/usr/local/bin:/usr/bin:/bin HOME=/root DOCKER_HOST=unix:///run/docker.sock
+                                    work=$(mktemp -d /home/${account.name()}/ng-noble.XXXXXXXX)
+                                    trap 'rm -f "${'$'}work/plain" "${'$'}work/private"; rmdir "${'$'}work/sub" "${'$'}work"' EXIT
+                                    docker run --rm --pull never -t -p 127.0.0.1:$port:18080 -v "${'$'}work:/data" ubuntu:24.04 bash -ec '
+                                        test -t 0
+                                        umask
+                                        echo visible >/data/plain
+                                        mkdir /data/sub
+                                        umask 077
+                                        echo private >/data/private
+                                        umask 022
+                                        stat -c "%a %n" /data/plain /data/private /data/sub
+                                        getent ahostsv4 example.com
+                                        script -qec "echo nested-pty" /dev/null
+                                        apt-get update
+                                        apt-get install -y hello netcat-traditional
+                                        hello
+                                        echo ng-listener-ready
+                                        echo $marker | nc.traditional -n -l -p 18080 -w 8
+                                    '
+                                    docker run --rm --pull never ubuntu:24.04 getent ahostsv4 example.com
+                                    stat -c "%a %n" "${'$'}work/plain" "${'$'}work/private" "${'$'}work/sub"
+                                    test "$(stat -c %a "${'$'}work/plain")" = 644
+                                    test "$(stat -c %a "${'$'}work/private")" = 600
+                                    test "$(stat -c %a "${'$'}work/sub")" = 755
+                                """.trimIndent()
+                                space.startCommand(listOf("/usr/bin/bash","-c",script),mapOf("LC_ALL" to "C")).use {
+                                    it.input().close()
+                                    val output=it.output().bufferedReader().useLines { lines ->
+                                        lines.onEach { line ->
+                                            if (!line.contains("% [") && line.isNotBlank()) Log.i(tag, "NOBLE $line")
+                                            if (line.trim() == "ng-listener-ready") {
+                                                var matched = false
+                                                for (attempt in 1..30) {
+                                                    Thread.sleep(100)
+                                                    try {
+                                                        java.net.Socket("127.0.0.1",port).use { socket ->
+                                                            socket.soTimeout=3000
+                                                            socket.shutdownOutput()
+                                                            matched=socket.getInputStream().bufferedReader().readLine()==marker
+                                                        }
+                                                        break
+                                                    } catch (_: java.net.ConnectException) { }
+                                                }
+                                                check(matched) { "loopback mapping failed" }
+                                                Log.i(tag,"NOBLE Android loopback $port -> 18080 OK")
+                                            }
+                                        }.joinToString("\n")
+                                    }
+                                    check(it.await().succeeded() && "Hello, world!" in output && "nested-pty" in output &&
+                                        "posix_openpt" !in output && "Can not write log" !in output)
+                                }
+                                return@runBlocking
+                            } else if (test in setOf("cli", "pg", "native-pg")) {
                                 val sample = if (test == "cli") "bridge" else test
                                 val yaml = assets.open("container/$sample.yaml").bufferedReader().use { it.readText() }
                                 val project = "asl-" + java.util.UUID.randomUUID().toString().replace("-", "").take(16)

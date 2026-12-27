@@ -334,6 +334,14 @@ static long ng_static_request(int listener, struct seccomp_notif *q, unsigned *f
                 return ng_finish(pin,futimens(pin,a[2]?ts:NULL));
             }
             struct stat entry;
+            if(nr==SYS_utimensat && a[3]==AT_SYMLINK_NOFOLLOW &&
+               !ng_host_call(SYS_newfstatat,dir,name,&entry,AT_SYMLINK_NOFOLLOW,0) && S_ISLNK(entry.st_mode)) {
+                struct timespec times[2];
+                if(a[2] && ng_guest_copy(pid,times,a[2],sizeof(times),0)!=sizeof(times)) {
+                    errno=EFAULT;return ng_finish(dir,-1);
+                }
+                return ng_finish(dir,ng_host_call(SYS_utimensat,dir,name,a[2]?times:NULL,AT_SYMLINK_NOFOLLOW,0));
+            }
             if(nr==SYS_fchmodat && !ng_host_call(SYS_newfstatat,dir,name,&entry,AT_SYMLINK_NOFOLLOW,0) && S_ISSOCK(entry.st_mode))
                 return ng_finish(dir,ng_host_call(SYS_fchmodat,dir,name,a[2]&0777,0,0));
             int target=ng_host_call(SYS_openat,dir,name,O_RDONLY|O_NOFOLLOW|O_NONBLOCK|O_CLOEXEC,0,0);
@@ -376,6 +384,53 @@ static long ng_static_request(int listener, struct seccomp_notif *q, unsigned *f
             char requested[PATH_MAX];
             if(ng_string(pid,a[1],requested,sizeof(requested))) return -1;
             struct ng_bridge *b=job->mounts.bridge;
+            /* Pin only a slave created by this job. An O_PATH reference
+             * holds no live master and cannot suppress terminal hangup. */
+            if(!strcmp(requested,"/dev/ptmx") || !strcmp(requested,"/dev/pts/ptmx")) {
+                if((a[2]&O_ACCMODE)!=O_RDWR ||
+                   (a[2]&~(unsigned long)(O_RDWR|O_CLOEXEC|O_NOCTTY|O_NONBLOCK|O_LARGEFILE|O_NOFOLLOW))) {
+                    errno=EINVAL;return -1;
+                }
+                int fd=ng_host_call(SYS_openat,AT_FDCWD,"/dev/ptmx",a[2]|O_CLOEXEC|O_NOCTTY,0,0);
+                if(fd<0) return -1;
+                if(b) {
+                    int number;
+                    if(ng_host_call(SYS_ioctl,fd,TIOCGPTN,&number,0,0)<0) return ng_finish(fd,-1);
+                    char slave[64];
+                    snprintf(slave,sizeof(slave),"/dev/pts/%d",number);
+                    int pin=ng_store_open(AT_FDCWD,slave,O_PATH|O_NOFOLLOW|O_CLOEXEC);
+                    if(pin<0) return ng_finish(fd,-1);
+                    int slot=-1;
+                    for(int i=0;i<32;i++) {
+                        struct stat st;
+                        if(b->pts[i].pin && (b->pts[i].number==number ||
+                           (!ng_host_call(SYS_fstat,b->pts[i].pin-1,&st,0,0,0) && !st.st_nlink))) {
+                            close(b->pts[i].pin-1);b->pts[i].pin=0;
+                        }
+                        if(!b->pts[i].pin) slot=i;
+                    }
+                    if(slot<0) {close(pin);errno=EMFILE;return ng_finish(fd,-1);}
+                    b->pts[slot].pin=pin+1;b->pts[slot].number=number;
+                }
+                struct seccomp_notif_addfd add={.id=q->id,.srcfd=fd,.newfd_flags=a[2]&O_CLOEXEC,
+                    .flags=SECCOMP_ADDFD_FLAG_SEND};
+                return ng_finish(fd,ioctl(listener,SECCOMP_IOCTL_NOTIF_ADDFD,&add));
+            }
+            if(b && !strncmp(requested,"/dev/pts/",9) && requested[9] &&
+               strlen(requested+9)<=9 && !requested[9+strspn(requested+9,"0123456789")]) {
+                if(a[2]&~(unsigned long)(O_ACCMODE|O_CLOEXEC|O_NOCTTY|O_NONBLOCK|O_LARGEFILE|O_NOFOLLOW)) {errno=EINVAL;return -1;}
+                int number=atoi(requested+9);
+                for(int i=0;i<32;i++) if(b->pts[i].pin && b->pts[i].number==number) {
+                    char label[64];
+                    snprintf(label,sizeof(label),"/proc/self/fd/%d",b->pts[i].pin-1);
+                    int fd=ng_store_open(AT_FDCWD,label,(a[2]&~O_NOFOLLOW)|O_CLOEXEC|O_NOCTTY);
+                    if(fd<0) return -1;
+                    struct seccomp_notif_addfd add={.id=q->id,.srcfd=fd,.newfd_flags=a[2]&O_CLOEXEC,
+                        .flags=SECCOMP_ADDFD_FLAG_SEND};
+                    return ng_finish(fd,ioctl(listener,SECCOMP_IOCTL_NOTIF_ADDFD,&add));
+                }
+                errno=ENOENT;return -1;
+            }
             if(b && b->npeers && !strcmp(requested,"/etc/hosts")) {
                 if(a[2]&(O_ACCMODE|O_CREAT|O_TRUNC|O_APPEND)) {errno=EROFS;return -1;}
                 int fd=ng_host_call(SYS_memfd_create,"ng-hosts",MFD_CLOEXEC|MFD_ALLOW_SEALING,0,0,0);
@@ -520,6 +575,7 @@ static long ng_static_request(int listener, struct seccomp_notif *q, unsigned *f
 #ifndef NG_SCOPED_ABI
         if(job && (!job->mounts.bridge || !job->mounts.bridge->writable_image ||
             !strncmp(target,".ng-ref-",8))) {errno=EPERM;return -1;}
+        if(job && ng_image_resolve(mount_view->anchor-1,link,0,job->mounts.bridge)) return -1;
 #endif
         int dir=ng_child_base(pid,a[1],link);
         if(dir==-1) return -1;
@@ -692,7 +748,9 @@ static long ng_static_request(int listener, struct seccomp_notif *q, unsigned *f
     if(job) {
         volume_fd=ng_volume_at(job->mounts.bridge,pid,a[0],path);
         if(volume_fd<0 && *path=='/') {
-            int follow=!(nr==SYS_openat && (a[2]&O_NOFOLLOW)) &&
+            int follow=nr!=SYS_renameat && nr!=SYS_renameat2 && nr!=SYS_unlinkat && nr!=SYS_linkat &&
+                !(nr==SYS_fchownat && (a[4]&AT_SYMLINK_NOFOLLOW)) &&
+                !(nr==SYS_openat && (a[2]&O_NOFOLLOW)) &&
                 !(nr==SYS_newfstatat && (a[3]&AT_SYMLINK_NOFOLLOW)) &&
                 !(nr==SYS_statx && (a[2]&AT_SYMLINK_NOFOLLOW));
             if(ng_image_resolve(mount_view->anchor-1,path,follow,job->mounts.bridge)) return -1;
@@ -948,6 +1006,7 @@ static long ng_static_request(int listener, struct seccomp_notif *q, unsigned *f
         int other;
 #ifndef NG_SCOPED_ABI
         if(volume_fd>=0) {
+            if(ng_image_resolve(mount_view->anchor-1,dst,0,job->mounts.bridge)) break;
             int dstroot=ng_volume_at(job->mounts.bridge,pid,a[2],dst);
             if(dstroot<0 && job->mounts.bridge && job->mounts.bridge->writable_image)
                 dstroot=mount_view->anchor-1;
@@ -1040,7 +1099,38 @@ static void ng_static_serve(int listener,pid_t child,const char *executable,int 
         struct seccomp_notif_resp reply={.id=q.id};
         if (ioctl(listener,SECCOMP_IOCTL_NOTIF_ID_VALID,&q.id)) continue;
         ng_status_origin=q.pid;
+#ifndef NG_SCOPED_ABI
+        /* This listener runs serially in the supervisor. Use the calling
+         * task's mask for creation, then restore the daemon's private mask. */
+        long prior=-1;
+        if(q.data.nr==SYS_mkdirat || (q.data.nr==SYS_openat && (q.data.args[2]&O_CREAT))) {
+            struct ng_go_task *task=ng_go_task_of(q.pid);
+            if(task && task->job_root && task->mounts.rooted) {
+                char label[64],buf[512];
+                snprintf(label,sizeof(label),"/proc/%d/status",q.pid);
+                int fd=ng_store_open(AT_FDCWD,label,O_RDONLY|O_CLOEXEC);
+                if(fd>=0) {
+                    ssize_t len=read(fd,buf,sizeof(buf)-1);
+                    close(fd);
+                    if(len>0) {
+                        buf[len]=0;
+                        const char *line=strstr(buf,"\nUmask:");
+                        unsigned mask;
+                        if(line && sscanf(line,"\nUmask: %o",&mask)==1 && mask<=0777)
+                            prior=ng_host_call(SYS_umask,mask,0,0,0,0);
+                    }
+                }
+            }
+        }
+#endif
         long result=ng_static_request(listener,&q,&reply.flags,executable);
+#ifndef NG_SCOPED_ABI
+        if(prior>=0) {
+            int saved=errno;
+            ng_host_call(SYS_umask,prior,0,0,0,0);
+            errno=saved;
+        }
+#endif
         ng_status_origin=0;
         #ifndef NG_SCOPED_ABI
         if(result>=0 && q.data.nr==SYS_prctl && q.data.args[0]==NG_JOB_SHM && q.data.args[1]==1) continue;

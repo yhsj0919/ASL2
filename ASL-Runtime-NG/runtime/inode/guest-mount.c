@@ -10,6 +10,7 @@
 struct ng_bridge {
     unsigned refs, nvol, nbind, npeers;
     int writable_image;
+    struct { int pin, number; } pts[32];
     pid_t leader;
     unsigned shm_seq;
     struct { int key, id, fd; size_t size; } shm[16];
@@ -46,6 +47,7 @@ static void ng_mount_release(struct ng_guest_mount *view) {
     if(b && !--b->refs) {
         for(unsigned i=0;i<b->nvol;i++) close(b->volumes[i].fd);
         for(unsigned i=0;i<16;i++) if(b->shm[i].id) close(b->shm[i].fd);
+        for(unsigned i=0;i<32;i++) if(b->pts[i].pin) close(b->pts[i].pin-1);
         free(b);
     }
     if(view->root_bind) close(view->root_bind-1);

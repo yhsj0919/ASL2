@@ -69,6 +69,7 @@ func parse(args []string) (o options) {
 type process struct {
 	User struct {
 		UID, GID       uint32
+		Umask          *uint32
 		AdditionalGids []uint32
 	}
 	Args, Env                 []string
@@ -363,11 +364,38 @@ func (o options) inspect() (*job, error) {
 		}
 	}
 	var network uint64
-	if !hostNetwork && p.Terminal && filepath.Base(o.id) == o.id {
-		var host struct{ NetworkMode string }
+	if !hostNetwork && filepath.Base(o.id) == o.id {
+		var host struct {
+			NetworkMode  string
+			PortBindings map[string][]struct{ HostIP, HostPort string }
+		}
 		engine, _, _ := strings.Cut(root, "/vfs/dir/")
 		if load(filepath.Join(engine, "containers", o.id, "hostconfig.json"), &host) == nil {
-			hostNetwork = host.NetworkMode == "default" || host.NetworkMode == "bridge"
+			if host.NetworkMode == "default" || host.NetworkMode == "bridge" {
+				network |= 1 << 32
+				if len(host.PortBindings) > 0 {
+					if s.Annotations == nil {
+						s.Annotations = make(map[string]string)
+					}
+					if _, ok := s.Annotations["dev.asl.ng.routes"]; ok {
+						return nil, errors.New("conflicting published routes")
+					}
+					var routes []string
+					for key, bindings := range host.PortBindings {
+						number, proto, _ := strings.Cut(key, "/")
+						guest, e := strconv.ParseUint(number, 10, 16)
+						if e != nil || guest == 0 || proto != "tcp" || len(bindings) != 1 || bindings[0].HostIP != "127.0.0.1" {
+							return nil, errors.New("NG requires one explicit 127.0.0.1 TCP mapping per published port")
+						}
+						local, e := strconv.ParseUint(bindings[0].HostPort, 10, 16)
+						if e != nil || local < 1024 {
+							return nil, errors.New("NG expects a fixed unprivileged host port")
+						}
+						routes = append(routes, fmt.Sprintf("B %d %d %d", 0x7f000001, guest, local))
+					}
+					s.Annotations["dev.asl.ng.routes"] = strings.Join(routes, ";")
+				}
+			}
 		}
 	}
 	if hostNetwork && p.Terminal {
@@ -607,11 +635,11 @@ func profile(port uint16, volume bool, network uint64, terminal bool) error {
 		{Code: ret, K: deny}, {Code: load, K: 0}}
 	if terminal {
 		filters = append(filters, syscall.SockFilter{Code: equal, K: syscall.SYS_SETPGID, Jf: 1}, syscall.SockFilter{Code: ret, K: permit})
-		for _, request := range []uint32{syscall.TCGETS, syscall.TCSETS, 0x5403, 0x5404, syscall.TIOCGWINSZ, syscall.TIOCGPGRP, syscall.TIOCSPGRP} {
-			filters = append(filters, syscall.SockFilter{Code: equal, K: syscall.SYS_IOCTL, Jf: 4},
-				syscall.SockFilter{Code: load, K: 24}, syscall.SockFilter{Code: equal, K: request, Jf: 1},
-				syscall.SockFilter{Code: ret, K: permit}, syscall.SockFilter{Code: load, K: 0})
-		}
+	}
+	for _, request := range []uint32{syscall.TCGETS, syscall.TCSETS, 0x5403, 0x5404, syscall.TIOCGWINSZ, syscall.TIOCGPGRP, syscall.TIOCSPGRP, syscall.TIOCGPTN, syscall.TIOCSPTLCK, syscall.TIOCSWINSZ, syscall.TIOCSCTTY, 0x5441 /* TIOCGPTPEER */} {
+		filters = append(filters, syscall.SockFilter{Code: equal, K: syscall.SYS_IOCTL, Jf: 4},
+			syscall.SockFilter{Code: load, K: 24}, syscall.SockFilter{Code: equal, K: request, Jf: 1},
+			syscall.SockFilter{Code: ret, K: permit}, syscall.SockFilter{Code: load, K: 0})
 	}
 	for _, nr := range []uint32{
 		syscall.SYS_READ, syscall.SYS_WRITE, syscall.SYS_READV, syscall.SYS_WRITEV,
@@ -708,7 +736,7 @@ func profile(port uint16, volume bool, network uint64, terminal bool) error {
 		syscall.SockFilter{Code: ret, K: deny},
 		syscall.SockFilter{Code: ret, K: permit},
 	)
-	if port == 0 && (terminal || (volume && network&(1<<34) != 0)) {
+	if port == 0 && (terminal || volume) {
 		// Operations for supervised server jobs only. A missing tracer makes
 		// SECCOMP_RET_TRACE fail closed. No CLONE_PARENT or CLONE_UNTRACED.
 		for _, nr := range []uint32{syscall.SYS_SIGNALFD4, syscall.SYS_WAIT4, syscall.SYS_WAITID, syscall.SYS_GETPGID, syscall.SYS_GETSID, syscall.SYS_SETSID, syscall.SYS_UMASK, syscall.SYS_SETITIMER, syscall.SYS_RT_SIGSUSPEND, syscall.SYS_RT_SIGTIMEDWAIT, syscall.SYS_RT_SIGPENDING, syscall.SYS_CHDIR, syscall.SYS_DUP, syscall.SYS_DUP3, syscall.SYS_PREADV, syscall.SYS_PWRITEV, syscall.SYS_FLOCK} {
@@ -905,6 +933,14 @@ func initJob(dir string) error {
 	if err := syscall.Close(4); err != nil {
 		return err
 	}
+	mask := uint32(0022)
+	if j.Process.User.Umask != nil {
+		mask = *j.Process.User.Umask
+		if mask > 0777 {
+			return errors.New("invalid OCI umask")
+		}
+	}
+	syscall.Umask(int(mask))
 	if j.Port != 0 {
 		return j.inetd()
 	}
