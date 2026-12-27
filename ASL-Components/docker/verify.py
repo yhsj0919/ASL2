@@ -110,6 +110,18 @@ def verify_web(folder, distro, local_only):
         print(distro, "outbound HTTP OK")
 
 
+def verify_ports(folder, distro):
+    text = (folder / f"ports-{distro}.log").read_text(encoding="utf-8-sig")
+    checks = re.findall(r"PORTS CHECK (\d+) ports=(\d+) bytes=(\d+)", text)
+    expected = [(1, 96), (2, 0), (3, 0), (6, 1), (4, 0), (5, 96)]
+    require([(int(i), int(n)) for i, n, _ in checks] == expected, distro + " port lifetime")
+    require(all(int(size) > 16384 for _, n, size in checks if n == "96"), distro + " large view")
+    for marker in ("established", "rebind 128", "inherited", "ports"):
+        require("PORTS PASS " + marker in text, distro + " " + marker)
+    require("TRIAL_ERROR" not in text and f"END {distro} ports code=0" in text, distro + " exit")
+    print(distro, "96 listeners, dup, TCP stream, 128 rebinds, inheritance and SIGKILL OK")
+
+
 def verify_packet(folder, distro):
     text = (folder / f"packet-{distro}.log").read_text(encoding="utf-8-sig")
     require("TRIAL_ERROR" not in text and f"END {distro} packet code=0" in text, distro + " final state")
@@ -241,7 +253,9 @@ if __name__ == "__main__":
     cli.add_argument("--distro", choices=["ubuntu", "debian", "fedora"])
     args = cli.parse_args()
     for distro in ([args.distro] if args.distro else ["ubuntu", "debian", "fedora"]):
-        if args.tag == "packet":
+        if args.tag == "ports":
+            verify_ports(args.logs, distro)
+        elif args.tag == "packet":
             verify_packet(args.logs, distro)
         elif args.tag == "v6":
             verify_v6(args.logs, distro)

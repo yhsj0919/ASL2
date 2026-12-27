@@ -18,14 +18,14 @@ class ContainerTrialActivity : Activity() {
         val test = intent.getStringExtra("test")
         if (packageName != "dev.asl.ng.acceptance" || distribution == null || test == null ||
             distribution !in setOf("ubuntu", "debian", "fedora") ||
-            test !in setOf("packet", "v6", "resume6", "dual", "switch", "live", "lan", "noble", "cli", "pg", "native-pg", "bridge", "web", "client", "linux-languages", "rootless", "engine", "native-uid", "setup-uid", "reset-uid", "caps", "repeat",
+            test !in setOf("ports", "packet", "v6", "resume6", "dual", "switch", "live", "lan", "noble", "cli", "pg", "native-pg", "bridge", "web", "client", "linux-languages", "rootless", "engine", "native-uid", "setup-uid", "reset-uid", "caps", "repeat",
                 "cleanup", "cleanup-engine", "cleanup-uid", "ui-install", "ui-config", "ui-seed", "ui-clean", "ui-check") ||
             !File(cacheDir, "allow-container-$distribution-$test").delete()
         ) {
             finish()
             return
         }
-        if (test in setOf("packet", "v6", "resume6", "dual", "switch", "live", "lan", "noble", "web", "bridge", "cli", "pg", "native-pg")) {
+        if (test in setOf("ports", "packet", "v6", "resume6", "dual", "switch", "live", "lan", "noble", "web", "bridge", "cli", "pg", "native-pg")) {
             try {
                 startForegroundService(android.content.Intent(this, WebTrialService::class.java))
             } catch (e: IllegalStateException) {
@@ -39,17 +39,17 @@ class ContainerTrialActivity : Activity() {
                     else LinuxSpace.distribution(this, distribution)
                 val account = checkNotNull(SpaceAccounts(space).selected())
                 check(account.name() == if (distribution == "ubuntu") "ngfusionqa" else "nguserqa")
-                if (test in setOf("packet", "v6", "resume6", "dual", "switch", "live", "lan", "noble", "web", "bridge", "cli", "pg", "native-pg")) {
+                if (test in setOf("ports", "packet", "v6", "resume6", "dual", "switch", "live", "lan", "noble", "web", "bridge", "cli", "pg", "native-pg")) {
                     kotlinx.coroutines.runBlocking {
                         SpaceEngine.start(space, account.name())
                         try {
                             val api = LocalDocker(space)
-                            if (test == "packet") {
-                                val script = assets.open("container/net-packet.sh").bufferedReader().use { it.readText().replace("\r","") }
+                            if (test == "packet" || test == "ports") {
+                                val script = assets.open("container/net-$test.sh").bufferedReader().use { it.readText().replace("\r","") }
                                 val id = java.util.UUID.randomUUID().toString().take(10)
                                 space.startCommand(listOf("/usr/bin/bash","-c",script,test,account.name(),id),mapOf("LC_ALL" to "C")).use {
                                     it.input().close()
-                                    it.output().bufferedReader().forEachLine { line -> Log.i(tag,"PACKET $line") }
+                                    it.output().bufferedReader().forEachLine { line -> Log.i(tag,"${test.uppercase()} $line") }
                                     check(it.await().succeeded())
                                 }
                                 return@runBlocking
@@ -414,7 +414,7 @@ class ContainerTrialActivity : Activity() {
             } catch (e: Exception) {
                 Log.e(tag, "TRIAL_ERROR $distribution $test", e)
             } finally {
-                if (test in setOf("packet", "v6", "resume6", "dual", "switch", "live", "lan", "noble", "web", "bridge", "cli", "pg", "native-pg")) stopService(android.content.Intent(this, WebTrialService::class.java))
+                if (test in setOf("ports", "packet", "v6", "resume6", "dual", "switch", "live", "lan", "noble", "web", "bridge", "cli", "pg", "native-pg")) stopService(android.content.Intent(this, WebTrialService::class.java))
                 runOnUiThread { finish() }
             }
         }, "ng-container-qa").start()

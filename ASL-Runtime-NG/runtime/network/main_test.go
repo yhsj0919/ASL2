@@ -221,3 +221,31 @@ func TestSocketIdentity(t *testing.T) {
 		t.Fatal("accepted symlink")
 	}
 }
+
+func TestRetiredListenerReleasesBothPorts(t *testing.T) {
+	k := flowKey{src: "test", dst: "server", network: "test", port: 19000}
+	p, e := routePort(k, "127.0.0.1:1", map[flowKey]bool{})
+	if e != nil {
+		t.Fatal(e)
+	}
+	r := flows[k]
+	delete(flows, k)
+	addr := r.tcp.Addr().String()
+	if p != r.udp.LocalAddr().(*net.UDPAddr).Port {
+		t.Fatal("relay ports differ")
+	}
+	r.retire(k)
+	tcp, e := net.Listen("tcp4", addr)
+	if e != nil {
+		t.Fatal(e)
+	}
+	defer tcp.Close()
+	udp, e := net.ListenPacket("udp4", addr)
+	if e != nil {
+		t.Fatal(e)
+	}
+	udp.Close()
+	if _, ok := draining[r]; ok {
+		t.Fatal("unconnected relay retained")
+	}
+}

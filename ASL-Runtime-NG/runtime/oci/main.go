@@ -757,11 +757,18 @@ func (o options) inspect() (*job, error) {
 					}
 					config.Config.ExposedPorts[key] = nil
 				}
+				if managed {
+					routes = append(routes, "E")
+				}
 				for key := range config.Config.ExposedPorts {
 					number, proto, _ := strings.Cut(key, "/")
 					guest, e := strconv.ParseUint(number, 10, 16)
 					if e != nil || guest == 0 || (proto != "tcp" && proto != "udp") {
 						return nil, errors.New("invalid IPv4 endpoint")
+					}
+					// EXPOSE is metadata. Reserve an endpoint before exec only for -p/-P.
+					if managed && len(host.PortBindings[key]) == 0 && !host.PublishAllPorts {
+						continue
 					}
 					g := uint16(guest)
 					if _, ok := ports[g]; !ok {
@@ -843,7 +850,7 @@ func (o options) inspect() (*job, error) {
 				return nil, errors.New("invalid route")
 			}
 			switch {
-			case strings.HasPrefix(line, "B "):
+			case strings.HasPrefix(line, "B "), managed && line == "E":
 				network |= 1 << 34
 			case strings.HasPrefix(line, "N ") && len(live) > 0, strings.HasPrefix(line, "P "):
 				network |= 1 << 33
@@ -1066,6 +1073,11 @@ func profile(port uint16, volume bool, network uint64, terminal, managed bool) e
 	)
 	filters := []syscall.SockFilter{{Code: load, K: 4}, {Code: equal, K: arch, Jt: 1},
 		{Code: ret, K: deny}, {Code: load, K: 0}}
+	if managed {
+		for _, nr := range []uint32{syscall.SYS_CLOSE, syscall.SYS_DUP3} {
+			filters = append(filters, syscall.SockFilter{Code: equal, K: nr, Jf: 1}, syscall.SockFilter{Code: ret, K: 0x7ff00000}) // SECCOMP_RET_TRACE
+		}
+	}
 	if terminal {
 		filters = append(filters, syscall.SockFilter{Code: equal, K: syscall.SYS_SETPGID, Jf: 1}, syscall.SockFilter{Code: ret, K: permit})
 	}
@@ -1104,7 +1116,7 @@ func profile(port uint16, volume bool, network uint64, terminal, managed bool) e
 	if network != 0 {
 		calls := []uint32{syscall.SYS_GETSOCKNAME, syscall.SYS_GETPEERNAME, syscall.SYS_GETSOCKOPT, syscall.SYS_SETSOCKOPT,
 			syscall.SYS_SHUTDOWN, syscall.SYS_RECVFROM, syscall.SYS_RECVMSG, syscall.SYS_DUP, syscall.SYS_DUP3}
-		if uint32(network) != 0 || network&(1<<34) != 0 {
+		if managed || uint32(network) != 0 || network&(1<<34) != 0 {
 			calls = append(calls, syscall.SYS_BIND, syscall.SYS_LISTEN, syscall.SYS_ACCEPT4)
 		}
 		if network&(1<<33) != 0 {

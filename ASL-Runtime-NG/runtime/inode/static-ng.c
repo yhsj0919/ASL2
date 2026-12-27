@@ -249,7 +249,7 @@ static long ng_static_request(int listener, struct seccomp_notif *q, unsigned *f
     if(job && !job->job_root) job=NULL;
     if(nr==SYS_prctl) {
         struct ng_bridge *b=job?job->mounts.bridge:NULL;
-        if(!b || a[0]!=NG_JOB_SHM || !b->nbind) {errno=EPERM;return -1;}
+        if(!b || a[0]!=NG_JOB_SHM || !b->server_mode) {errno=EPERM;return -1;}
         /* The listener serializes the namespace. FD installation is atomic
          * with the reply. IPC_RMID drops the key, existing mappings survive. */
         int vacant=-1;
@@ -445,7 +445,7 @@ static long ng_static_request(int listener, struct seccomp_notif *q, unsigned *f
                 return ng_finish(fd,ioctl(listener,SECCOMP_IOCTL_NOTIF_ADDFD,&add));
             }
             int dns=job->outbound && !strcmp(requested,"/etc/resolv.conf");
-            if(dns || ((job->published_port || (b && b->nbind)) && !strcmp(requested,"/run/ng-accept.so"))) {
+            if(dns || ((job->published_port || (b && b->server_mode)) && !strcmp(requested,"/run/ng-accept.so"))) {
                 if(a[2]&~(unsigned long)(O_CLOEXEC|O_LARGEFILE|O_NOFOLLOW|O_NONBLOCK)) {errno=EROFS;return -1;}
                 int fs=ng_store_open(AT_FDCWD,g_ddnatv_root,O_RDONLY|O_DIRECTORY|O_NOFOLLOW|O_CLOEXEC);
                 if(fs<0) return -1;

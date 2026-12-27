@@ -55,6 +55,7 @@ type member struct {
 	Groups    map[string][]string
 	Requested map[string]string
 	links     map[string]attachment
+	reserved  map[uint16]bool
 	listen6   map[netip.AddrPort]int
 	udp       *net.UDPConn
 	tcp       net.Listener
@@ -232,7 +233,7 @@ func refresh() error {
 				}
 			}
 		}
-		if buf.Len() >= 16384 {
+		if buf.Len() > 8<<20 {
 			return errors.New("route table full")
 		}
 		path := m.view()
@@ -244,9 +245,19 @@ func refresh() error {
 			return err
 		}
 	}
+	for r, k := range draining {
+		if !linked(k) {
+			r.stop()
+			delete(draining, r)
+		}
+	}
 	for k, r := range flows {
 		if !active[k] {
-			r.stop()
+			if linked(k) {
+				r.retire(k)
+			} else {
+				r.stop()
+			}
 			delete(flows, k)
 		}
 	}
@@ -339,11 +350,15 @@ func register(m *member) error {
 	}
 	for _, entry := range entries {
 		name := entry.Name()
-		if strings.HasPrefix(name, ".reply-") || strings.HasPrefix(name, ".bind-") {
+		if strings.HasPrefix(name, ".drop-") || strings.HasPrefix(name, ".reply-") || strings.HasPrefix(name, ".bind-") {
 			if err := os.Remove(filepath.Join(dir, name)); err != nil {
 				return err
 			}
 		}
+	}
+	m.reserved = map[uint16]bool{}
+	for g := range m.Ports {
+		m.reserved[g] = true
 	}
 	m.links = map[string]attachment{}
 	if err := m.restore(); err != nil {
@@ -361,20 +376,33 @@ func register(m *member) error {
 // Watch only the private directory pinned by the supervisor. The gateway
 // chooses the backend, so a request cannot supply a host destination.
 func (m *member) discover() {
+	mu.Lock()
+	defer mu.Unlock()
+	if members[m.ID] != m {
+		return
+	}
 	dir := filepath.Dir(m.view())
 	entries, _ := os.ReadDir(dir)
 	for _, item := range entries {
 		name := item.Name()
-		if !strings.HasPrefix(name, ".bind-") {
+		drop := strings.HasPrefix(name, ".drop-")
+		if !drop && !strings.HasPrefix(name, ".bind-") {
 			continue
 		}
 		n, e := strconv.ParseUint(name[6:], 10, 16)
 		if e != nil || n == 0 {
 			continue
 		}
-		mu.Lock()
 		g := uint16(n)
-		if members[m.ID] == m && m.Ports[g] == 0 && len(m.Ports) < 16 {
+		if members[m.ID] == m && drop && !m.reserved[g] {
+			delete(m.Ports, g)
+			for key := range m.listen6 {
+				if key.Port() == g {
+					delete(m.listen6, key)
+				}
+			}
+			refresh()
+		} else if members[m.ID] == m && !drop && m.Ports[g] == 0 && len(m.Ports) < 65536-1024 {
 			if m.Ports == nil {
 				m.Ports = map[uint16]uint16{}
 			}
@@ -405,7 +433,6 @@ func (m *member) discover() {
 			}
 		}
 		os.Remove(filepath.Join(dir, name))
-		mu.Unlock()
 	}
 }
 func (m *member) watchBinds() func() {
@@ -420,7 +447,7 @@ func (m *member) watchBinds() func() {
 					if e != nil {
 						return
 					}
-					if strings.Contains(string(buf[:n]), ".bind-") {
+					if strings.Contains(string(buf[:n]), ".bind-") || strings.Contains(string(buf[:n]), ".drop-") {
 						m.discover()
 					}
 				}
@@ -628,6 +655,10 @@ func (m *member) serveDNS() {
 		}
 		go func() {
 			defer func() { <-slots }()
+			if n == 3 && from.IP.IsLoopback() && string(buf[:n]) == "NGP" {
+				m.discover()
+				return
+			}
 			if a := m.answer(buf[:n]); len(a) > 0 {
 				m.udp.WriteToUDP(a, from)
 			}

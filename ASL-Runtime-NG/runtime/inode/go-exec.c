@@ -27,6 +27,9 @@ struct ng_go_task {
     unsigned short loopback_port;
     unsigned short published_port;
     int outbound;
+    unsigned pending_port;
+    ino_t pending_socket;
+    int check_close;
     struct ng_nl_call netlink;
     struct ng_guest_mount mounts;
     struct ng_name_call socket_name;
@@ -93,8 +96,18 @@ static void ng_go_peer(pid_t tid,struct ng_name_call *call,long result) {
 #include <dirent.h>
 // Only read atomically published records below the pinned network directory.
 // Refresh on lookup and connect so a running client observes replacements.
+static int ng_grow_routes(void **rows,unsigned *cap,unsigned count,size_t stride){
+    if(count<*cap)return 1;
+    if(*cap>=1048576)return 0;
+    unsigned next=*cap?*cap*2:16;
+    void *p=realloc(*rows,next*stride);
+    if(!p)return 0;
+    *rows=p;*cap=next;return 1;
+}
+#define NG_ROUTE_SPACE(b,field,count) ng_grow_routes((void**)&(b)->field,&(b)->field##_cap,count,sizeof(*(b)->field))
 static void ng_live_peers(struct ng_bridge *b) {
     if(!b || !b->network_count) return;
+    b->nbind=b->declared;
     b->nbind6=b->nprefix6=b->n6=b->dns_port=b->nsubnets=b->npeers=0;
     b->hosts[0]=0;
     size_t len=0;
@@ -108,7 +121,7 @@ static void ng_live_peers(struct ng_bridge *b) {
         // connect may replace routes while directory enumeration is in flight.
         int snapshot=ng_host_call(SYS_openat,fd,"routes",O_RDONLY|O_NOFOLLOW|O_NONBLOCK|O_CLOEXEC,0,0);
         int single=snapshot>=0;
-        while(b->npeers<64) {
+        while(1) {
             int f;
             if(single){
                 if(snapshot<0)break;
@@ -120,17 +133,27 @@ static void ng_live_peers(struct ng_bridge *b) {
                 f=ng_host_call(SYS_openat,fd,ent->d_name,O_RDONLY|O_NOFOLLOW|O_NONBLOCK|O_CLOEXEC,0,0);
             }
             if(f<0) continue;
-            char buf[16384],name[64],*save=NULL;
-            ssize_t n=read(f,buf,sizeof(buf)-1);
+            char name[64],*save=NULL;
+            struct stat st;
+            if(fstat(f,&st)||st.st_size<1||st.st_size>8388608){close(f);continue;}
+            size_t size=st.st_size,used=0;
+            char *buf=malloc(size+1);
+            if(!buf){close(f);continue;}
+            while(used<size){
+                ssize_t n=read(f,buf+used,size-used);
+                if(n<0 && errno==EINTR)continue;
+                if(n<=0)break;
+                used+=n;
+            }
             close(f);
-            if(n<=0) continue;
-            buf[n]=0;
-            for(char *line=strtok_r(buf,"\n",&save);line && b->npeers<64;line=strtok_r(NULL,"\n",&save)) {
+            if(used!=size){free(buf);continue;}
+            buf[used]=0;
+            for(char *line=strtok_r(buf,"\n",&save);line;line=strtok_r(NULL,"\n",&save)) {
                 unsigned ip,g,h,dest;
                 if(sscanf(line,"B %u %u %u",&ip,&g,&h)==3 && ip>>24==127 && g && g<=65535 && h>=1024 && h<=65535){
                     unsigned i=0;
                     while(i<b->nbind && b->binds[i].guest!=g)i++;
-                    if(i==b->nbind && i<16){
+                    if(i==b->nbind && NG_ROUTE_SPACE(b,binds,i)){
                         b->binds[i].ip=ip;b->binds[i].guest=g;b->binds[i].host=h;b->nbind++;
                     }
                     continue;
@@ -138,7 +161,7 @@ static void ng_live_peers(struct ng_bridge *b) {
                 char addr6[48];
                 unsigned any,local,self;
                 if(sscanf(line,"L %47s %u %u %u %u %u",addr6,&g,&h,&any,&local,&self)==6 &&
-                   any>=1024 && any<=65535 && local>=1024 && local<=65535 && self>=1024 && self<=65535 && g && g<=65535 && h>=1024 && h<=65535 && b->nbind6<128){
+                   any>=1024 && any<=65535 && local>=1024 && local<=65535 && self>=1024 && self<=65535 && g && g<=65535 && h>=1024 && h<=65535 && NG_ROUTE_SPACE(b,binds6,b->nbind6)){
                     unsigned i=b->nbind6;
                     if(inet_pton(AF_INET6,addr6,b->binds6[i].ip)==1){
                         b->binds6[i].guest=g;b->binds6[i].host=h;
@@ -164,7 +187,7 @@ static void ng_live_peers(struct ng_bridge *b) {
                     if(!g)continue;
                     unsigned i=0;
                     while(i<b->n6 && (memcmp(b->peers6[i].ip,raw,16)||b->peers6[i].guest!=g))i++;
-                    if(i==b->n6 && i<64){
+                    if(i==b->n6 && NG_ROUTE_SPACE(b,peers6,i)){
                         memcpy(b->peers6[i].ip,raw,16);b->peers6[i].guest=g;b->peers6[i].host=h;b->n6++;
                     }
                     continue;
@@ -190,11 +213,12 @@ static void ng_live_peers(struct ng_bridge *b) {
                 if(!g) continue;
                 unsigned i=0;
                 while(i<b->npeers && (b->peers[i].ip!=ip || b->peers[i].guest!=g)) i++;
-                if(i<b->npeers) continue;
+                if(i<b->npeers || !NG_ROUTE_SPACE(b,peers,i)) continue;
                 b->npeers++;
                 b->peers[i].ip=ip;b->peers[i].dest=dest;
                 b->peers[i].guest=g;b->peers[i].host=h;
             }
+            free(buf);
         }
         if(snapshot>=0)close(snapshot);
         closedir(dir);
@@ -202,22 +226,90 @@ static void ng_live_peers(struct ng_bridge *b) {
 }
 // Request a backend from the gateway in the pinned per-container directory.
 // Only a route committed by the gateway is authoritative.
-static void ng_discover_bind(struct ng_bridge *b,unsigned port){
-    if(!b || b->network_count!=1 || !port || b->nbind>=16)return;
-    for(unsigned i=0;i<b->nbind;i++)if(b->binds[i].guest==port)return;
+static void ng_port_request(struct ng_bridge *b,unsigned port,int drop){
+    if(!b || b->network_count!=1 || !port)return;
+    if(!drop)for(unsigned i=0;i<b->nbind;i++)if(b->binds[i].guest==port)return;
     ng_live_peers(b);
     if(!b->dns_port)return;
     char path[40];
-    snprintf(path,sizeof(path),".bind-%u",port);
+    snprintf(path,sizeof(path),drop?".drop-%u":".bind-%u",port);
     int fd=ng_host_call(SYS_openat,b->live_dir[0],path,O_CREAT|O_WRONLY|O_EXCL|O_CLOEXEC|O_NOFOLLOW,0600,0);
     if(fd>=0)close(fd);
-    for(unsigned i=0;i<100;i++){
+    // A hint only: the gateway reads the request from its pinned view.
+    // No addresses, credentials or port numbers travel in this datagram.
+    int wake=ng_host_call(SYS_socket,AF_INET,SOCK_DGRAM|SOCK_CLOEXEC|SOCK_NONBLOCK,0,0,0);
+    if(wake>=0){
+        struct sockaddr_in local={.sin_family=AF_INET,.sin_port=htons(b->dns_port),.sin_addr.s_addr=htonl(INADDR_LOOPBACK)};
+        if(!ng_host_call(SYS_connect,wake,&local,sizeof(local),0,0))
+            ng_host_call(SYS_write,wake,"NGP",3,0,0);
+        close(wake);
+    }
+    for(unsigned i=0;i<200;i++){
         int f=ng_host_call(SYS_openat,b->live_dir[0],path,O_PATH|O_CLOEXEC|O_NOFOLLOW,0,0);
         if(f<0)break;
         close(f);
-        usleep(2000);
+        usleep(i<10?250:1000);
     }
     ng_live_peers(b);
+}
+// A socket can survive close through dup, fork, or a shared files table.
+// Scan the live job only when a tracked socket is closed or a task exits.
+static ino_t ng_socket_ino(pid_t tid,int fd){
+    struct stat st;
+    char path[80];
+    snprintf(path,sizeof(path),"/proc/%d/fd/%d",tid,fd);
+    if(ng_host_call(SYS_newfstatat,AT_FDCWD,path,&st,0,0)||!S_ISSOCK(st.st_mode))return 0;
+    return st.st_ino;
+}
+static void ng_listener_sweep(struct ng_bridge *b,pid_t exiting){
+    if(!b || !b->listeners)return;
+    for(struct ng_listener *p=b->listeners;p;p=p->next)p->seen=0;
+    for(struct ng_go_task *t=ng_go_tasks;t;t=t->next){
+        if(t->mounts.bridge!=b||t->tid==exiting)continue;
+        char path[64];
+        snprintf(path,sizeof(path),"/proc/%d/fd",t->tid);
+        int fd=ng_host_call(SYS_openat,AT_FDCWD,path,O_RDONLY|O_DIRECTORY|O_CLOEXEC,0,0);
+        if(fd<0){if(errno==ENOENT)continue;return;}
+        DIR *dir=fdopendir(fd);
+        if(!dir){close(fd);return;}
+        struct dirent *ent;
+        while((ent=readdir(dir))){
+            if(ent->d_name[0]=='.')continue;
+            struct stat st;
+            if(ng_host_call(SYS_newfstatat,fd,ent->d_name,&st,0,0)||!S_ISSOCK(st.st_mode))continue;
+            for(struct ng_listener *p=b->listeners;p;p=p->next)if(p->inode==st.st_ino)p->seen=1;
+        }
+        closedir(dir);
+    }
+    struct ng_listener **at=&b->listeners;
+    while(*at){
+        struct ng_listener *p=*at;
+        if(p->seen){at=&p->next;continue;}
+        unsigned port=p->port;
+        *at=p->next;free(p);
+        for(p=b->listeners;p && p->port!=port;p=p->next){}
+        if(!p)ng_port_request(b,port,1);
+    }
+}
+static void ng_listener_start(struct ng_go_task *t,int fd,unsigned port){
+    struct ng_bridge *b=t->mounts.bridge;
+    if(!b || !b->dns_port || !port)return;
+    t->pending_socket=ng_socket_ino(t->tid,fd);
+    t->pending_port=port;
+}
+static void ng_listener_result(struct ng_go_task *t,long result){
+    struct ng_bridge *b=t->mounts.bridge;
+    unsigned port=t->pending_port;
+    t->pending_port=0;
+    if(!b)return;
+    if(result==0 && t->pending_socket){
+        struct ng_listener *p=calloc(1,sizeof(*p));
+        if(p){p->inode=t->pending_socket;p->port=port;p->next=b->listeners;b->listeners=p;}
+    }else if(result<0){
+        struct ng_listener *p=b->listeners;
+        while(p && p->port!=port)p=p->next;
+        if(!p)ng_port_request(b,port,1);
+    }
 }
 // Guest IPv6 destinations terminate on the network adapter's dual-stack relay.
 static int ng_v6_route(pid_t tid,struct user_pt_regs *regs,struct ng_bridge *b,int arg,struct sockaddr_in6 *ip6,int outbound,int *error){
@@ -227,7 +319,7 @@ static int ng_v6_route(pid_t tid,struct user_pt_regs *regs,struct ng_bridge *b,i
         const unsigned char *raw=ip6->sin6_addr.s6_addr;
         if(regs->regs[8]==SYS_bind){
             for(int retry=0;!b->dns_port && retry<4;retry++){usleep(1000);ng_live_peers(b);}
-            ng_discover_bind(b,port);
+            ng_port_request(b,port,0);
         }
         if(regs->regs[8]==SYS_sendto && port>=1024 && IN6_IS_ADDR_LOOPBACK(&ip6->sin6_addr)){
             char path[64];
@@ -258,6 +350,7 @@ static int ng_v6_route(pid_t tid,struct user_pt_regs *regs,struct ng_bridge *b,i
             }
         }
         if(mapped){
+            if(regs->regs[8]==SYS_bind)ng_listener_start(ng_go_task_of(tid),regs->regs[0],port);
             ip6->sin6_addr=in6addr_loopback;
             ip6->sin6_port=htons(mapped);ip6->sin6_scope_id=0;
             uintptr_t at=(regs->sp-256)&~(uintptr_t)15;
@@ -286,15 +379,17 @@ static int ng_job_plan(struct ng_guest_mount *view,int fs,const char *root,char 
             int fd=ng_dir_beneath(fs,path);
             if(fd<0) return -1;
             b->live_dir[b->network_count++]=fd;
+        } else if(!legacy && !strcmp(line,"E")) {
+            b->server_mode=1;
         } else if(!legacy && !strcmp(line,"W")) {
             if(b->writable_image) return -1;
             b->writable_image=1;
         } else if(!legacy && sscanf(line,"B %u %u %u%c",&ip,&g,&h,&tail)==3) {
-            if(b->nbind>=16 || ip>>24!=127 || g<1 || g>65535 || h<1024 || h>65535) return -1;
+            if(!NG_ROUTE_SPACE(b,binds,b->nbind) || ip>>24!=127 || g<1 || g>65535 || h<1024 || h>65535) return -1;
             unsigned i=b->nbind++;
             b->binds[i].ip=ip;b->binds[i].guest=g;b->binds[i].host=h;
         } else if(!legacy && sscanf(line,"P %u %u %u %u %63[a-zA-Z0-9_.-]%c",&ip,&g,&dest,&h,name,&tail)==5) {
-            if(b->npeers>=64 || ip>>24!=127 || dest>>24!=127 || g<1 || g>65535 || h<1024 || h>65535) return -1;
+            if(!NG_ROUTE_SPACE(b,peers,b->npeers) || ip>>24!=127 || dest>>24!=127 || g<1 || g>65535 || h<1024 || h>65535) return -1;
             unsigned i=b->npeers++;
             b->peers[i].ip=ip;b->peers[i].guest=g;b->peers[i].dest=dest;b->peers[i].host=h;
             size_t n=strlen(b->hosts);
@@ -330,6 +425,8 @@ static int ng_job_plan(struct ng_guest_mount *view,int fs,const char *root,char 
             b->volumes[b->nvol++].fd=fd;
         }
     }
+    b->declared=b->nbind;
+    if(b->nbind)b->server_mode=1;
     return 0;
 }
 static int ng_job_prepare(pid_t tid,const __u64 *args) {
@@ -523,7 +620,7 @@ static int ng_translate_go_exec(pid_t pid,struct user_pt_regs *regs) {
         int prefix=0;
         for(int i=0;i<10;i++) {
             if((i==3 || i==4) && !task->published_port &&
-               (!task->mounts.bridge || !task->mounts.bridge->nbind)) continue;
+               (!task->mounts.bridge || !task->mounts.bridge->server_mode)) continue;
             if(i==6) {if(!*script){out[prefix++]=original[0];continue;} words[i]=program;}
             if(!words[i] || !*words[i]) continue;
             size_t len=strlen(words[i])+1;
@@ -627,6 +724,7 @@ static int ng_go_events(pid_t root,int *status,int *done,int draining) {
             if(tid==root) {*status=event;*done=1;}
             struct ng_go_task *ended=ng_go_task_of(tid);
             struct ng_bridge *job=ended?ended->mounts.bridge:NULL;
+            if(job && job->leader!=tid)ng_listener_sweep(job,tid);
             if(job && job->leader==tid) {
                 job->leader=0;
                 for(struct ng_go_task *t=ng_go_tasks;t;t=t->next)
@@ -656,6 +754,7 @@ static int ng_go_events(pid_t root,int *status,int *done,int draining) {
                 struct ng_go_task *t=ng_go_task_of(other?other:tid);
                 if(!t) return -1;
                 if(t->tid!=tid) {ng_go_forget(tid);t->tid=tid;}
+                ng_listener_sweep(t->mounts.bridge,0);
                 if(t->pending) {free(t->image);t->image=t->pending;t->pending=NULL;}
                 if(t->job_root) {
                     if(!t->mounts.rooted && t->mounts.bridge) t->mounts.bridge->leader=tid;
@@ -783,6 +882,8 @@ static int ng_go_events(pid_t root,int *status,int *done,int draining) {
             int changed=0;
             if(returning) {
                 signal=0;
+                if(current->pending_port)ng_listener_result(current,(long)regs.regs[0]);
+                if(current->check_close){current->check_close=0;ng_listener_sweep(current->mounts.bridge,0);}
                 if(current->mounts.changing) ng_mount_started(&current->mounts,(long)regs.regs[0]);
                 if(current->path_errno) {
                     regs.regs[0]=-(long)current->path_errno;
@@ -794,6 +895,15 @@ static int ng_go_events(pid_t root,int *status,int *done,int draining) {
                 else if(current->socket_name.op) ng_socket_return(tid,&current->socket_name,regs.regs[0]);
                 if(current->netlink.op) ng_nl_output(tid,&current->netlink,regs.regs[0]);
             } else switch(regs.regs[8]) {
+            case SYS_close: case SYS_dup3:{
+                struct ng_bridge *b=current->mounts.bridge;
+                if(b && b->listeners){
+                    ino_t ino=ng_socket_ino(tid,regs.regs[regs.regs[8]==SYS_dup3?1:0]);
+                    for(struct ng_listener *p=b->listeners;p;p=p->next)
+                        if(p->inode==ino){current->check_close=1;break;}
+                }
+                break;
+            }
             case SYS_kill: {
                 /* Only a live task in this exact inherited job can be addressed.
                  * Never forward wildcard/group signals to Android. */
@@ -903,7 +1013,7 @@ static int ng_go_events(pid_t root,int *status,int *done,int draining) {
                             }
                             if(!managed && !h && current->outbound && (ip>>24!=127 || ip==INADDR_LOOPBACK)) break;
                         } else if(!ip || ip==INADDR_LOOPBACK) {
-                            if(!ip)ng_discover_bind(b,port);
+                            if(!ip)ng_port_request(b,port,0);
                             if(port==current->loopback_port) h=current->published_port;
                             if(b) for(unsigned i=0;i<b->nbind;i++) if(b->binds[i].guest==port) {
                                 to=b->binds[i].ip;h=b->binds[i].host;break;
@@ -914,6 +1024,7 @@ static int ng_go_events(pid_t root,int *status,int *done,int draining) {
                             dest.sin_addr.s_addr=htonl(to);
                             dest.sin_port=htons(h);
                             if(regs.sp>256 && ng_guest_copy(tid,&dest,addr,sizeof(dest),1)==sizeof(dest)) {
+                                if(regs.regs[8]==SYS_bind)ng_listener_start(current,regs.regs[0],port);
                                 regs.regs[1]=addr;changed=1;break;
                             }
                         }
@@ -936,7 +1047,7 @@ static int ng_go_events(pid_t root,int *status,int *done,int draining) {
             }
         }
         int request=(reason==PTRACE_EVENT_STOP && WSTOPSIG(event)!=SIGTRAP)?PTRACE_LISTEN:PTRACE_CONT;
-        if(current && (current->socket_name.op || current->path_errno || current->netlink.op ||
+        if(current && (current->check_close || current->pending_port || current->socket_name.op || current->path_errno || current->netlink.op ||
                        current->mounts.changing) &&
            request==PTRACE_CONT) request=PTRACE_SYSCALL;
         if(ptrace(request,tid,NULL,(void*)(uintptr_t)signal)<0 && errno!=ESRCH) return -1;

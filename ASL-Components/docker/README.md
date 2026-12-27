@@ -1,5 +1,11 @@
 # ASL 的本机 Docker 组件
 
+## 动态监听回收验收
+
+在独立验收空间同步 ng-oci、ng-network 和 NG hook。使用 Ubuntu 24.04 兼容的 ARM64 工具链执行 `gcc qa-ports.c -o ngports`，将结果放到空间内的 `/tmp/ngports`。准备 ubuntu:24.04 以及空闲的 172.30.87.0/24 和 fd42:87::/64，通过独立包一次性授权运行 `ports`。服务不使用 EXPOSE 或 -p。
+
+用例在服务仍运行时从网关的已提交视图核对端口数，依次为 96、0、0、1、0、96，最后执行 docker kill 并检查视图消失。按验收进程保存 ports-ubuntu.log、ports-debian.log、ports-fedora.log，执行 `python verify.py 日志目录 ports`。
+
 ## IPv6 UDP、未声明端口和跨设备入站
 
 1. 同步当前 NG hook、ng-network 和 ng-oci，使用独立验收包。用 ARM64 Ubuntu 24.04 兼容工具链执行 `gcc qa-packet.c -o ng6packet`，放到空间的 `/tmp/ng6packet`。准备 ubuntu:24.04 和空闲的 172.30.86.0/24、fd42:86::/64。
@@ -101,7 +107,7 @@ docker compose -p ng-local-demo -f compose.yaml down --timeout 5
 
 在 ASL 的 Compose 入口选择 [bridge.yaml](qa-assets/container/bridge.yaml)。独立组件调用 Docker Compose 的 config，NG 的 [GuestBridge](../../ASL-Runtime-NG/runtime/android/dev/asl/ng/runtime/GuestBridge.kt) 读取标准化配置，编排项目地址、同网服务名、TCP 转发和卷。Docker 按转换后的配置创建容器，NG 监督器固定卷目录并执行路由检查。ASL 展示发布范围和卷路径。
 
-- 支持短写和长写 ports，固定宿主 TCP 端口 1024 至 65535。省略 IP 也仅绑定 IPv4 回环。单服务最多 16 个端口，不能重复发布同一个目标端口。expose 用于内部服务，要求端口至少 1024。
+- 支持短写和长写 ports，固定宿主 TCP 端口 1024 至 65535。省略 IP 也仅绑定 IPv4 回环。旧导入路径受 16 KiB 静态启动清单总容量限制，不能重复发布同一个目标端口。expose 用于内部服务，要求端口至少 1024。
 - 每个项目按服务名生成独立的 127/8 地址。只有共享网络且显式声明端口的服务进入对端表，每个服务最多 64 条。通过客体 /etc/hosts 提供名称。当前只支持单实例和静态地址表，不支持独立网卡、网桥广播、动态 DNS、IPAM、UDP、IPv6 或外部网络。不要对不可信任务使用。宿主本机仍可能访问对应回环地址。
 - 兼容范围是经 ASL 导入的 Compose 项目。直接在终端将原文件交给未适配的 CLI 不经过此转换。实际使用 host 网络承载，docker port 和 docker network 不显示 NG 的映射和虚拟网桥。
 - 一个容器最多 16 个本地命名卷，使用互不嵌套的绝对路径。支持默认复制和显式 nocopy。拒绝只读卷、宿主绑定、自定义卷驱动、外部卷和子路径。Docker down 保留数据，down -v 删除项目卷。

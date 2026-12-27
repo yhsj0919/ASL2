@@ -85,9 +85,6 @@ func translate(config obj) error {
 				ports[g] = 0
 			}
 		}
-		if len(ports) > 16 {
-			return errors.New("too many bindings")
-		}
 		eps = append(eps, endpoint{name, ip, nets, ports})
 	}
 	if len(eps) == 0 {
@@ -130,8 +127,8 @@ func translate(config obj) error {
 				lines = append(lines, fmt.Sprintf("P %d %d %d %d %s", p.ip, g, addr, h, p.name))
 			}
 		}
-		if len(lines)-len(e.ports) > 64 {
-			return errors.New("too many peers")
+		if len(strings.Join(lines, ";"))+5 >= 16384 {
+			return errors.New("static routes exceed job manifest capacity")
 		}
 		sort.Strings(lines)
 		if len(lines) > 0 {

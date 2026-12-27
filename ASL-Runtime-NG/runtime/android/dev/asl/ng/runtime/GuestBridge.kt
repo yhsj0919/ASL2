@@ -59,7 +59,6 @@ object GuestBridge {
                     ports.putIfAbsent(port,0)
                 }
             }
-            if (ports.size > 16) reject("单服务最多 16 个端口")
             Endpoint(name,address(project,name),groups,ports)
         }
         if (endpoints.isEmpty()) return false
@@ -77,7 +76,8 @@ object GuestBridge {
                     routes.add("P ${p.ip} $port ${if(host==0) p.ip else 0x7f000001} ${if(host==0) port else host} ${p.service}")
                 }
             }
-            if (routes.size - e.ports.size > 64) reject("单服务最多 64 条对端路由")
+            if (routes.sumOf { it.toByteArray().size + 1 } + 4 >= 16384)
+                reject("静态路由超过启动清单容量，请使用动态网桥")
             val annotations = service.optJSONObject("annotations") ?: JSONObject()
             if (annotations.has("dev.asl.ng.publish") || annotations.has("dev.asl.ng.inetd"))
                 reject("网桥请使用 ports 或 expose")

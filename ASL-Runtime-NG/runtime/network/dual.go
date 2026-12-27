@@ -218,6 +218,37 @@ type relay struct {
 }
 
 var flows = map[flowKey]*relay{}
+var draining = map[*relay]flowKey{}
+
+func linked(k flowKey) bool {
+	src, dst := members[k.src], members[k.dst]
+	if src == nil || dst == nil {
+		return false
+	}
+	if k.network == "::1" {
+		return true
+	}
+	_, a := src.links[k.network]
+	_, b := dst.links[k.network]
+	return a && b
+}
+
+// Listener close stops new traffic. Accepted TCP streams live until EOF
+// or until an endpoint leaves this network.
+func (r *relay) retire(k flowKey) {
+	r.lock.Lock()
+	defer r.lock.Unlock()
+	r.closed = true
+	r.tcp.Close()
+	r.udp.Close()
+	for c := range r.conns {
+		if _, ok := c.(*net.TCPConn); ok {
+			draining[r] = k
+		} else {
+			c.Close()
+		}
+	}
+}
 
 func (r *relay) track(c net.Conn) bool {
 	r.lock.Lock()
@@ -229,7 +260,18 @@ func (r *relay) track(c net.Conn) bool {
 	r.conns[c] = true
 	return true
 }
-func (r *relay) drop(c net.Conn) { r.lock.Lock(); delete(r.conns, c); r.lock.Unlock(); c.Close() }
+func (r *relay) drop(c net.Conn) {
+	r.lock.Lock()
+	delete(r.conns, c)
+	done := r.closed && len(r.conns) == 0
+	r.lock.Unlock()
+	c.Close()
+	if done {
+		mu.Lock()
+		delete(draining, r)
+		mu.Unlock()
+	}
+}
 func (r *relay) stop() {
 	r.lock.Lock()
 	defer r.lock.Unlock()

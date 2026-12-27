@@ -7,22 +7,25 @@
 #include <sched.h>
 /* Shared only by tasks inheriting a pinned OCI root. The supervisor
  * handles creation, inheritance and exit on its single wait loop. */
+struct ng_listener {ino_t inode; unsigned port,seen; struct ng_listener *next;};
 struct ng_bridge {
+    struct ng_listener *listeners;
+    unsigned server_mode,declared,binds_cap,binds6_cap,peers_cap,peers6_cap;
     unsigned refs, nvol, nbind, npeers;
     int writable_image, live_dir[8];
     unsigned network_count, dns_port, nsubnets,n6;
     unsigned nbind6, nprefix6;
     struct {unsigned char ip[16];unsigned bits;} prefixes6[64];
-    struct {unsigned char ip[16];unsigned short guest,host,any,local,self;} binds6[128];
-    struct {unsigned char ip[16];unsigned short guest,host;} peers6[64];
+    struct {unsigned char ip[16];unsigned short guest,host,any,local,self;} *binds6;
+    struct {unsigned char ip[16];unsigned short guest,host;} *peers6;
     struct {unsigned base,mask;} subnets[64];
     struct { int pin, number; } pts[32];
     pid_t leader;
     unsigned shm_seq;
     struct { int key, id, fd; size_t size; } shm[16];
     struct { int fd; char target[128]; } volumes[16];
-    struct { unsigned ip; unsigned short guest,host; } binds[16];
-    struct { unsigned ip,dest; unsigned short guest,host; } peers[64];
+    struct { unsigned ip; unsigned short guest,host; } *binds;
+    struct { unsigned ip,dest; unsigned short guest,host; } *peers;
     char hosts[4096];
 };
 static int ng_bridge_volume(struct ng_bridge *b,char *path) {
@@ -55,6 +58,8 @@ static void ng_mount_release(struct ng_guest_mount *view) {
         for(unsigned i=0;i<16;i++) if(b->shm[i].id) close(b->shm[i].fd);
         for(unsigned i=0;i<32;i++) if(b->pts[i].pin) close(b->pts[i].pin-1);
         for(unsigned i=0;i<b->network_count;i++) close(b->live_dir[i]);
+        while(b->listeners){struct ng_listener *next=b->listeners->next;free(b->listeners);b->listeners=next;}
+        free(b->binds);free(b->binds6);free(b->peers);free(b->peers6);
         free(b);
     }
     if(view->root_bind) close(view->root_bind-1);

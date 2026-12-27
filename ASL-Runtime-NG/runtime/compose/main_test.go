@@ -2,6 +2,7 @@ package main
 
 import (
 	"encoding/json"
+	"strconv"
 	"strings"
 	"testing"
 )
@@ -16,6 +17,23 @@ func sample() obj {
 	}
 	return spec
 }
+func TestManyPorts(t *testing.T) {
+	s := sample()
+	db := object(object(s["services"])["db"])
+	var ports []any
+	for i := 19000; i < 19096; i++ {
+		ports = append(ports, strconv.Itoa(i))
+	}
+	db["expose"] = ports
+	if err := translate(s); err != nil {
+		t.Fatal(err)
+	}
+	web := object(object(s["services"])["web"])
+	if strings.Count(object(web["annotations"])["dev.asl.ng.routes"].(string), " db") != 96 {
+		t.Fatal("missing peer routes")
+	}
+}
+
 func TestRoutes(t *testing.T) {
 	s := sample()
 	if err := translate(s); err != nil {
