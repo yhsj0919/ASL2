@@ -32,7 +32,8 @@ class AccelerometerActivity : ComponentActivity() {
     override fun onCreate(state: Bundle?) {
         super.onCreate(state)
         qa = packageName == "dev.asl.ng.acceptance" && intent.getBooleanExtra("accelerometerTrial", false)
-        val distro = if (qa) intent.getStringExtra("distro") else null
+        val distro = intent.getStringExtra("distribution")?.takeIf { it == "debian" || it == "fedora" }
+            ?: if (qa) intent.getStringExtra("distro") else null
         space = if (distro == null) LinuxSpace(this, intent.getIntExtra("space", 1)) else LinuxSpace.distribution(this, distro)
         devices = SpaceDevices.get(this)
         if (qa) label = "运行加速度计验收"

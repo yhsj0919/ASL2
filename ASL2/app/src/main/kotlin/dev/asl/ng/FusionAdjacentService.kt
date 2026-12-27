@@ -37,6 +37,7 @@ class FusionAdjacentService : Service(), Choreographer.VsyncCallback {
         const val TEXT = 12
         const val SERVER_FRAME = 13
         const val MINIMIZE = 14
+        const val SCENE = 15
         private val guestSlot = ReentrantLock()
     }
 
@@ -94,6 +95,10 @@ class FusionAdjacentService : Service(), Choreographer.VsyncCallback {
                 CLOSE_WINDOW -> {
                     if (x11 && id != 0L) Compositor.nativeCloseToplevel(id)
                     else if (!x11 && started) Compositor.nativeCloseFocusedToplevel()
+                }
+                SCENE -> if (drawing) {
+                    if (message.arg1 == 0) Compositor.nativeSetCursorComposite(message.arg2 != 0)
+                    else Compositor.nativeSendSceneInput(message.arg1, message.arg2, data.getInt("second"))
                 }
                 POINTER -> {
                     if (drawing && x11 && id != 0L)

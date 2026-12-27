@@ -129,7 +129,7 @@ internal fun SpaceDashboard(
     ) {
         item(span = { GridItemSpan(maxLineSpan) }) {
             Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
-                Text("${spaces.size} 个空间  ·  Android 可用 $available", Modifier.padding(start = 4.dp).weight(1f),
+                Text("${spaces.size} 个空间  ·  共享存储可用 $available", Modifier.padding(start = 4.dp).weight(1f),
                     color = colors.onSurface.copy(alpha = .62f), style = MiuixTheme.textStyles.body2)
                 val context = androidx.compose.ui.platform.LocalContext.current
                 val activity = context as? android.app.Activity
@@ -186,7 +186,7 @@ private fun SpaceCard(item: HomeSpace, active: Boolean, enabled: Boolean) {
                     "Docker".takeIf { item.id in engines }).joinToString(" · ")
                 val status = if (running.isBlank()) colors.onSurface.copy(alpha = .4f) else colors.primary
                 Box(Modifier.size(7.dp).background(status, CircleShape))
-                Text(running.ifBlank { "未启动" }, Modifier.weight(1f).padding(start = 8.dp),
+                Text(running.ifBlank { "就绪" }, Modifier.weight(1f).padding(start = 8.dp),
                     style = MiuixTheme.textStyles.body2, color = colors.onSurface.copy(alpha = .7f))
                 if (active) Text("当前空间", style = MiuixTheme.textStyles.body2, color = colors.primary)
             }

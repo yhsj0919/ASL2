@@ -13,6 +13,7 @@ internal object KdeInstallation {
     private const val PACKAGES = "asl-desktop-packages"
     private const val CACHE = "/var/cache/asl-desktop"
     private val desktop = listOf(
+        "qt6-translations-l10n", "kf6-breeze-icon-theme",
         "plasma-desktop", "plasma-workspace", "kscreen", "systemsettings", "plasma-pa",
         "dolphin", "kio-extras", "konsole", "kate", "ark", "kde-spectacle",
         "xdg-desktop-portal", "xdg-desktop-portal-kde", "xdg-user-dirs", "qt6-wayland",
@@ -32,6 +33,31 @@ internal object KdeInstallation {
     @Throws(IOException::class)
     fun ready(space: LinuxSpace) =
         space.guestPath("$CACHE/installed-v1").isFile && KdeDesktopActivity.missingPrograms(space).isEmpty()
+
+    fun repairLanguage(context: Context, space: LinuxSpace, progress: Consumer<String>) {
+        SpaceInitialization.apply(context, space, progress)
+        UbuntuPackages.transact(context, space, progress) {
+            refresh()
+            progress.accept("正在恢复 KDE 中文翻译和图标")
+            // On minimal images dpkg excluded translations, including those in
+            // separate -data packages. Repair only missing catalog owners.
+            val info = space.guestPath("/var/lib/dpkg/info")
+            val installed = info.listFiles().orEmpty().mapNotNull { file ->
+                val name = file.name.removeSuffix(".md5sums")
+                if (!file.name.endsWith(".md5sums") ||
+                    !name.matches(Regex("(plasma|libkf6|libplasma|kde|dolphin|kate|kscreen|kio|milou|konsole|ark|systemsettings|xdg-desktop-portal-kde|kirigami|polkit-kde)[a-z0-9+.-]*"))) return@mapNotNull null
+                val missing = file.useLines { lines -> lines.any { row ->
+                    val path = row.substringAfter("  ", "")
+                    path.startsWith("usr/share/locale/zh_CN/LC_MESSAGES/") &&
+                        path.endsWith(".mo") && !space.guestPath("/$path").isFile
+                } }
+                name.takeIf { missing }
+            }
+            install(listOf("kf6-breeze-icon-theme", "qt6-translations-l10n"))
+            if (installed.isNotEmpty()) install(listOf("--reinstall") + installed)
+            clean()
+        }
+    }
 
     @JvmStatic
     @Throws(IOException::class, InterruptedException::class)

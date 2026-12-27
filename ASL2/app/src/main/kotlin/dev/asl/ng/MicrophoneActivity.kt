@@ -36,7 +36,8 @@ class MicrophoneActivity : ComponentActivity() {
     override fun onCreate(state: Bundle?) {
         super.onCreate(state)
         val acceptance = packageName == "dev.asl.ng.acceptance"
-        val distro = if (acceptance) intent.getStringExtra("distro") else null
+        val distro = intent.getStringExtra("distribution")?.takeIf { it == "debian" || it == "fedora" }
+            ?: if (acceptance) intent.getStringExtra("distro") else null
         qa = acceptance && intent.getBooleanExtra("audioTrial", false)
         space = if (distro == null) LinuxSpace(this, intent.getIntExtra("space", 1)) else LinuxSpace.distribution(this, distro)
         audio = SpaceAudio(this, space, false)

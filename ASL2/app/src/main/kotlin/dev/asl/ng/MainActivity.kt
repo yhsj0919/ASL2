@@ -222,34 +222,41 @@ class MainActivity : ComponentActivity() {
             .thenByDescending { it.id.distribution() != "ubuntu" }
             .thenByDescending { it.id.number() })
         val current = currentCards.firstOrNull { it.id == space?.id() }
-        val workspaceSettings = buildList {
-            if (space != null && ubuntu) {
-                add(action("管理当前 Linux 空间") { showManagement(space, number) })
-                add(action("初始化与修复") {
-                    if (spaceInUse(space)) status.text = "请先结束该空间的终端、应用、桌面和 Docker 引擎"
-                    else initializeSpace(number)
-                })
-            }
-        }
+        val workspaceSettings = space?.let { target ->
+            listOf(action("初始化与修复") {
+                if (spaceInUse(target)) status.text = "请先结束该空间的终端、应用、桌面和 Docker 引擎"
+                else if (ubuntu && KdeInstallation.ready(target)) {
+                    manage("中文和桌面组件已修复，重新进入桌面后生效", cancellable = true) {
+                        KdeInstallation.repairLanguage(this, target) { line -> runOnUiThread { status.text = line } }
+                    }
+                } else if (ubuntu) initializeSpace(number)
+                else manage("基础环境已检查") { target.prepare() }
+            })
+        }.orEmpty()
         val graphicsSettings = buildList {
             add(action("窗口分辨率与 DPI") { dialog.value = FusionDisplay.settings(this@MainActivity) { dialog.value = it } })
             add(action("XWayland 维护") { showXWaylandMaintenance() })
         }
-        val deviceSettings = space?.takeIf { ubuntu }?.let { target -> listOf(
+        val deviceSettings = space?.let { target ->
+            fun openDevice(type: Class<*>) {
+                startActivity(Intent(this, type).putExtra("space", number)
+                    .putExtra("distribution", target.id().distribution()))
+            }
+            listOf(
             action("设备清单") { showDevices(target) },
             action("安卓宿主发现") { showHostDiscovery(target) },
-            action("麦克风") { startActivity(Intent(this, MicrophoneActivity::class.java).putExtra("space", number)) },
-            action("加速度计") { startActivity(Intent(this, AccelerometerActivity::class.java).putExtra("space", number)) },
+            action("麦克风") { openDevice(MicrophoneActivity::class.java) },
+            action("加速度计") { openDevice(AccelerometerActivity::class.java) },
         ) }.orEmpty()
         val images = listOf(action("Ubuntu 26.04 ARM64") {
-            setupAccount("Ubuntu 26.04") { username -> initializeSpace(username = username) }
+            setupAccount("Ubuntu 26.04") { name, password -> initializeSpace(username = name, password = password) }
         }) +
             alternateImages.map { (distro, label) ->
                 val pending = getPreferences(MODE_PRIVATE).getBoolean("setupPending.$distro", false)
                 if (distro in alternatives && !pending) {
                     action("$label ARM64 · 已安装") { select(1, distro); homePage.value = HomePage.DASHBOARD; showHome() }
                 } else action("$label ARM64") {
-                    setupAccount(label) { username -> initializeAlternate(distro, label, username) }
+                    setupAccount(label) { name, password -> initializeAlternate(distro, label, name, password) }
                 }
             }
         val apps = if (ubuntu) listOf(
@@ -261,14 +268,17 @@ class MainActivity : ComponentActivity() {
         ) else emptyList()
         val restore = backupActions()
         val backup = buildList {
-            if (space != null && ubuntu) add(action("备份当前空间") { backupSpace(space, number) })
+            if (space != null) add(action("备份当前空间", ubuntu) {
+                if (spaceInUse(space)) status.text = "请先结束当前空间的会话"
+                else backupSpace(space, number)
+            })
             addAll(restore)
         }
         setContentView(HomeScreen.create(this, status, homePage, current, currentCards, dashboardGrid,
             apps, images, backup, restore,
             listOf(
-                HomeGroup("图形与窗口", graphicsSettings),
                 HomeGroup("设备互通", deviceSettings),
+                HomeGroup("图形与窗口", graphicsSettings),
                 HomeGroup("空间用户", space?.let(::userActions).orEmpty()),
                 HomeGroup("基础环境", workspaceSettings),
                 HomeGroup("备份与恢复", backup),
@@ -293,35 +303,23 @@ class MainActivity : ComponentActivity() {
         },
     )
 
-    private fun showSpaceUsers(space: LinuxSpace) = choose("空间用户", userActions(space))
-
-    private fun setupAccount(label: String, value: String = "", invalid: Boolean = false, install: (String) -> Unit) {
-        dialog.value = SpaceDialog(
-            "初始化 $label", if (invalid) "用户名需以小写字母或下划线开头，可含数字和短横线。"
-                else "创建此空间的默认普通用户。",
-            dismissLabel = "取消",
-            input = SpaceDialog.Input("Linux 用户名", value, "开始初始化") { input ->
-                val name = input.trim()
-                if (name.matches(Regex("[a-z_][a-z0-9_-]{0,31}"))) install(name)
-                else setupAccount(label, name, true, install)
-            },
-        )
+    private fun setupAccount(label: String, install: (String, String) -> Unit) {
+        dialog.value = SpaceDialog("初始化 $label", "为此空间创建普通用户。终端和应用将使用这个账号。",
+            dismissLabel = "取消", account = install)
     }
 
-    private fun applySetupAccount(space: LinuxSpace, username: String) {
+    private fun applySetupAccount(space: LinuxSpace, username: String, password: String) {
         runOnUiThread { status.text = "正在创建 Linux 普通用户…" }
-        val accounts = SpaceAccounts(space)
-        if (accounts.ordinary().any { it.name() == username }) accounts.select(username)
-        else accounts.createAndSelect(username)
+        SpaceAccounts(space).createAndSelect(username, password)
     }
 
-    private fun initializeAlternate(distro: String, label: String, username: String) =
+    private fun initializeAlternate(distro: String, label: String, username: String, password: String) =
         begin("正在导入 $label ARM64…", cancellable = true) {
             val preferences = getPreferences(MODE_PRIVATE)
             preferences.edit().putBoolean("setupPending.$distro", true).commit()
             val space = LinuxSpace.distribution(this, distro)
             space.prepare()
-            applySetupAccount(space, username)
+            applySetupAccount(space, username, requireNotNull(password))
             preferences.edit().remove("setupPending.$distro").apply()
             runOnUiThread {
                 select(space.id().number(), distro)
@@ -331,7 +329,7 @@ class MainActivity : ComponentActivity() {
             }
         }
 
-    private fun initializeSpace(existing: Int? = null, username: String? = null) {
+    private fun initializeSpace(existing: Int? = null, username: String? = null, password: String? = null) {
         val preferences = getPreferences(MODE_PRIVATE)
         val pending = preferences.getInt("pendingInitialization", -1)
             .takeIf { it in LinuxSpace.installedSpaces(this) }
@@ -346,7 +344,7 @@ class MainActivity : ComponentActivity() {
             }
             val space = LinuxSpace(this, number)
             SpaceInitialization.apply(this, space) { line -> runOnUiThread { status.text = line } }
-            if (username != null) applySetupAccount(space, username)
+            if (username != null) applySetupAccount(space, username, requireNotNull(password))
             if (preferences.getInt("pendingInitialization", -1) == number)
                 preferences.edit().remove("pendingInitialization").apply()
             runOnUiThread {
@@ -458,19 +456,6 @@ class MainActivity : ComponentActivity() {
                     }
                 })
             }
-            add(action("空间用户") { showSpaceUsers(space) })
-            add(action("设备清单") { showDevices(space) })
-            add(action("宿主发现授权") { showHostDiscovery(space) })
-            if (ubuntu) {
-                add(action("麦克风音频终端") { startActivity(Intent(this@MainActivity, MicrophoneActivity::class.java).putExtra("space", number)) })
-                add(action("加速度计终端") { startActivity(Intent(this@MainActivity, AccelerometerActivity::class.java).putExtra("space", number)) })
-                add(action("初始化与修复") { requireStopped { initializeSpace(number) } })
-                add(action("安装本地 .deb") {
-                    packageSpace = number
-                    startActivityForResult(Intent(Intent.ACTION_OPEN_DOCUMENT)
-                        .addCategory(Intent.CATEGORY_OPENABLE).setType("*/*"), IMPORT_DEB)
-                })
-            }
             add(action("删除空间") {
                 requireStopped {
                     dialog.value = SpaceDialog("删除「$title」？", "该空间内的用户、软件和文件将被删除。已有备份、其他空间和共享组件将保留。",
@@ -564,9 +549,8 @@ class MainActivity : ComponentActivity() {
             }
             choose("默认普通用户", choices + action("新建普通用户") {
                 dialog.value = SpaceDialog("新建普通用户", dismissLabel = "取消",
-                    input = SpaceDialog.Input("输入 Linux 用户名", "", "新建") { value ->
-                        val name = value.trim()
-                        changeAccount("默认用户已设为 $name") { accounts.createAndSelect(name) }
+                    account = { name, password ->
+                        changeAccount("默认用户已设为 $name") { accounts.createAndSelect(name, password) }
                     })
             }, message)
         } catch (failure: IOException) {

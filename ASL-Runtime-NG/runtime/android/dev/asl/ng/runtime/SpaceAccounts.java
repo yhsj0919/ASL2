@@ -72,7 +72,14 @@ public final class SpaceAccounts {
     }
 
     public void createAndSelect(String name) throws IOException, InterruptedException {
-        if (name == null || !name.matches("[a-z_][a-z0-9_-]{0,31}"))
+        createAndSelect(name, null);
+    }
+
+    public void createAndSelect(String name, String password) throws IOException, InterruptedException {
+        if (password != null && (password.isBlank() || password.indexOf('\n') >= 0 ||
+                password.indexOf('\r') >= 0 || password.indexOf(0) >= 0))
+            throw new IOException("密码不能为空或包含换行");
+        if (name == null || "root".equals(name) || !name.matches("[a-z_][a-z0-9_-]{0,31}"))
             throw new IOException("用户名需以小写字母或下划线开头，可含数字和短横线");
         synchronized (ACCOUNT_CHANGES) {
             space.prepare();
@@ -80,6 +87,15 @@ public final class SpaceAccounts {
                     Map.of())) {
                 String output = new String(command.output().readAllBytes(), java.nio.charset.StandardCharsets.UTF_8).strip();
                 if (!command.await().succeeded()) throw new IOException("无法创建普通用户 · " + output);
+            }
+            if (password != null) {
+                try (var command = space.startCommand(List.of("/usr/sbin/chpasswd", "-c", "SHA512"), Map.of())) {
+                    byte[] line = (name + ":" + password + "\n").getBytes(java.nio.charset.StandardCharsets.UTF_8);
+                    try (var input = command.input()) { input.write(line); }
+                    finally { java.util.Arrays.fill(line, (byte)0); }
+                    command.output().transferTo(java.io.OutputStream.nullOutputStream());
+                    if (!command.await().succeeded()) throw new IOException("密码设置失败，未切换默认账号");
+                }
             }
             select(name);
         }

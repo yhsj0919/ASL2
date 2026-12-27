@@ -17,6 +17,7 @@ class KdeDesktopActivity : FusionActivity() {
             set -eu
             unset WAYLAND_SOCKET DISPLAY XAUTHORITY GDK_BACKEND
             if [ ! -d /tmp/.X11-unix ]; then mkdir -m 1777 /tmp/.X11-unix; fi
+            export LANG=zh_CN.UTF-8 LANGUAGE=zh_CN:zh LC_MESSAGES=zh_CN.UTF-8
             export XDG_SESSION_TYPE=wayland XDG_CURRENT_DESKTOP=KDE XDG_MENU_PREFIX=plasma-
             export KDE_FULL_SESSION=true KDE_SESSION_VERSION=6 QT_QPA_PLATFORM=wayland
             export KWIN_COMPOSE=O2 KWIN_RENDER_NODES=/dev/mali0 QT_QUICK_BACKEND=software
@@ -24,9 +25,19 @@ class KdeDesktopActivity : FusionActivity() {
             case "${'$'}{VK_DRIVER_FILES:-}" in
                 */g2.json) export ASL_KWIN_FILTER_AFBC_FEEDBACK=1 ;;
             esac
+            export XDG_DATA_DIRS="${'$'}HOME/.local/share/asl-kde:${'$'}{XDG_DATA_DIRS:-/usr/local/share:/usr/share}"
             export XDG_CONFIG_DIRS="/opt/asl-kde/defaults:${'$'}{XDG_CONFIG_DIRS:-/etc/xdg}"
+            if [ -f /run/ng-display/kde-browser ]; then
+                mkdir -p "${'$'}XDG_RUNTIME_DIR/kde-data/applications"
+                cat /run/ng-display/kde-data/applications/google-chrome.desktop > "${'$'}XDG_RUNTIME_DIR/kde-data/applications/google-chrome.desktop"
+                export XDG_DATA_DIRS="${'$'}XDG_RUNTIME_DIR/kde-data:${'$'}XDG_DATA_DIRS"
+            fi
             /bin/bash /opt/asl-kde/update-launchers.sh ||
                 printf '%s\n' 'ASL: could not update Plasma panel launchers' >&2
+            if [ -f /run/ng-display/kde-browser ]; then
+                kbuildsycoca6 --noincremental || true
+            fi
+            if [ "${'$'}TZ" = Asia/Shanghai ]; then export TZ=CST-8; fi
             /usr/bin/pipewire &
             /usr/bin/wireplumber &
             exec /usr/bin/startplasma-wayland
@@ -77,6 +88,7 @@ class KdeDesktopActivity : FusionActivity() {
                 }
                 Files.setPosixFilePermissions(launcherUpdate, fileMode)
                 mapOf(
+                    "plasma-localerc" to "[Formats]\nLANG=zh_CN.UTF-8\n[Translations]\nLANGUAGE=zh_CN:zh\n",
                     "startkderc" to "[General]\nsystemdBoot[\$i]=false\n",
                     "kscreenlockerrc" to "[Daemon]\nAutolock[\$i]=false\nLockOnResume[\$i]=false\n",
                 ).forEach { (name, contents) ->

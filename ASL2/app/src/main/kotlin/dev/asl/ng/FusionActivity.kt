@@ -417,28 +417,49 @@ open class FusionActivity : WaylandActivity() {
         updateSystemBars()
     }
 
-    private fun pointerAction(action: Int) = when (action) {
-        MotionEvent.ACTION_DOWN -> 0
-        MotionEvent.ACTION_MOVE -> 1
-        MotionEvent.ACTION_UP, MotionEvent.ACTION_CANCEL -> 2
-        else -> -1
-    }
-
-    private fun sendPointer(view: View, event: MotionEvent, id: Long): Boolean {
-        if (!running) return false
-        val kind = pointerAction(event.actionMasked)
-        if (kind == 0) focusInput(false)
-        if (kind >= 0 && view.width > 0 && view.height > 0) {
-            val x = (event.x * 1920 / view.width).toInt()
-            val y = (event.y * 1080 / view.height).toInt()
-            if (id != 0L) {
-                if (kind == 0 && x11Window != id) {
-                    x11Window = id
-                    layoutWindow()
-                }
-                Compositor.nativeHostInput(id, 0, kind, x, y)
-            } else Compositor.nativeSendPointer(kind, x, y)
-            if (event.actionMasked == MotionEvent.ACTION_UP) input?.showKeyboard()
+    private val gestures = android.util.SparseArray<FusionTouch>()
+    private fun sendPointer(view: View, event: MotionEvent, id: Long, adjacent: Boolean = false): Boolean {
+        if ((!running && !adjacent) || view.width == 0 || view.height == 0) return false
+        if (event.actionMasked == MotionEvent.ACTION_DOWN) {
+            if (adjacent) adjacentHost = id
+            else if (id != 0L && x11Window != id) {
+                x11Window = id
+                layoutWindow()
+            }
+            focusInput(adjacent)
+        }
+        fun pointer(px: Float, py: Float, kind: Int) {
+            if (view.width == 0 || view.height == 0) return
+            val x = (px * 1920 / view.width).toInt().coerceIn(0, 1919)
+            val y = (py * 1080 / view.height).toInt().coerceIn(0, 1079)
+            if (adjacent) sendAdjacent(FusionAdjacentService.POINTER, kind, 0,
+                adjacentTarget(id).apply { putInt("x", x); putInt("y", y) })
+            else if (id != 0L) Compositor.nativeHostInput(id, 0, kind, x, y)
+            else Compositor.nativeSendPointer(kind, x, y)
+        }
+        if (event.getToolType(0) == MotionEvent.TOOL_TYPE_FINGER) {
+            val key = System.identityHashCode(view)
+            val handler = gestures[key] ?: FusionTouch(view, ::pointer, { type, first, second ->
+                if (adjacent) sendAdjacent(FusionAdjacentService.SCENE, type, first,
+                    adjacentTarget(id).apply { putInt("second", second) })
+                else if (type == 0) Compositor.nativeSetCursorComposite(first != 0)
+                else Compositor.nativeSendSceneInput(type, first, second)
+            }, { input?.showKeyboard() }).also {
+                gestures.put(key, it)
+                view.addOnAttachStateChangeListener(object : View.OnAttachStateChangeListener {
+                    override fun onViewAttachedToWindow(v: View) = Unit
+                    override fun onViewDetachedFromWindow(v: View) {
+                        gestures.remove(key)
+                        v.removeOnAttachStateChangeListener(this)
+                    }
+                })
+            }
+            return handler.finger(event)
+        }
+        when (event.actionMasked) {
+            MotionEvent.ACTION_DOWN -> pointer(event.x,event.y,0)
+            MotionEvent.ACTION_MOVE -> pointer(event.x,event.y,1)
+            MotionEvent.ACTION_UP, MotionEvent.ACTION_CANCEL -> pointer(event.x,event.y,2)
         }
         return true
     }
@@ -621,22 +642,8 @@ open class FusionActivity : WaylandActivity() {
 
     private fun dividerColor(dark: Boolean) = (if (dark) 0xff464649 else 0xffd2d2d4).toInt()
 
-    private fun sendAdjacentPointer(view: View, event: MotionEvent, id: Long): Boolean {
-        val action = pointerAction(event.actionMasked)
-        if (action == 0) {
-            adjacentHost = id
-            focusInput(true)
-        }
-        if (action >= 0 && view.width > 0 && view.height > 0) {
-            val position = adjacentTarget(id).apply {
-                putInt("x", (event.x * 1920 / view.width).toInt())
-                putInt("y", (event.y * 1080 / view.height).toInt())
-            }
-            sendAdjacent(FusionAdjacentService.POINTER, action, 0, position)
-            if (event.actionMasked == MotionEvent.ACTION_UP) input?.showKeyboard()
-        }
-        return true
-    }
+    private fun sendAdjacentPointer(view: View, event: MotionEvent, id: Long) =
+        sendPointer(view, event, id, adjacent = true)
 
     private fun adjacentTarget(id: Long) = Bundle().apply { putLong("id", id) }
 
@@ -881,6 +888,7 @@ open class FusionActivity : WaylandActivity() {
                     val runtime = if (acceptance && intent.getBooleanExtra("qaUseSpaceDriver", false))
                         Fusion(space, dev.asl.ng.runtime.ComponentVersions.DriverPolicy.SPACE_SELECTION)
                     else Fusion(space, SpaceInitialization.driverPolicy)
+                    val token = if (this is KdeDesktopActivity && acceptance) KdeBrowser.prepare(space, dir) else null
                     runtime.start(command, dir, acceptance, x11, inputSocket, sessionDpi(),
                         intent.getLongExtra("accountUid", -1)) {
                         sessionEnvironment(space, dir, it)
@@ -888,7 +896,10 @@ open class FusionActivity : WaylandActivity() {
                         failureKind = GuestExecution.Kind.INTERRUPTED
                         process = child
                         if (stopped) child.stop()
-                        readGuestOutput(child)
+                        val browser = if (token != null)
+                            KdeBrowser(dir, runtime, sessionDpi(), intent.getLongExtra("accountUid", -1), pulseServer, token)
+                        else null
+                        browser.use { readGuestOutput(child, it) }
                         val outcome = child.await()
                         Log.i("NGGuest", "${javaClass.simpleName} ${space.id()} $outcome")
                         if (!outcome.succeeded() && outcome.kind() != GuestExecution.Kind.STOPPED && !closing && !stopped) {
@@ -912,10 +923,10 @@ open class FusionActivity : WaylandActivity() {
         }, "fusion-launch").also(Thread::start)
     }
 
-    private fun readGuestOutput(child: GuestExecution.Command) {
+    private fun readGuestOutput(child: GuestExecution.Command, browser: KdeBrowser?) {
         try {
             child.output().bufferedReader().useLines { lines ->
-                lines.forEach { if (acceptance) Log.i("NGFusion", it) }
+                lines.forEach { if (browser?.consume(it) != true && acceptance) Log.i("NGFusion", it) }
             }
         } catch (error: IOException) {
             if (!stopped) {

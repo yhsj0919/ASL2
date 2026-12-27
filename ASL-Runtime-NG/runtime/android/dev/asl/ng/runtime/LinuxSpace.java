@@ -945,11 +945,25 @@ public final class LinuxSpace {
         env.put("HOME", "/root");
         env.put("PWD", "/root");
         env.put("PATH", "/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin");
-        env.put("LANG", guestLocale());
+        applyLocale(env);
         env.put("TERM", "xterm-256color");
         env.put("PS1", "root:\\W# ");
         return new Launch(executable, base + "/root", arguments,
                 env.entrySet().stream().map(e -> e.getKey() + "=" + e.getValue()).toArray(String[]::new));
+    }
+
+    void applyLocale(java.util.Map<String,String> env) {
+        env.put("LANG", guestLocale());
+        String zone = java.util.TimeZone.getDefault().getID();
+        try {
+            Path file = guestPath("/etc/timezone").toPath();
+            if (Files.isRegularFile(file) && Files.size(file) <= 128) {
+                String configured = Files.readString(file).trim();
+                if (java.util.Arrays.asList(java.util.TimeZone.getAvailableIDs()).contains(configured))
+                    zone = configured;
+            }
+        } catch (IOException ignored) {}
+        env.put("TZ", zone);
     }
 
     String guestLocale() {

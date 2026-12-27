@@ -7,6 +7,7 @@ import androidx.compose.foundation.clickable
 import androidx.compose.foundation.isSystemInDarkTheme
 import androidx.compose.foundation.layout.*
 import androidx.compose.foundation.lazy.grid.LazyGridState
+import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.runtime.*
@@ -181,13 +182,25 @@ internal object HomeScreen {
                             ApplicationCenter(current.space, appActions, "", openApp, showAppActions, main)
                         page == HomePage.DOCKER && current != null ->
                             DockerPage(current, !busy(), main)
+                        page == HomePage.SETTINGS -> LazyColumn(
+                            main, contentPadding = PaddingValues(start = 20.dp, end = 20.dp, bottom = 40.dp),
+                            verticalArrangement = Arrangement.spacedBy(16.dp)
+                        ) {
+                            settings.filter { it.actions.isNotEmpty() }.forEach { group ->
+                                item { Section(group.title, group.actions) }
+                                if (group.title == "图形与窗口") item { TouchModeSetting() }
+                            }
+                        }
                         else -> Column(
                             main.verticalScroll(rememberScrollState()).padding(horizontal = 20.dp, vertical = 8.dp),
                             verticalArrangement = Arrangement.spacedBy(16.dp),
                         ) {
                             when (page) {
                                 HomePage.SETUP -> {
-                                    Section("选择初始化镜像", actions = images)
+                                    Text("选择 Linux 发行版", style = MiuixTheme.textStyles.title3)
+                                    Text("推荐 Ubuntu 26.04。创建普通用户后即可进入终端，桌面可在看板选装。",
+                                        color = colors.onSurface.copy(alpha = .65f))
+                                    Section("可用镜像", actions = images)
                                     Section("从备份恢复", actions = restore)
                                 }
                                 HomePage.SETTINGS -> settings.filter { it.actions.isNotEmpty() }.forEach {
@@ -214,13 +227,15 @@ internal fun Section(label: String, actions: List<HomeAction>) {
     Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
         Text(label, Modifier.padding(start = 16.dp), style = MiuixTheme.textStyles.body2)
         Card(Modifier.fillMaxWidth()) {
-            actions.forEach { action ->
-                Row(Modifier.fillMaxWidth().heightIn(min = 50.dp)
-                    .clickable(enabled = action.enabled, role = Role.Button, onClick = action.callback::run)
-                    .padding(horizontal = 16.dp, vertical = 8.dp), verticalAlignment = Alignment.CenterVertically) {
-                    val foreground = MiuixTheme.colorScheme.onSurface
-                    Text(action.title, Modifier.weight(1f), color = if (action.enabled) foreground else foreground.copy(alpha = .4f))
-                    if (action.enabled) Text("›", Modifier.padding(start = 12.dp), color = foreground.copy(alpha = .55f))
+            Column {
+                actions.forEach { action ->
+                    Row(Modifier.fillMaxWidth().heightIn(min = 50.dp)
+                        .clickable(enabled = action.enabled, role = Role.Button, onClick = action.callback::run)
+                        .padding(horizontal = 16.dp, vertical = 8.dp), verticalAlignment = Alignment.CenterVertically) {
+                        val foreground = MiuixTheme.colorScheme.onSurface
+                        Text(action.title, Modifier.weight(1f), color = if (action.enabled) foreground else foreground.copy(alpha = .4f))
+                        if (action.enabled) Text("›", Modifier.padding(start = 12.dp), color = foreground.copy(alpha = .55f))
+                    }
                 }
             }
         }

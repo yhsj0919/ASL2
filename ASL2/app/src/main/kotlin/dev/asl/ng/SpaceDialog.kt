@@ -6,6 +6,10 @@ import android.graphics.drawable.ColorDrawable
 import android.view.WindowManager
 import androidx.activity.ComponentDialog
 import androidx.compose.foundation.border
+import androidx.compose.foundation.text.KeyboardOptions
+import androidx.compose.ui.text.input.KeyboardType
+import androidx.compose.ui.text.input.PasswordVisualTransformation
+import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.isSystemInDarkTheme
 import androidx.compose.foundation.layout.*
 import androidx.compose.foundation.rememberScrollState
@@ -33,6 +37,7 @@ internal data class SpaceDialog(
     val message: String? = null,
     val actions: List<HomeAction> = emptyList(),
     val input: Input? = null,
+    val account: ((String, String) -> Unit)? = null,
     val dismissLabel: String = "返回",
 ) {
     data class Input(val hint: String, val value: String, val confirm: String, val submit: (String) -> Unit)
@@ -73,7 +78,7 @@ internal fun SpaceDialog(model: SpaceDialog, dismiss: () -> Unit) {
 @Composable
 internal fun SpaceDialogContent(model: SpaceDialog, dismiss: () -> Unit) {
         Card(Modifier.fillMaxWidth()) {
-            Column(Modifier.padding(16.dp), verticalArrangement = Arrangement.spacedBy(12.dp)) {
+            Column(Modifier.then(if (model.account != null) Modifier.verticalScroll(rememberScrollState()) else Modifier).padding(16.dp), verticalArrangement = Arrangement.spacedBy(12.dp)) {
                 Text(model.title, style = MiuixTheme.textStyles.title3)
                 model.message?.let { Text(it) }
                 if (model.actions.isNotEmpty()) {
@@ -89,6 +94,32 @@ internal fun SpaceDialogContent(model: SpaceDialog, dismiss: () -> Unit) {
                             ) { Text(action.title) }
                         }
                     }
+                }
+                model.account?.let { submit ->
+                    var name by remember(model) { mutableStateOf("") }
+                    var password by remember(model) { mutableStateOf("") }
+                    var confirmation by remember(model) { mutableStateOf("") }
+                    val valid = name.matches(Regex("[a-z_][a-z0-9_-]{0,31}")) && name != "root"
+                    val match = password.isNotBlank() && password == confirmation
+                    val colors = MiuixTheme.colorScheme
+                    val field = Modifier.fillMaxWidth().border(1.dp, colors.onSurface.copy(alpha=.25f),
+                        RoundedCornerShape(14.dp)).padding(14.dp)
+                    val style = MiuixTheme.textStyles.body1.copy(color = colors.onSurface)
+                    Text("账号")
+                    BasicTextField(name, { name = it }, field, singleLine = true, textStyle = style)
+                    if (name.isNotEmpty() && !valid) Text("请用小写字母或下划线开头，可含数字和短横线，不能使用 root")
+                    for (repeat in listOf(false, true)) {
+                        Text(if (repeat) "确认密码" else "密码")
+                        BasicTextField(if (repeat) confirmation else password, { value ->
+                            if (value.none { it.code in listOf(0, 10, 13) })
+                                if (repeat) confirmation = value else password = value
+                        }, field, singleLine = true, textStyle = style,
+                            visualTransformation = PasswordVisualTransformation(),
+                            keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Password))
+                    }
+                    if (confirmation.isNotEmpty() && !match) Text("请确认密码非空且两次输入一致")
+                    Button(onClick = { dismiss(); submit(name, password) }, enabled = valid && match,
+                        modifier = Modifier.fillMaxWidth()) { Text("创建用户并继续") }
                 }
                 val input = model.input
                 if (input != null) {

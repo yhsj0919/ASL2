@@ -11,7 +11,7 @@ import java.util.function.Consumer
 internal object SpaceInitialization {
     val driverPolicy = ComponentVersions.DriverPolicy.FOLLOW_BUNDLED
 
-    private const val MARKER = "/var/lib/asl-space/baseline-v2"
+    private const val MARKER = "/var/lib/asl-space/baseline-v3"
     private val packages = listOf("locales", "language-pack-zh-hans", "fonts-wqy-zenhei", "fonts-dejavu-mono",
         "tzdata", "shared-mime-info")
 
@@ -20,8 +20,10 @@ internal object SpaceInitialization {
         UbuntuPackages.transact(context, space, progress) {
             val marker = space.guestPath(MARKER).toPath()
             if (Files.isRegularFile(marker)) return@transact
+            run(listOf("/bin/sh", "-ec",
+                "printf '%s\\n' 'path-include=/usr/share/locale/zh*/LC_MESSAGES/*.mo' > /etc/dpkg/dpkg.cfg.d/zz-asl-chinese"))
             progress.accept("正在准备中文语言包、字体和时区")
-            if (!space.guestPath("/var/lib/asl-space/baseline-v1").isFile) {
+            if (!space.guestPath("/var/lib/asl-space/baseline-v1").isFile && !space.guestPath("/var/lib/asl-space/baseline-v2").isFile) {
                 refresh()
                 install(packages)
             }

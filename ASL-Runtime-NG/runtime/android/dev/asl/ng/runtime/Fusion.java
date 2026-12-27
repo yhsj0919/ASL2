@@ -441,7 +441,7 @@ public final class Fusion {
             if (inputSocket != null) env.put("ASL_IBUS_SOCKET", inputSocket);
         }
         env.put("XDG_RUNTIME_DIR", GUEST_DISPLAY);
-        env.put("LANG", space.guestLocale());
+        space.applyLocale(env);
         env.put("WAYLAND_DISPLAY", "wayland-0");
         env.put("XDG_SESSION_TYPE","wayland");
         if (hasGtk) {
@@ -508,7 +508,9 @@ public final class Fusion {
         File sessionLibraries = null;
         for (var entry : clientEnvironment.prepare(render.scoped()).entrySet()) {
             String value = entry.getValue();
-            if ("LD_LIBRARY_PATH".equals(entry.getKey())) {
+            if ("WAYLAND_DISPLAY".equals(entry.getKey()) && value.matches("/tmp/asl-kde\\.[a-zA-Z0-9]{8}/wayland-[0-9]+")) {
+                env.put("WAYLAND_DISPLAY", value);
+            } else if ("LD_LIBRARY_PATH".equals(entry.getKey())) {
                 // Only a host-staged directory in this session may extend the private loader path.
                 File extension = new File(value).getCanonicalFile();
                 if (!extension.isDirectory() || extension.getPath().contains(":")
