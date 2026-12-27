@@ -142,6 +142,31 @@ func (j *job) publish(self string) error {
 	if err = write(filepath.Join(j.Dir, "relay.json"), data); err != nil {
 		return err
 	}
+	if j.Managed {
+		c, e := net.DialTimeout("unix", "/run/asl-docker/net-control.sock", 3*time.Second)
+		if e != nil {
+			return e
+		}
+		defer c.Close()
+		c.SetDeadline(time.Now().Add(5 * time.Second))
+		rec := map[string]any{"ID": j.ID, "Name": j.BridgeName, "Backend": j.BridgeIP, "Ports": j.Ports, "Groups": j.Groups, "Requested": j.Requested}
+		if e = json.NewEncoder(c).Encode(rec); e != nil {
+			return e
+		}
+		var response string
+		if e = json.NewDecoder(c).Decode(&response); e != nil {
+			return e
+		}
+		if response != "" {
+			return errors.New(response)
+		}
+		f, e := c.(*net.UnixConn).File()
+		if e != nil {
+			return e
+		}
+		defer f.Close()
+		files = append(files, f)
+	}
 	proc, err := os.StartProcess(self, []string{self, "__publish", j.Dir}, &os.ProcAttr{Files: files, Env: []string{"GOMAXPROCS=1"}, Sys: &syscall.SysProcAttr{Setsid: true}})
 	if err != nil {
 		return err
@@ -223,6 +248,10 @@ func publishJob(dir string) error {
 	if e := load(filepath.Join(dir, "relay.json"), &j); e != nil {
 		return e
 	}
+	if j.Managed {
+		lease := os.NewFile(uintptr(len(j.Publish)+3), "network-lease")
+		defer lease.Close()
+	}
 	for i, p := range j.Publish {
 		f := os.NewFile(uintptr(i+3), "published")
 		if p.Proto == "tcp" {
@@ -252,6 +281,9 @@ func publishJob(dir string) error {
 			return nil
 		}
 		for path, names := range j.Live {
+			if j.Managed {
+				break
+			}
 			var records strings.Builder
 			for _, name := range names {
 				if len(j.Ports) == 0 {
@@ -297,6 +329,9 @@ func atomicRecord(path string, data []byte) error {
 }
 
 type job struct {
+	Managed                      bool
+	Groups                       map[string][]string
+	Requested                    map[string]string
 	Live                         map[string][]string
 	Publish                      []publication
 	BridgeName                   string
@@ -572,6 +607,9 @@ func (o options) inspect() (*job, error) {
 	var network uint64
 	var pubs []publication
 	var bridgeName string
+	var memberships map[string][]string
+	var requested map[string]string
+	var managed bool
 	live := map[string][]string{}
 	var bridgeIP uint32
 	ports := map[uint16]uint16{}
@@ -616,6 +654,16 @@ func (o options) inspect() (*job, error) {
 					groups[config.Config.Labels["dev.asl.ng.bridge"]] = nil
 				}
 				var routes []string
+				if info, e := os.Stat("/run/asl-docker/net-control.sock"); e == nil && info.Mode()&os.ModeSocket != 0 {
+					managed = true
+					memberships = groups
+					if data := config.Config.Labels["dev.asl.ng.ipv4"]; data != "" {
+						if err := json.Unmarshal([]byte(data), &requested); err != nil {
+							return nil, err
+						}
+					}
+					groups = map[string][]string{"view-" + o.id: nil}
+				}
 				for group, aliases := range groups {
 					keyHash := fmt.Sprintf("%x", sha256.Sum256([]byte(group)))
 					directory := filepath.Join(engine, "ng-live", keyHash)
@@ -772,7 +820,7 @@ func (o options) inspect() (*job, error) {
 	if len(manifest) >= 16384 {
 		return nil, errors.New("NG job manifest too large")
 	}
-	return &job{Live: live, Publish: pubs, BridgeIP: bridgeIP, BridgeName: bridgeName, Ports: ports, Network: network, Plan: manifest, Writable: !s.Root.Readonly || volumes != 0, Port: uint16(port), Dir: o.path(), Bundle: o.bundle, ID: o.id, Root: root, Entry: name, Process: p}, nil
+	return &job{Managed: managed, Groups: memberships, Requested: requested, Live: live, Publish: pubs, BridgeIP: bridgeIP, BridgeName: bridgeName, Ports: ports, Network: network, Plan: manifest, Writable: !s.Root.Readonly || volumes != 0, Port: uint16(port), Dir: o.path(), Bundle: o.bundle, ID: o.id, Root: root, Entry: name, Process: p}, nil
 }
 
 func born(pid int) string {

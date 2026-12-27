@@ -87,3 +87,70 @@ func TestContainerListIsNotInspect(t *testing.T) {
 		t.Fatal(err, string(data))
 	}
 }
+
+func TestIPAM(t *testing.T) {
+	p, e := createPool(ipam{Config: []pool{{Subnet: "172.28.4.0/29", Gateway: "172.28.4.2"}}})
+	if e != nil {
+		t.Fatal(e)
+	}
+	groups["iptest"] = bridge{IPAM: p}
+	defer delete(groups, "iptest")
+	if _, e = createPool(ipam{Config: []pool{{Subnet: "172.28.4.0/28"}}}); e == nil {
+		t.Fatal("overlap")
+	}
+	m := member{links: map[string]attachment{}}
+	for _, ip := range []string{"172.28.4.0", "172.28.4.2", "172.28.4.7", "172.28.5.1"} {
+		if m.attach("iptest", ip, nil) == nil {
+			t.Fatal("accepted", ip)
+		}
+	}
+	if m.attach("iptest", "", nil) != nil || m.links["iptest"].IP != "172.28.4.1" {
+		t.Fatal(m.links)
+	}
+	members["owner"] = &m
+	defer delete(members, "owner")
+	n := member{links: map[string]attachment{}}
+	if n.attach("iptest", "172.28.4.1", nil) == nil {
+		t.Fatal("duplicate")
+	}
+	if n.attach("iptest", "", nil) != nil || n.links["iptest"].IP != "172.28.4.3" {
+		t.Fatal(n.links)
+	}
+}
+func TestDNSDisconnect(t *testing.T) {
+	a := member{Name: "server", links: map[string]attachment{"a": {IP: "10.2.0.12", Aliases: []string{"alias"}}}}
+	members["server"] = &a
+	defer delete(members, "server")
+	b := member{links: map[string]attachment{"a": {}}}
+	q := []byte{1, 2, 1, 0, 0, 1, 0, 0, 0, 0, 0, 0, 5, 97, 108, 105, 97, 115, 0, 0, 1, 0, 1}
+	r := b.answer(q)
+	if len(r) != len(q)+16 || r[7] != 1 || r[len(r)-1] != 12 {
+		t.Fatal(r)
+	}
+	delete(b.links, "a")
+	if r = b.answer(q); r[3]&15 != 3 || r[7] != 0 {
+		t.Fatal(r)
+	}
+}
+
+func TestPoolRange(t *testing.T) {
+	cfg := pool{Subnet: "10.33.0.0/24", Gateway: "10.33.0.1", IPRange: "10.33.0.16/28", AuxiliaryAddresses: map[string]string{"router": "10.33.0.16"}}
+	p, e := createPool(ipam{Config: []pool{cfg}})
+	if e != nil {
+		t.Fatal(e)
+	}
+	groups["range"] = bridge{IPAM: p}
+	defer delete(groups, "range")
+	m := member{links: map[string]attachment{}}
+	if m.attach("range", "10.33.0.16", nil) == nil {
+		t.Fatal("reserved address accepted")
+	}
+	if m.attach("range", "", nil) != nil || m.links["range"].IP != "10.33.0.17" {
+		t.Fatal(m.links)
+	}
+	cfg.IPRange = "10.34.0.0/28"
+	delete(groups, "range")
+	if _, e := createPool(ipam{Config: []pool{cfg}}); e == nil {
+		t.Fatal("range outside subnet")
+	}
+}

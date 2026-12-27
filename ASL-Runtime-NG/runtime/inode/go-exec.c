@@ -95,7 +95,7 @@ static void ng_go_peer(pid_t tid,struct ng_name_call *call,long result) {
 // Refresh on lookup and connect so a running client observes replacements.
 static void ng_live_peers(struct ng_bridge *b) {
     if(!b || !b->network_count) return;
-    b->npeers=0;
+    b->dns_port=b->nsubnets=b->npeers=0;
     b->hosts[0]=0;
     size_t len=0;
     for(unsigned group=0; group<b->network_count; group++) {
@@ -108,17 +108,26 @@ static void ng_live_peers(struct ng_bridge *b) {
             if(ent->d_name[0]=='.') continue;
             int f=ng_host_call(SYS_openat,fd,ent->d_name,O_RDONLY|O_NOFOLLOW|O_NONBLOCK|O_CLOEXEC,0,0);
             if(f<0) continue;
-            char buf[4096],name[64],*save=NULL;
+            char buf[16384],name[64],*save=NULL;
             ssize_t n=read(f,buf,sizeof(buf)-1);
             close(f);
             if(n<=0) continue;
             buf[n]=0;
             for(char *line=strtok_r(buf,"\n",&save);line && b->npeers<64;line=strtok_r(NULL,"\n",&save)) {
-                unsigned ip,g,h;
-                if(sscanf(line,"%u %u %u %63[a-zA-Z0-9_.-]",&ip,&g,&h,name)!=4 ||
-                   ip>>24!=127 || g>65535 || h>65535 || (g && h<1024)) continue;
+                unsigned ip,g,h,dest;
+                if(sscanf(line,"D %u",&h)==1 && h>=1024 && h<=65535){b->dns_port=h;continue;}
+                if(sscanf(line,"S %u %u",&ip,&h)==2 && b->nsubnets<64){
+                    b->subnets[b->nsubnets].base=ip;
+                    b->subnets[b->nsubnets++].mask=h;
+                    continue;
+                }
+                if(sscanf(line,"R %u %u %u %u %63[a-zA-Z0-9_.-]",&ip,&dest,&g,&h,name)!=5){
+                    if(sscanf(line,"%u %u %u %63[a-zA-Z0-9_.-]",&ip,&g,&h,name)!=4)continue;
+                    dest=ip;
+                }
+                if(dest>>24!=127 || g>65535 || h>65535 || (g && h<1024)) continue;
                 char row[88];
-                int bytes=snprintf(row,sizeof(row),"127.%u.%u.%u %s\n",(ip>>16)&255,(ip>>8)&255,ip&255,name);
+                int bytes=snprintf(row,sizeof(row),"%u.%u.%u.%u %s\n",ip>>24,(ip>>16)&255,(ip>>8)&255,ip&255,name);
                 if(bytes<=0 || bytes>=(int)sizeof(row)) continue;
                 if(!strstr(b->hosts,row) && len+bytes<sizeof(b->hosts)) {
                     memcpy(b->hosts+len,row,bytes+1);
@@ -129,7 +138,7 @@ static void ng_live_peers(struct ng_bridge *b) {
                 while(i<b->npeers && (b->peers[i].ip!=ip || b->peers[i].guest!=g)) i++;
                 if(i<b->npeers) continue;
                 b->npeers++;
-                b->peers[i].ip=b->peers[i].dest=ip;
+                b->peers[i].ip=ip;b->peers[i].dest=dest;
                 b->peers[i].guest=g;b->peers[i].host=h;
             }
         }
@@ -689,7 +698,31 @@ static int ng_go_events(pid_t root,int *status,int *done,int draining) {
                 }
                 break;
             case SYS_openat: case SYS_chdir: changed=ng_go_path(tid,&regs,&current->path_errno);break;
-            case SYS_sendto: case SYS_recvfrom:
+            case SYS_sendto:
+                if(current->job_root && current->mounts.rooted && regs.regs[4] && regs.regs[5]==sizeof(struct sockaddr_in)){
+                    struct sockaddr_in dst;
+                    struct ng_bridge *b=current->mounts.bridge;
+                    if(b && b->network_count && ng_guest_copy(tid,&dst,regs.regs[4],sizeof(dst),0)==sizeof(dst) && dst.sin_family==AF_INET){
+                        unsigned ip=ntohl(dst.sin_addr.s_addr),port=ntohs(dst.sin_port),to=INADDR_LOOPBACK,h=0;
+                        ng_live_peers(b);
+                        int managed=ip==0x7f00000b;
+                        if(managed && port==53) h=b->dns_port;
+                        for(unsigned i=0;i<b->nsubnets;i++) if((ip&b->subnets[i].mask)==b->subnets[i].base) managed=1;
+                        for(unsigned i=0;i<b->npeers;i++) if(b->peers[i].ip==ip && b->peers[i].guest==port){
+                            to=b->peers[i].dest;h=b->peers[i].host;break;
+                        }
+                        if(h){
+                            uintptr_t addr=(regs.sp-256)&~(uintptr_t)15;
+                            dst.sin_addr.s_addr=htonl(to);dst.sin_port=htons(h);
+                            if(regs.sp>256 && ng_guest_copy(tid,&dst,addr,sizeof(dst),1)==sizeof(dst)){
+                                regs.regs[4]=addr;changed=1;break;
+                            }
+                        }
+                        if(managed || h){regs.regs[4]=0;current->path_errno=EACCES;changed=1;break;}
+                    }
+                }
+                /* fall through */
+            case SYS_recvfrom:
                 changed=ng_nl_input(tid,&regs,&current->netlink,&current->path_errno);
                 break;
             case SYS_connect: case SYS_bind:
@@ -726,13 +759,17 @@ static int ng_go_events(pid_t root,int *status,int *done,int draining) {
                         struct ng_bridge *b=current->mounts.bridge;
                         unsigned ip=ntohl(dest.sin_addr.s_addr),port=ntohs(dest.sin_port),to=INADDR_LOOPBACK,h=0;
                         if(regs.regs[8]==SYS_connect) {
-                            if(ip>>24==127 && ip!=INADDR_LOOPBACK) ng_live_peers(b);
+                            ng_live_peers(b);
+                            int managed=0;
+                            if(b && ip==0x7f00000b && port==53) h=b->dns_port;
+                            if(b) for(unsigned i=0;i<b->nsubnets;i++)
+                                if((ip&b->subnets[i].mask)==b->subnets[i].base) managed=1;
                             if(b) for(unsigned i=0;i<b->npeers;i++) {
                                 if(b->peers[i].ip==ip && b->peers[i].guest==port) {
                                     to=b->peers[i].dest;h=b->peers[i].host;break;
                                 }
                             }
-                            if(!h && current->outbound && (ip>>24!=127 || ip==INADDR_LOOPBACK)) break;
+                            if(!managed && !h && current->outbound && (ip>>24!=127 || ip==INADDR_LOOPBACK)) break;
                         } else if(!ip || ip==INADDR_LOOPBACK) {
                             if(port==current->loopback_port) h=current->published_port;
                             if(b) for(unsigned i=0;i<b->nbind;i++) if(b->binds[i].guest==port) {

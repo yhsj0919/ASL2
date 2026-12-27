@@ -33,6 +33,8 @@ var idFormat = regexp.MustCompile("^[0-9a-f]{64}$")
 type obj = map[string]any
 type bridge struct {
 	Name, Id, Driver, Scope string
+	IPAM                    ipam
+	Containers              obj
 	Labels                  map[string]string
 	Created                 time.Time
 }
@@ -64,9 +66,9 @@ func network(w http.ResponseWriter, r *http.Request, p string) bool {
 			Labels               map[string]string
 			Options              map[string]string
 			Internal, EnableIPv6 bool
-			IPAM                 struct{ Config []obj }
+			IPAM                 ipam
 		}
-		if json.NewDecoder(io.LimitReader(r.Body, 1<<20)).Decode(&v) != nil || !valid.MatchString(v.Name) || v.Internal || v.EnableIPv6 || len(v.Options) > 0 || len(v.IPAM.Config) > 0 || (v.Driver != "" && v.Driver != "bridge") {
+		if json.NewDecoder(io.LimitReader(r.Body, 1<<20)).Decode(&v) != nil || !valid.MatchString(v.Name) || v.Internal || v.EnableIPv6 || len(v.Options) > 0 || (v.Driver != "" && v.Driver != "bridge") {
 			reject(w, 400, "NG supports basic IPv4 user-defined bridges")
 			return true
 		}
@@ -76,26 +78,54 @@ func network(w http.ResponseWriter, r *http.Request, p string) bool {
 		}
 		var id [32]byte
 		rand.Read(id[:])
-		b := bridge{v.Name, fmt.Sprintf("%x", id), "bridge", "local", v.Labels, time.Now()}
+		pool, err := createPool(v.IPAM)
+		if err != nil {
+			reject(w, 400, err.Error())
+			return true
+		}
+		if len(groups) >= 64 {
+			reject(w, 409, "network limit")
+			return true
+		}
+		b := bridge{Name: v.Name, Id: fmt.Sprintf("%x", id), Driver: "bridge", Scope: "local", Labels: v.Labels, Created: time.Now(), IPAM: pool}
 		data, _ := json.Marshal(b)
 		if err := os.WriteFile(filepath.Join(store, b.Id), data, 0600); err != nil {
 			reject(w, 500, err.Error())
 			return true
 		}
 		groups[b.Id] = b
+		if err := refresh(); err != nil {
+			delete(groups, b.Id)
+			os.Remove(filepath.Join(store, b.Id))
+			refresh()
+			reject(w, 500, err.Error())
+			return true
+		}
 		w.Header().Set("Content-Type", "application/json")
 		w.WriteHeader(201)
 		json.NewEncoder(w).Encode(obj{"Id": b.Id, "Warning": ""})
 		return true
 	}
+	if name, op, ok := strings.Cut(key, "/"); ok && r.Method == "POST" && (op == "connect" || op == "disconnect") {
+		if b, ok := lookup(name); ok {
+			change(w, r, b, op)
+			return true
+		}
+	}
 	if b, ok := lookup(key); ok {
+		b.Containers = obj{}
+		for id, m := range members {
+			if a, yes := m.links[b.Id]; yes {
+				b.Containers[id] = obj{"Name": m.Name, "IPv4Address": fmt.Sprintf("%s/%d", a.IP, prefix(b).Bits())}
+			}
+		}
 		if r.Method == "GET" {
 			w.Header().Set("Content-Type", "application/json")
 			json.NewEncoder(w).Encode(b)
 			return true
 		}
 		if r.Method == "DELETE" {
-			if active(b.Id) {
+			if len(b.Containers) > 0 || active(b.Id) {
 				reject(w, 409, "network has active endpoints")
 				return true
 			}
@@ -104,6 +134,7 @@ func network(w http.ResponseWriter, r *http.Request, p string) bool {
 				return true
 			}
 			delete(groups, b.Id)
+			refresh()
 			w.WriteHeader(204)
 			return true
 		}
@@ -131,6 +162,8 @@ func rewrite(w http.ResponseWriter, r *http.Request) bool {
 	labels := field(m, "Labels")
 	delete(labels, label)
 	delete(labels, "dev.asl.ng.endpoints")
+	delete(labels, "dev.asl.ng.ipv4")
+	requested := map[string]string{}
 	endpoints := field(field(m, "NetworkingConfig"), "EndpointsConfig")
 	networks := map[string][]string{}
 	if b, ok := lookup(mode); ok {
@@ -142,9 +175,18 @@ func rewrite(w http.ResponseWriter, r *http.Request) bool {
 			continue
 		}
 		ep, _ := raw.(obj)
-		if len(field(ep, "IPAMConfig")) > 0 {
-			reject(w, 400, "static IP is unsupported")
-			return false
+		if cfg := field(ep, "IPAMConfig"); len(cfg) > 0 {
+			ip, _ := cfg["IPv4Address"].(string)
+			if ip == "" || cfg["IPv6Address"] != nil && cfg["IPv6Address"] != "" {
+				reject(w, 400, "expected IPv4 address")
+				return false
+			}
+			test := member{links: map[string]attachment{}}
+			if err := test.attach(b.Id, ip, nil); err != nil {
+				reject(w, 409, err.Error())
+				return false
+			}
+			requested[b.Id] = ip
 		}
 		networks[b.Id] = nil
 		if aliases, ok := ep["Aliases"].([]any); ok {
@@ -188,6 +230,8 @@ func rewrite(w http.ResponseWriter, r *http.Request) bool {
 		}
 		encoded, _ := json.Marshal(networks)
 		labels["dev.asl.ng.endpoints"] = string(encoded)
+		ips, _ := json.Marshal(requested)
+		labels["dev.asl.ng.ipv4"] = string(ips)
 		host["NetworkMode"] = "bridge"
 		delete(m, "NetworkingConfig")
 	}
@@ -270,7 +314,7 @@ func modify(res *http.Response) error {
 			if !matchesNetwork(b, res.Request.URL.Query().Get("filters")) {
 				continue
 			}
-			list = append(list, obj{"Name": b.Name, "Id": b.Id, "Scope": b.Scope, "Driver": b.Driver, "Labels": b.Labels, "Created": b.Created})
+			list = append(list, obj{"Name": b.Name, "Id": b.Id, "IPAM": b.IPAM, "Scope": b.Scope, "Driver": b.Driver, "Labels": b.Labels, "Created": b.Created})
 		}
 		mu.Unlock()
 		res.Body, res.ContentLength = encode(list)
@@ -284,6 +328,11 @@ func modify(res *http.Response) error {
 		}
 		id, _ := m["Id"].(string)
 		if idFormat.MatchString(id) && field(m, "State")["Running"] == true {
+			mu.Lock()
+			if mbr := members[id]; mbr != nil && field(m, "NetworkSettings") != nil {
+				mbr.inspect(field(m, "NetworkSettings"))
+			}
+			mu.Unlock()
 			var ports []struct{ Address, Key string }
 			data, _ := os.ReadFile("/run/asl-docker/ports-" + id)
 			if json.Unmarshal(data, &ports) == nil && len(ports) > 0 {
@@ -317,6 +366,17 @@ func main() {
 			var b bridge
 			data, _ := os.ReadFile(filepath.Join(store, e.Name()))
 			if json.Unmarshal(data, &b) == nil && b.Id == e.Name() {
+				if !prefix(b).IsValid() {
+					pool, err := createPool(ipam{})
+					if err != nil {
+						panic(err)
+					}
+					b.IPAM = pool
+					data, _ := json.Marshal(b)
+					if err := os.WriteFile(filepath.Join(store, b.Id), data, 0600); err != nil {
+						panic(err)
+					}
+				}
 				groups[b.Id] = b
 			}
 		}
@@ -328,6 +388,20 @@ func main() {
 	}, Transport: &http.Transport{DisableCompression: true, DialContext: func(ctx context.Context, _, _ string) (net.Conn, error) {
 		return (&net.Dialer{}).DialContext(ctx, "unix", "/run/asl-docker/daemon.sock")
 	}}, ModifyResponse: modify}
+	control, e := net.Listen("unix", "/run/asl-docker/net-control.sock")
+	if e != nil {
+		panic(e)
+	}
+	defer control.Close()
+	go func() {
+		for {
+			c, err := control.Accept()
+			if err != nil {
+				return
+			}
+			go handleLease(c)
+		}
+	}()
 	l, e := net.Listen("unix", "/run/docker.sock")
 	if e != nil {
 		panic(e)

@@ -202,7 +202,7 @@ static int ng_child_base(pid_t pid,int dir,char *path) {
 #ifndef NG_SCOPED_ABI
 /* The IPv4 profile cannot reach link-local IPv6 resolvers. Keep the
  * space's IPv4 nameservers in order, without changing its own file. */
-static int ng_job_dns(int source) {
+static int ng_job_dns(int source,int embedded) {
     char buf[8193],*save=NULL;
     ssize_t n=read(source,buf,sizeof(buf)-1);
     ng_finish(source,n);
@@ -210,7 +210,8 @@ static int ng_job_dns(int source) {
     buf[n]=0;
     int fd=ng_host_call(SYS_memfd_create,"ng-resolv",MFD_CLOEXEC|MFD_ALLOW_SEALING,0,0,0);
     if(fd<0) return -1;
-    for(char *s=strtok_r(buf,"\n",&save);s;s=strtok_r(NULL,"\n",&save)) {
+    if(embedded && dprintf(fd,"nameserver 127.0.0.11\noptions ndots:0\n")<0) return ng_finish(fd,-1);
+    if(!embedded) for(char *s=strtok_r(buf,"\n",&save);s;s=strtok_r(NULL,"\n",&save)) {
         char ip[64];
         unsigned a,b,c,d;
         char tail;
@@ -456,7 +457,8 @@ static long ng_static_request(int listener, struct seccomp_notif *q, unsigned *f
                 if(fd<0) return -1;
                 struct stat st;
                 if(fstat(fd,&st) || !S_ISREG(st.st_mode)) {close(fd);errno=EACCES;return -1;}
-                if(dns && (fd=ng_job_dns(fd))<0) return -1;
+                if(dns) ng_live_peers(b);
+                if(dns && (fd=ng_job_dns(fd,b && b->dns_port))<0) return -1;
                 struct seccomp_notif_addfd add={.id=q->id,.srcfd=fd,.newfd_flags=a[2]&O_CLOEXEC,
                     .flags=SECCOMP_ADDFD_FLAG_SEND};
                 return ng_finish(fd,ioctl(listener,SECCOMP_IOCTL_NOTIF_ADDFD,&add));

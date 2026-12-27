@@ -110,6 +110,26 @@ def verify_web(folder, distro, local_only):
         print(distro, "outbound HTTP OK")
 
 
+def verify_switch(folder, distro):
+    text = (folder / f"switch-{distro}.log").read_text(encoding="utf-8-sig")
+    require("TRIAL_ERROR" not in text and f"END {distro} switch code=0" in text, distro + " final state")
+    for marker in ("READY 18080", "SWITCH 172.29.74.17", "SWITCH 172.29.75.22",
+                   "IPv4 address unavailable", "nameserver 127.0.0.11", "STREAM example.com", "SWITCH_OK"):
+        require(marker in text, distro + " " + marker)
+    require(re.findall(r"SWITCH PASS (\d)", text) == list("1234"), distro + " transitions")
+    require(text.count("SWITCH client ") == 1, distro + " single client")
+    steps = re.split(r"SWITCH STEP [1-4]", text)[1:]
+    require(len(steps) == 4, distro + " client transcript")
+    for i, step in enumerate(steps):
+        if i % 2:
+            require(len(re.findall(r"172\.29\.75\.41\s+STREAM ledger", step)) == 2
+                    and "HTTP/1.1 200" in step, distro + " DNS and HTTP")
+        else:
+            require("STREAM ledger" not in step and "/dev/tcp/172.29.75.41/18080: Permission denied" in step,
+                    distro + " detached")
+    print(distro, "IPAM, DNS, attach, detach and reattach OK")
+
+
 def verify_native(folder, distro):
     raw = (folder / f"native-{distro}.log").read_bytes()
     text = raw.decode("utf-16" if raw.startswith(b"\xff\xfe") else "utf-8-sig")
@@ -177,7 +197,9 @@ if __name__ == "__main__":
     cli.add_argument("--distro", choices=["ubuntu", "debian", "fedora"])
     args = cli.parse_args()
     for distro in ([args.distro] if args.distro else ["ubuntu", "debian", "fedora"]):
-        if args.tag == "native":
+        if args.tag == "switch":
+            verify_switch(args.logs, distro)
+        elif args.tag == "native":
             verify_native(args.logs, distro)
         elif args.tag == "pg":
             verify_pg(args.logs, distro)

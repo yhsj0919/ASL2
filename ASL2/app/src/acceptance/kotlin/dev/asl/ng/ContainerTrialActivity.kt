@@ -18,14 +18,14 @@ class ContainerTrialActivity : Activity() {
         val test = intent.getStringExtra("test")
         if (packageName != "dev.asl.ng.acceptance" || distribution == null || test == null ||
             distribution !in setOf("ubuntu", "debian", "fedora") ||
-            test !in setOf("live", "lan", "noble", "cli", "pg", "native-pg", "bridge", "web", "client", "linux-languages", "rootless", "engine", "native-uid", "setup-uid", "reset-uid", "caps", "repeat",
+            test !in setOf("switch", "live", "lan", "noble", "cli", "pg", "native-pg", "bridge", "web", "client", "linux-languages", "rootless", "engine", "native-uid", "setup-uid", "reset-uid", "caps", "repeat",
                 "cleanup", "cleanup-engine", "cleanup-uid", "ui-install", "ui-config", "ui-seed", "ui-clean", "ui-check") ||
             !File(cacheDir, "allow-container-$distribution-$test").delete()
         ) {
             finish()
             return
         }
-        if (test in setOf("live", "lan", "noble", "web", "bridge", "cli", "pg", "native-pg")) {
+        if (test in setOf("switch", "live", "lan", "noble", "web", "bridge", "cli", "pg", "native-pg")) {
             try {
                 startForegroundService(android.content.Intent(this, WebTrialService::class.java))
             } catch (e: IllegalStateException) {
@@ -39,12 +39,20 @@ class ContainerTrialActivity : Activity() {
                     else LinuxSpace.distribution(this, distribution)
                 val account = checkNotNull(SpaceAccounts(space).selected())
                 check(account.name() == if (distribution == "ubuntu") "ngfusionqa" else "nguserqa")
-                if (test in setOf("live", "lan", "noble", "web", "bridge", "cli", "pg", "native-pg")) {
+                if (test in setOf("switch", "live", "lan", "noble", "web", "bridge", "cli", "pg", "native-pg")) {
                     kotlinx.coroutines.runBlocking {
                         SpaceEngine.start(space, account.name())
                         try {
                             val api = LocalDocker(space)
-                            if (test == "live") {
+                            if (test == "switch") {
+                                val script=assets.open("container/net-switch.sh").bufferedReader().use { it.readText().replace("\r","") }
+                                space.startCommand(listOf("/usr/bin/bash","-c",script,"switch",account.name()),mapOf("LC_ALL" to "C")).use {
+                                    it.input().close()
+                                    it.output().bufferedReader().forEachLine { line -> Log.i(tag,"SWITCH $line") }
+                                    check(it.await().succeeded())
+                                }
+                                return@runBlocking
+                            } else if (test == "live") {
                                 val name="ng-"+java.util.UUID.randomUUID().toString().take(8)
                                 val script="""
                                     set -eu
