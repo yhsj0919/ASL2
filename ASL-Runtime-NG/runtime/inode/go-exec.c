@@ -362,7 +362,9 @@ denied6:
 }
 static int ng_job_plan(struct ng_guest_mount *view,int fs,const char *root,char *plan) {
     const char *split=strstr(root,"/vfs/dir/");
-    if(!split) return -1;
+    if(!split && !ng_native_layer(root,0))return -1;
+    const char *engine=split?root:"/var/lib/asl-docker/engine";
+    size_t engine_len=split?(size_t)(split-root):strlen(engine);
     struct ng_bridge *b=calloc(1,sizeof(*b));
     if(!b) return -1;
     view->bridge=b;
@@ -380,7 +382,7 @@ static int ng_job_plan(struct ng_guest_mount *view,int fs,const char *root,char 
         } else if(!legacy && !strncmp(line,"N ",2)) {
             if(b->network_count>=8 || strlen(line+2)!=64 || strspn(line+2,"abcdef0123456789")!=64) return -1;
             char path[PATH_MAX];
-            if(snprintf(path,sizeof(path),"%.*s/ng-live/%s",(int)(split-root),root,line+2)>=(int)sizeof(path)) return -1;
+            if(snprintf(path,sizeof(path),"%.*s/ng-live/%s",(int)engine_len,engine,line+2)>=(int)sizeof(path)) return -1;
             int fd=ng_dir_beneath(fs,path);
             if(fd<0) return -1;
             b->live_dir[b->network_count++]=fd;
@@ -413,7 +415,11 @@ static int ng_job_plan(struct ng_guest_mount *view,int fs,const char *root,char 
             for(unsigned i=0;i<b->nvol;i++) {
                 const char *old=b->volumes[i].target;
                 size_t m=strlen(old),k=m<n?m:n;
-                if(!strncmp(old,target,k) && (m==n || old[k]=='/' || target[k]=='/')) return -1;
+                if(!strncmp(old,target,k) && (m==n || old[k]=='/' || target[k]=='/')){
+                    if(m==n || !b->build_step || legacy)return -1;
+                    char parent=m<n?b->volumes[i].kind:*line;
+                    if(strchr("FAS",parent) && parent)return -1;
+                }
             }
             if(!legacy && strchr("FAST",*line)){
                 if(!b->build_step)return -1;
@@ -470,16 +476,19 @@ static int ng_job_plan(struct ng_guest_mount *view,int fs,const char *root,char 
                 struct ng_snapshot *active=ng_snapshots;
                 while(active && (!active->writable || strcmp(active->source,root)))active=active->next;
                 const char *prefix="/var/lib/asl-docker/engine/vfs/dir/";
-                if(!active || strncmp(volume,prefix,strlen(prefix)))return -1;
+                if(!active)return -1;
+                if(!ng_native_layer(volume,0)){
+                if(strncmp(volume,prefix,strlen(prefix)))return -1;
                 const char *id=volume+strlen(prefix);
                 if(!*id || id[strspn(id,"abcdefghijklmnopqrstuvwxyz0123456789")])return -1;
+                }
                 b->volumes[b->nvol].readonly=*line=='R';
             }else if(!strncmp(volume,"/home/",6)) {
                 const char *sub=strchr(volume+6,'/');
                 if(!sub || !sub[1] || strstr(volume,"/.") || strstr(volume,"//")) return -1;
             } else {
-                if(strncmp(volume,root,split-root) || strncmp(volume+(split-root),"/volumes/",9)) return -1;
-                const char *id=volume+(split-root)+9;
+                if(strncmp(volume,engine,engine_len) || strncmp(volume+engine_len,"/volumes/",9)) return -1;
+                const char *id=volume+engine_len+9;
                 size_t len=strspn(id,"abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789_.-");
                 if(!len || len>255 || !isalnum((unsigned char)*id) || strcmp(id+len,"/_data")) return -1;
             }
@@ -488,6 +497,15 @@ static int ng_job_plan(struct ng_guest_mount *view,int fs,const char *root,char 
             strcpy(b->volumes[b->nvol].target,target);
             b->volumes[b->nvol++].fd=fd;
         }
+    }
+    // A nested mount shadows its parent regardless of OCI ordering.
+    if(b->build_step)for(unsigned i=1;i<b->nvol;i++){
+        __typeof__(b->volumes[0]) v=b->volumes[i];
+        unsigned j=i;
+        while(j && strlen(b->volumes[j-1].target)<strlen(v.target)){
+            b->volumes[j]=b->volumes[j-1];j--;
+        }
+        b->volumes[j]=v;
     }
     b->declared=b->nbind;
     if(b->nbind)b->server_mode=1;
@@ -505,7 +523,7 @@ static int ng_job_prepare(pid_t tid,const __u64 *args) {
     if(ng_string(tid,args[1],root,sizeof(root))) return -1;
     if(root[0]!='/' || !root[1] || root[strlen(root)-1]=='/') {errno=EINVAL;return -1;}
     const char *layer=strstr(root,"/vfs/dir/");
-    if(!layer || !layer[9] || layer[9]=='.' || strchr(layer+9,'/')) {errno=EINVAL;return -1;}
+    if(!ng_native_layer(root,0) && (!layer || !layer[9] || layer[9]=='.' || strchr(layer+9,'/'))) {errno=EINVAL;return -1;}
     int fs=ng_store_open(AT_FDCWD,g_ddnatv_root,O_RDONLY|O_DIRECTORY|O_NOFOLLOW|O_CLOEXEC);
     if(fs<0) return -1;
     int anchor=ng_dir_beneath(fs,root);

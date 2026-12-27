@@ -52,6 +52,23 @@ class MountCheck {
      }finally{Files.delete(lock);}
      return;
    }
+   if(args.length>0 && args[0].equals("nested")){
+     var top=Path.of("/tree/MountCheck.java");
+     var child=Path.of("/tree/cache");
+     var item=child.resolve("own");
+     var inner=child.resolve("source");
+     var sub=child.resolve("ram/own");
+     var source=Files.readString(top);
+     if(!source.equals(Files.readString(inner)))throw new Exception("nested bind");
+     for(var f:new Path[]{top,inner})try{Files.writeString(f,"bad");throw new Exception("writable child");}
+     catch(FileSystemException e){if(!e.getReason().contains("Read-only"))throw e;}
+     Files.writeString(item,"cache");Files.writeString(sub,"tmpfs");
+     if(!Files.readString(sub.resolveSibling("../own")).equals("cache")||!Files.readString(sub).equals("tmpfs"))throw new Exception("nested data");
+     try{Files.move(sub,item,StandardCopyOption.ATOMIC_MOVE);throw new Exception("nested move");}
+     catch(AtomicMoveNotSupportedException expected){}
+     if(!Files.readString(item).equals("cache"))throw new Exception("clobbered");
+     System.out.println("NESTED-OK");return;
+   }
    if(args.length>0 && args[0].equals("quota")){
      var block=new byte[65536];
      Files.write(ram,block);
@@ -64,7 +81,16 @@ class MountCheck {
      Files.delete(spill);
      try(var mapFile=FileChannel.open(ram,StandardOpenOption.CREATE,StandardOpenOption.READ,StandardOpenOption.WRITE)){
        var mapped=mapFile.map(FileChannel.MapMode.READ_WRITE,0,65536);
-       mapped.put(0,(byte)11);mapped.put(65535,(byte)22);mapped.force();
+       mapped.put(0,(byte)11);mapped.put(7,(byte)12);
+       try(var out=FileChannel.open(spill,StandardOpenOption.WRITE,StandardOpenOption.CREATE_NEW)){
+       if(out.write(java.nio.ByteBuffer.allocate(61440))!=61440)throw new Exception("short spill");
+       try{out.write(java.nio.ByteBuffer.wrap(new byte[]{1}));throw new Exception("dirty page not charged");}
+       catch(java.io.IOException expected){if(!expected.getMessage().contains("No space"))throw expected;}
+       }
+       Files.delete(spill);
+       System.out.println("FIRST-DIRTY-OK");
+       for(int pos=4096;pos<65536;pos+=4096)mapped.put(pos,(byte)1);
+       mapped.put(65535,(byte)22);mapped.force();
        if(Files.readAllBytes(ram)[65535]!=22)throw new Exception("map readback");
        try{Files.write(spill,new byte[]{1});throw new Exception("mmap reservation missing");}
        catch(java.io.IOException expected){if(!expected.getMessage().contains("No space"))throw expected;}
@@ -252,6 +278,7 @@ cat >>Mountfile <<'DOCKER'
 RUN --mount=type=tmpfs,target=/ram --mount=type=cache,id=RECOVERY,target=/resume,sharing=locked ["/usr/lib/jvm/java-21-openjdk-arm64/bin/java","MountCheck.java","retry"]
 RUN --mount=type=bind,source=MountCheck.java,target=/one --mount=type=tmpfs,target=/ram --mount=type=secret,id=marker,required=true --mount=type=ssh,required=true ["/usr/lib/jvm/java-21-openjdk-arm64/bin/java","MountCheck.java"]
 RUN ["/usr/lib/jvm/java-21-openjdk-arm64/bin/java","MountCheck.java","clean"]
+RUN --mount=type=bind,target=/tree --mount=type=cache,id=RECOVERY-inner,target=/tree/cache --mount=type=bind,source=MountCheck.java,target=/tree/cache/source --mount=type=tmpfs,target=/tree/cache/ram ["/usr/lib/jvm/java-21-openjdk-arm64/bin/java","MountCheck.java","nested"]
 RUN --mount=type=tmpfs,target=/ram,size=65536 ["/usr/lib/jvm/java-21-openjdk-arm64/bin/java","MountCheck.java","quota"]
 RUN --mount=type=tmpfs,target=/ram ["/usr/lib/jvm/java-21-openjdk-arm64/bin/java","MountCheck.java","inode"]
 USER 1011:1012

@@ -52,7 +52,7 @@ android {
 // packages can test candidates, but a release must never bundle a candidate.
 def approved = [
  '../.stage/assets/asl-components/g2-mesa.bundle': 'c2ab70358c788c08297b4f5e16981aa953f9aa89da62f598308a4d085b49fb1f',
- '../../ASL-Runtime-NG/runtime/inode/jniLibs/arm64-v8a/libng-hook.so': 'c99cf1acac4c3534efc0af91ee4e2f63706bb53039db93ca9d1d4132e9cf6c8e',
+ '../../ASL-Runtime-NG/runtime/inode/jniLibs/arm64-v8a/libng-hook.so': '53a5cd61a0cf5884ec533e4e85e8f84e6dd35a6152eca8e1159f35a89da3a8c2',
  '../../ASL-Runtime-NG/runtime/inode/jniLibs/arm64-v8a/libng-scoped.so': '5895d809a01cc63b026f965bfd6f157f4a1aa479d09b488a02f24034223cb520',
 ].collectEntries { path, digest -> [(file(path)):digest] }
 def verifyComponents = tasks.register("verifyReleaseComponents") {

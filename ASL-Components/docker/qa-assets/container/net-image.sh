@@ -3,6 +3,23 @@ export PATH=/usr/local/bin:/usr/bin:/bin HOME=/root
 unset DOCKER_HOST DOCKER_CONTEXT DOCKER_BUILDKIT BUILDX_BUILDER
 export BUILDKIT_PROGRESS=plain
 if [ -x /usr/local/bin/ng-bk-probe ]; then NG_MOUNT_VIEW=private NG_PEER_VIEW=tree NG_NETLINK_MODE=loopback /usr/local/bin/ng-bk-probe; fi
+# Obtain an actual containerd native snapshot via its API. Never evaluate
+# the mount command printed by ctr.
+(
+  set -eu
+  ns="ng-matrix-$2"
+  snap(){ ctr -a /run/asl-docker/ctr.sock -n "$ns" snapshots --snapshotter native "$@"; }
+  trap 'snap rm view 2>/dev/null || :;snap rm base 2>/dev/null || :;snap rm active 2>/dev/null || :;ctr -a /run/asl-docker/ctr.sock namespaces rm "$ns" 2>/dev/null || :' EXIT
+  snap prepare active
+  path=$(snap mounts /target active | awk '$1=="mount" && $3=="bind"{print $4}')
+  [[ "$path" =~ ^/var/lib/asl-docker/ctr/io\.containerd\.snapshotter\.v1\.native/snapshots/[0-9]+$ ]]
+  printf native >"$path/qa-check"
+  snap commit base active
+  snap view view base
+  ro=$(snap mounts /target view | awk '$1=="mount" && $3=="bind" && $7=="rbind,ro"{print $4}')
+  test "$ro" = "$path"
+  NG_MOUNT_VIEW=private NG_PEER_VIEW=tree NG_NETLINK_MODE=loopback /usr/local/bin/ng-bk-probe native "$ro"
+)
 p="build-$2"
 work="/home/$1/$p"
 if [ "${5:-}" = resume ]; then

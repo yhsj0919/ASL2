@@ -2,6 +2,16 @@
 
 ## 本机 Dockerfile 构建
 
+在 ARM64 Ubuntu 中从仓库根构建配额辅助库，随 NG 钩子、ng-oci、ng-bk-probe 和验收 APK 同步更新每套验收空间。
+
+```sh
+gcc -std=gnu11 -fPIC -shared -O2 -Wall -Wextra -Wl,-z,max-page-size=16384 -pthread ASL-Runtime-NG/runtime/inode/build-pages.c -o libng-pages.so
+install -m755 libng-pages.so /usr/local/lib/libng-pages.so
+```
+
+带限额的 tmpfs 构建通过 glibc 加载器预载 /run/ng-build-pages.so，支持写保护通知时按首次写页预留，特殊映射保留整段预留策略。
+
+
 强停恢复专测需要先同步 NG hook、ng-oci、ng-network、ng-bk-probe 和独立包。仅对 dev.asl.ng.acceptance 使用，关闭其中其他任务后运行。脚本会强停整个验收包，不影响正式包。每个发行版单独运行一轮，Distro 取 ubuntu、debian 或 fedora。
 
 ```powershell

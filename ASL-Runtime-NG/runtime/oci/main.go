@@ -558,6 +558,24 @@ func imageCommand(root string, env, args []string) ([]string, error) {
 }
 
 // Only a local BuildKit executor bundle may enter the synchronous run path.
+const nativeSnapshots = "/var/lib/asl-docker/ctr/io.containerd.snapshotter.v1.native/snapshots/"
+
+func nativeLayer(path string) bool {
+	id, ok := strings.CutPrefix(path, nativeSnapshots)
+	if !ok || id == "" || strings.Trim(id, "0123456789") != "" {
+		return false
+	}
+	_, err := strconv.ParseUint(id, 10, 64)
+	return err == nil
+}
+func engineFor(root string) string {
+	if nativeLayer(root) {
+		return "/var/lib/asl-docker/engine"
+	}
+	path, _, _ := strings.Cut(root, "/vfs/dir/")
+	return path
+}
+
 const buildDir = "/var/lib/asl-docker/engine/buildkit/executor/"
 
 func (o options) buildStep() bool {
@@ -684,10 +702,27 @@ func (o options) runStep() error {
 	if err = os.Chdir(filepath.Join(j.Root, j.Process.Cwd)); err != nil {
 		return err
 	}
+	pager := false
+	if len(j.Process.Args) > 2 && (j.Process.Args[1] == "--inhibit-cache" || j.Process.Args[1] == "--preload") {
+		for _, line := range strings.Split(j.Plan, "\n") {
+			fields := strings.Fields(line)
+			if len(fields) == 3 && fields[0] == "T" && strings.HasPrefix(fields[2], "tmpfs:") && !strings.HasPrefix(fields[2], "tmpfs:0:") {
+				if st, e := os.Lstat("/usr/local/lib/libng-pages.so"); e == nil && st.Mode().IsRegular() {
+					pager = true
+					if j.Process.Args[1] == "--preload" {
+						j.Process.Args[2] = "/run/ng-build-pages.so:" + j.Process.Args[2]
+					} else {
+						j.Process.Args = append([]string{j.Process.Args[0], "--preload", "/run/ng-build-pages.so"}, j.Process.Args[1:]...)
+					}
+				}
+				break
+			}
+		}
+	}
 	if err = j.bindGuest(); err != nil {
 		return err
 	}
-	if err = profile(0, j.Writable, j.Network, false, j.Managed); err != nil {
+	if err = profile(0, j.Writable, j.Network, false, j.Managed, pager); err != nil {
 		return err
 	}
 	return syscall.Exec(j.Entry, j.Process.Args, j.Process.Env)
@@ -715,8 +750,8 @@ func (o options) inspect() (*job, error) {
 			return nil, err
 		}
 		const prefix = "/var/lib/asl-docker/engine/vfs/dir/"
-		if !strings.HasPrefix(root, prefix) || filepath.Dir(root) != strings.TrimSuffix(prefix, "/") {
-			return nil, fmt.Errorf("unexpected VFS pin %s", root)
+		if !nativeLayer(root) && (!strings.HasPrefix(root, prefix) || filepath.Dir(root) != strings.TrimSuffix(prefix, "/")) {
+			return nil, fmt.Errorf("unexpected snapshot pin %s", root)
 		}
 		s.Root.Path = root
 		// profile() enforces PR_SET_NO_NEW_PRIVS before executing the layer.
@@ -740,8 +775,8 @@ func (o options) inspect() (*job, error) {
 		}
 	}
 	root := s.Root.Path
-	if !filepath.IsAbs(root) || filepath.Clean(root) != root || !strings.Contains(root, "/vfs/dir/") {
-		return nil, errors.New("a local VFS root is required")
+	if !filepath.IsAbs(root) || filepath.Clean(root) != root || (!nativeLayer(root) && !strings.Contains(root, "/vfs/dir/")) {
+		return nil, errors.New("a local VFS or native snapshot root is required")
 	}
 	hostNetwork := true
 	for _, ns := range s.Linux.Namespaces {
@@ -874,7 +909,7 @@ func (o options) inspect() (*job, error) {
 			PublishAllPorts bool
 			PortBindings    map[string][]struct{ HostIP, HostPort string }
 		}
-		engine, _, _ := strings.Cut(root, "/vfs/dir/")
+		engine := engineFor(root)
 		if load(filepath.Join(engine, "containers", o.id, "hostconfig.json"), &host) == nil {
 			if host.NetworkMode == "default" || host.NetworkMode == "bridge" {
 				network |= 1 << 32
@@ -1059,7 +1094,7 @@ func (o options) inspect() (*job, error) {
 			p.Args = append([]string{p.Args[0], "--preload", "/run/ng-accept.so"}, p.Args[1:]...)
 		}
 	}
-	engine, _, _ := strings.Cut(root, "/vfs/dir/")
+	engine := engineFor(root)
 	for _, m := range s.Mounts {
 		if o.buildStep() && (m.Type == "tmpfs" || m.Type == "bind") {
 			kind := ""
@@ -1114,7 +1149,7 @@ func (o options) inspect() (*job, error) {
 		if m.Destination == "/etc/hosts" || m.Destination == "/etc/hostname" || m.Destination == "/etc/resolv.conf" {
 			continue
 		}
-		if o.buildStep() && m.Type == "bind" && filepath.Dir(m.Source) == filepath.Join(engine, "vfs/dir") {
+		if o.buildStep() && m.Type == "bind" && (nativeLayer(m.Source) || filepath.Dir(m.Source) == filepath.Join(engine, "vfs/dir")) {
 			if !filepath.IsAbs(m.Destination) || m.Destination == "/" || filepath.Clean(m.Destination) != m.Destination || strings.ContainsAny(m.Source+m.Destination, " \t\n\r") {
 				return nil, errors.New("invalid build mount")
 			}
@@ -1318,7 +1353,7 @@ func (o options) create() error {
 // profile adds a real, inherited kernel filter on the exec thread. There
 // are no mount, namespace or ptrace calls. NG mediates process signals.
 // The caller has only the shim's stdin, stdout and stderr after exec.
-func profile(port uint16, volume bool, network uint64, terminal, managed bool) error {
+func profile(port uint16, volume bool, network uint64, terminal, managed, pager bool) error {
 	ipv6 := uint32(syscall.AF_INET)
 	if managed {
 		ipv6 = syscall.AF_INET6
@@ -1341,6 +1376,12 @@ func profile(port uint16, volume bool, network uint64, terminal, managed bool) e
 	}
 	if terminal {
 		filters = append(filters, syscall.SockFilter{Code: equal, K: syscall.SYS_SETPGID, Jf: 1}, syscall.SockFilter{Code: ret, K: permit})
+	}
+	if pager {
+		// User-mode faults only, plus the NG request for a single page.
+		for _, rule := range [][3]uint32{{282, 16, syscall.O_CLOEXEC | 1}, {syscall.SYS_FALLOCATE, 24, 0x4e470001}, {syscall.SYS_IOCTL, 24, 0xc018aa3f}, {syscall.SYS_IOCTL, 24, 0xc020aa00}, {syscall.SYS_IOCTL, 24, 0xc018aa06}, {syscall.SYS_IOCTL, 24, 0xc020aa08}} {
+			filters = append(filters, syscall.SockFilter{Code: equal, K: rule[0], Jf: 4}, syscall.SockFilter{Code: load, K: rule[1]}, syscall.SockFilter{Code: equal, K: rule[2], Jf: 1}, syscall.SockFilter{Code: ret, K: permit}, syscall.SockFilter{Code: load, K: 0})
+		}
 	}
 	for _, request := range []uint32{syscall.TCGETS, syscall.TCSETS, 0x5403, 0x5404, syscall.TIOCGWINSZ, syscall.TIOCGPGRP, syscall.TIOCSPGRP, syscall.TIOCGPTN, syscall.TIOCSPTLCK, syscall.TIOCSWINSZ, syscall.TIOCSCTTY, 0x5441 /* TIOCGPTPEER */} {
 		filters = append(filters, syscall.SockFilter{Code: equal, K: syscall.SYS_IOCTL, Jf: 4},
@@ -1603,7 +1644,7 @@ func serve(dir string) error {
 	if e := j.bindGuest(); e != nil {
 		return e
 	}
-	if e := profile(j.Port, j.Writable, j.Network, j.Process.Terminal, j.Managed); e != nil {
+	if e := profile(j.Port, j.Writable, j.Network, j.Process.Terminal, j.Managed, false); e != nil {
 		return e
 	}
 	return syscall.Exec(j.Entry, j.Process.Args, j.Process.Env)
@@ -1660,7 +1701,7 @@ func initJob(dir string) error {
 	if e = write(filepath.Join(dir, "started"), []byte("1")); e != nil {
 		return e
 	}
-	if e = profile(j.Port, j.Writable, j.Network, j.Process.Terminal, j.Managed); e != nil {
+	if e = profile(j.Port, j.Writable, j.Network, j.Process.Terminal, j.Managed, false); e != nil {
 		return fmt.Errorf("install offline profile: %w", e)
 	}
 	e = syscall.Exec(j.Entry, j.Process.Args, j.Process.Env)

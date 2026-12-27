@@ -69,6 +69,31 @@ func main() {
 		}
 	}
 	const root = "/var/lib/asl-docker/engine/"
+	if len(os.Args) == 3 && os.Args[1] == "native" {
+		src := os.Args[2]
+		id, ok := strings.CutPrefix(src, "/var/lib/asl-docker/ctr/io.containerd.snapshotter.v1.native/snapshots/")
+		if !ok || id == "" || strings.Trim(id, "0123456789") != "" {
+			panic("snapshot path")
+		}
+		dst, e := os.MkdirTemp(root+"tmp", "buildkit-mount")
+		must(e)
+		defer os.Remove(dst)
+		must(syscall.Mount(src, dst, "bind", syscall.MS_BIND|syscall.MS_REC|syscall.MS_RDONLY, ""))
+		data, e := os.ReadFile(dst + "/qa-check")
+		must(e)
+		if string(data) != "native" {
+			panic("native read")
+		}
+		if !errors.Is(os.WriteFile(dst+"/qa-check", nil, 0600), syscall.EROFS) {
+			panic("native writable")
+		}
+		must(syscall.Unmount(dst, 0))
+		if _, err := os.Stat(dst + "/qa-check"); !os.IsNotExist(err) {
+			panic("native unmount")
+		}
+		fmt.Println("PASS native snapshot EROFS unmount")
+		return
+	}
 	src, e := os.MkdirTemp(root+"vfs/dir", "ngqa")
 	must(e)
 	defer os.RemoveAll(src)

@@ -40,12 +40,19 @@ static int ng_readonly_volume(struct ng_bridge *b,int fd){
         if(b->volumes[i].fd==fd)return b->volumes[i].readonly;
     return 0;
 }
+static int ng_deepest_mount(struct ng_bridge *b,const char *path){
+    if(b)for(unsigned i=0;i<b->nvol;i++){
+        size_t n=strlen(b->volumes[i].target);
+        if(!strncmp(path,b->volumes[i].target,n)&&(!path[n]||path[n]=='/'))return (int)i;
+    }
+    return -1;
+}
 static int ng_bridge_volume(struct ng_bridge *b,char *path) {
     if(!b) return -1;
     for(unsigned i=0;i<b->nvol;i++) {
-        if(b->volumes[i].kind)continue;
         size_t n=strlen(b->volumes[i].target);
         if(!strncmp(path,b->volumes[i].target,n) && (!path[n] || path[n]=='/')) {
+            if(b->volumes[i].kind)return -1;
             memmove(path,path+n,strlen(path+n)+1);
             if(!*path) strcpy(path,"/");
             return b->volumes[i].fd;
@@ -174,6 +181,14 @@ static void ng_snapshot_remove(struct ng_snapshot **at){
     *at=v->next;ng_ram_free(v->files);close(v->fd);free(v);
 }
 static int ng_mount_location(int fd,char out[PATH_MAX]);
+#define NG_NATIVE_ROOT "/var/lib/asl-docker/ctr/io.containerd.snapshotter.v1.native/snapshots/"
+static int ng_native_layer(const char *path,int subpath){
+    const size_t n=sizeof(NG_NATIVE_ROOT)-1;
+    if(strncmp(path,NG_NATIVE_ROOT,n))return 0;
+    const char *id=path+n;
+    size_t count=strspn(id,"0123456789");
+    return count && count<=20 && (!id[count] || (subpath && id[count]=='/' && !strstr(id,"/..")));
+}
 static int ng_snapshot_mount(pid_t tid,int op,uintptr_t src,uintptr_t dst,unsigned long flags){
     char path[PATH_MAX],source[PATH_MAX];
     if(op!=SYS_mount && op!=SYS_umount2)return -2;
@@ -232,16 +247,18 @@ static int ng_snapshot_mount(pid_t tid,int op,uintptr_t src,uintptr_t dst,unsign
         }
         size_t len=strlen(g_ddnatv_root);
         if(len && g_ddnatv_root[len-1]=='/')len--;
-        if(strncmp(location,g_ddnatv_root,len)||strncmp(location+len,base,strlen(base))){errno=EXDEV;return ng_finish(fd,-1);}
+        if(strncmp(location,g_ddnatv_root,len)||(strncmp(location+len,base,strlen(base)) && !ng_native_layer(location+len,1))){errno=EXDEV;return ng_finish(fd,-1);}
         struct ng_snapshot *v=calloc(1,sizeof(*v));
         if(!v)return ng_finish(fd,-1);
         v->fd=fd;v->single=S_ISREG(st.st_mode);
         strcpy(v->target,path);strcpy(v->source,location+len);
         v->next=ng_snapshots;ng_snapshots=v;return 0;
     }
-    if(strncmp(source,base,strlen(base)))return -2;
-    char *id=source+strlen(base);
-    if(!*id || id[strspn(id,"0123456789abcdefghijklmnopqrstuvwxyz")])return -2;
+    if(!ng_native_layer(source,0)){
+        if(strncmp(source,base,strlen(base)))return -2;
+        char *id=source+strlen(base);
+        if(!*id || id[strspn(id,"0123456789abcdefghijklmnopqrstuvwxyz")])return -2;
+    }
     int root=ng_store_open(AT_FDCWD,g_ddnatv_root,O_RDONLY|O_DIRECTORY|O_NOFOLLOW|O_CLOEXEC);
     if(root<0)return -1;
     int target=ng_dir_beneath(root,path);

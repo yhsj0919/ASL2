@@ -493,6 +493,7 @@ static long ng_step_io(int listener,struct seccomp_notif *q,struct ng_go_task *j
     }else{
         for(unsigned i=0;i<b->nvol;i++){
             __typeof__(b->volumes[0]) *v=&b->volumes[i];
+            if(!v->kind && ng_deepest_mount(b,path)==(int)i)return -2;
             if(!v->kind)continue;
             size_t n=strlen(v->target);
             if(strncmp(path,v->target,n)||(path[n]&&path[n]!='/'))continue;
@@ -595,8 +596,9 @@ static long ng_step_io(int listener,struct seccomp_notif *q,struct ng_go_task *j
             pin=c->fd;
         }
         char name[64];snprintf(name,sizeof(name),"/proc/self/fd/%d",pin);
-        int fd=(directory || (created && ram<0))?fcntl(pin,F_DUPFD_CLOEXEC,3):ng_host_call(SYS_openat,AT_FDCWD,name,(a[2]&~(O_NOFOLLOW|O_CREAT|O_EXCL))|O_CLOEXEC,0,0);
+        int fd=(directory || (created && ram<0))?fcntl(pin,F_DUPFD_CLOEXEC,3):ng_host_call(SYS_openat,AT_FDCWD,name,(a[2]&~(O_NOFOLLOW|O_CREAT|O_EXCL|O_APPEND))|O_CLOEXEC,0,0);
         if(fd<0)return -1;
+        if((a[2]&O_APPEND) && !directory && fcntl(fd,F_SETFL,fcntl(fd,F_GETFL)|O_APPEND)<0)return ng_finish(fd,-1);
         struct seccomp_notif_addfd add={.id=q->id,.srcfd=fd,.newfd_flags=a[2]&O_CLOEXEC,.flags=SECCOMP_ADDFD_FLAG_SEND};
         return ng_finish(fd,ioctl(listener,SECCOMP_IOCTL_NOTIF_ADDFD,&add));
     }
@@ -636,7 +638,7 @@ static long ng_step_io(int listener,struct seccomp_notif *q,struct ng_go_task *j
         if(ng_string(pid,a[3],dst,sizeof(dst))||ng_step_path(job,pid,a[2],dst))return -1;
         __typeof__(b->volumes[0]) *v=&b->volumes[ram];
         size_t n=strlen(v->target);
-        if(strncmp(dst,v->target,n)||dst[n]!='/'||!dst[n+1]){errno=EXDEV;return -1;}
+        if(ng_deepest_mount(b,dst)!=ram||strncmp(dst,v->target,n)||dst[n]!='/'||!dst[n+1]){errno=EXDEV;return -1;}
         if(nr==SYS_renameat2 && (a[4]&~1UL)){errno=EINVAL;return -1;}
         if(ng_ram_parent(v->files,dst+n+1))return -1;
         const char *newname=dst+n+1;
@@ -706,6 +708,12 @@ static long ng_static_request(int listener, struct seccomp_notif *q, unsigned *f
             for(unsigned i=0;i<b->nvol;i++)if(b->volumes[i].quota){
                 unsigned ix;
                 struct ng_ram_file *f=ng_step_fd(b,pid,a[nr==SYS_mmap?4:0],&ix,NULL);
+                if(nr==SYS_fallocate && a[1]==0x4e470001){
+                    if(!f || f->directory || !b->volumes[ix].quota){errno=ENODEV;return -1;}
+                    if(!a[3])return 0;
+                    if(a[3]!=(unsigned)getpagesize() || a[2]%a[3]){errno=EINVAL;return -1;}
+                    return ng_step_space(b,ix,f,pid,nr,a);
+                }
                 if(f && ng_step_space(b,ix,f,pid,nr,a))return -1;
                 break;
             }
@@ -934,14 +942,15 @@ static long ng_static_request(int listener, struct seccomp_notif *q, unsigned *f
                 return ng_finish(fd,ioctl(listener,SECCOMP_IOCTL_NOTIF_ADDFD,&add));
             }
             int dns=job->outbound && !strcmp(requested,"/etc/resolv.conf");
-            if(dns || ((job->published_port || (b && b->server_mode)) && !strcmp(requested,"/run/ng-accept.so"))) {
+            int pages=b && b->build_step && !strcmp(requested,"/run/ng-build-pages.so");
+            if(pages || dns || ((job->published_port || (b && b->server_mode)) && !strcmp(requested,"/run/ng-accept.so"))) {
                 if(a[2]&~(unsigned long)(O_CLOEXEC|O_LARGEFILE|O_NOFOLLOW|O_NONBLOCK)) {errno=EROFS;return -1;}
                 int fs=ng_store_open(AT_FDCWD,g_ddnatv_root,O_RDONLY|O_DIRECTORY|O_NOFOLLOW|O_CLOEXEC);
                 if(fs<0) return -1;
                 int dir=ng_dir_beneath(fs,dns?"etc":"usr/local/lib");
                 ng_finish(fs,dir);
                 if(dir<0) return -1;
-                int fd=ng_store_open(dir,dns?"resolv.conf":"ng-accept.so",O_RDONLY|O_NOFOLLOW|O_NONBLOCK|O_CLOEXEC);
+                int fd=ng_store_open(dir,dns?"resolv.conf":pages?"libng-pages.so":"ng-accept.so",O_RDONLY|O_NOFOLLOW|O_NONBLOCK|O_CLOEXEC);
                 ng_finish(dir,fd);
                 if(fd<0) return -1;
                 struct stat st;
