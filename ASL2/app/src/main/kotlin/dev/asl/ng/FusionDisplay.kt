@@ -40,6 +40,8 @@ internal class FusionDisplay(private val edge: Int, private val nativeEdge: Int,
         private const val BASE_DPI = 96
         private const val RESOLUTION = "render-resolution"
         private const val SCALE = "window-scale-percent"
+        private const val STATUS_BAR = "fusion-status-bar"
+        fun showStatusBar(context: Context) = readValue(context, STATUS_BAR) == 1
         private val scales = listOf(0, 100, 120, 125, 150, 175, 200, 225, 250, 275, 300, 350, 400, 450, 500)
 
         @JvmStatic
@@ -54,7 +56,7 @@ internal class FusionDisplay(private val edge: Int, private val nativeEdge: Int,
         }
 
         @Composable
-        fun WindowSettings(context: android.app.Activity) {
+        fun WindowSettings(context: android.app.Activity, hasApps: Boolean, onAppButtons: () -> Unit) {
             val bounds = remember(LocalConfiguration.current) {
                 context.getSystemService(WindowManager::class.java)!!.maximumWindowMetrics.bounds
             }
@@ -63,13 +65,24 @@ internal class FusionDisplay(private val edge: Int, private val nativeEdge: Int,
             var edge by remember(native) { mutableIntStateOf(read(context).edge) }
             var percent by remember { mutableIntStateOf(readValue(context, SCALE)) }
             var close by remember { mutableStateOf(FusionChrome.closeEnabled(context)) }
+            var statusBar by remember { mutableStateOf(showStatusBar(context)) }
             val automatic = (100f * automaticDpi(context, edge, native) / BASE_DPI).roundToInt()
             Card(Modifier.fillMaxWidth()) {
-                SuperSwitch(title = "自动补充关闭按钮", summary = "应用把窗口装饰交给系统时，在右上角显示关闭按钮。",
+                SuperSwitch(title = "自动补充右上角按钮", summary = "为使用系统窗口装饰的应用显示最小化和关闭按钮。",
                     checked = close, onCheckedChange = {
                         FusionChrome.setCloseEnabled(context, it)
                         close = FusionChrome.closeEnabled(context)
                     })
+            }
+            if (hasApps) Card(Modifier.fillMaxWidth()) {
+                AssociationRow("按应用设置右上角按钮", "›") { onAppButtons() }
+            }
+            Card(Modifier.fillMaxWidth()) {
+                SuperSwitch(title = "显示安卓状态栏", summary = "仅在融合应用中显示，桌面模式仍然全屏。",
+                    checked = statusBar, onCheckedChange = { show -> save(context, notify = false) {
+                        writeValue(context, STATUS_BAR, if (show) 1 else 0)
+                        statusBar = show
+                    } })
             }
             Card(Modifier.fillMaxWidth()) {
                 SuperDropdown(title = "Linux 界面缩放", summary = "自动跟随渲染分辨率，手动保持所选比例",

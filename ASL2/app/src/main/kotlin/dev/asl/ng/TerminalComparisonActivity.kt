@@ -165,7 +165,7 @@ class TerminalComparisonActivity : ComponentActivity() {
             .putExtra("requestedAtNanos", SystemClock.elapsedRealtimeNanos())
             .putExtra("space", number).putExtra("accountUid", if (ubuntu) 1001L else 1000L)
             .putExtra("qaClipboardDistro", distribution).putExtra("qaDisplayOnly", true)
-            .putExtra("title", "$distribution · $browser").putExtra("startFullscreen", true)
+            .putExtra("title", "$distribution · $browser")
             .putExtra("args", arguments))
         finish()
     }

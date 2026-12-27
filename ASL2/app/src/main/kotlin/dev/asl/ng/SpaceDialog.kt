@@ -41,6 +41,7 @@ internal data class SpaceDialog(
     val account: ((String, String) -> Unit)? = null,
     val dismissLabel: String = "返回",
     val anchor: androidx.compose.ui.unit.IntOffset? = null,
+    val resumeName: String? = null,
 ) {
     data class Input(val hint: String, val value: String, val confirm: String, val submit: (String) -> Unit)
 }
@@ -129,8 +130,7 @@ internal fun SpaceDialogContent(model: SpaceDialog, dismiss: () -> Unit) {
                         Modifier.heightIn(max = 360.dp).verticalScroll(rememberScrollState()),
                         verticalArrangement = Arrangement.spacedBy(6.dp),
                     ) {
-                        model.message?.let { Text(it, Modifier.padding(16.dp), style = MiuixTheme.textStyles.body2) }
-                    model.actions.forEach { action ->
+                        model.actions.forEach { action ->
                             Button(
                                 onClick = { dismiss(); action.callback.run() },
                                 enabled = action.enabled,
@@ -140,7 +140,7 @@ internal fun SpaceDialogContent(model: SpaceDialog, dismiss: () -> Unit) {
                     }
                 }
                 model.account?.let { submit ->
-                    var name by remember(model) { mutableStateOf("") }
+                    var name by remember(model) { mutableStateOf(model.resumeName.orEmpty()) }
                     var password by remember(model) { mutableStateOf("") }
                     var confirmation by remember(model) { mutableStateOf("") }
                     val valid = name.matches(Regex("[a-z_][a-z0-9_-]{0,31}")) && name != "root"
@@ -150,7 +150,8 @@ internal fun SpaceDialogContent(model: SpaceDialog, dismiss: () -> Unit) {
                         RoundedCornerShape(14.dp)).padding(14.dp)
                     val style = MiuixTheme.textStyles.body1.copy(color = colors.onSurface)
                     Text("账号")
-                    BasicTextField(name, { name = it }, field, singleLine = true, textStyle = style)
+                    BasicTextField(name, { name = it }, field, singleLine = true, textStyle = style,
+                        readOnly = model.resumeName != null)
                     if (name.isNotEmpty() && !valid) Text("请用小写字母或下划线开头，可含数字和短横线，不能使用 root")
                     for (repeat in listOf(false, true)) {
                         Text(if (repeat) "确认密码" else "密码")
@@ -163,7 +164,9 @@ internal fun SpaceDialogContent(model: SpaceDialog, dismiss: () -> Unit) {
                     }
                     if (confirmation.isNotEmpty() && !match) Text("请确认密码非空且两次输入一致")
                     Button(onClick = { dismiss(); submit(name, password) }, enabled = valid && match,
-                        modifier = Modifier.fillMaxWidth()) { Text("创建用户并继续") }
+                        modifier = Modifier.fillMaxWidth()) {
+                        Text(if (model.resumeName == null) "创建用户并继续" else "设置密码并继续")
+                    }
                 }
                 val input = model.input
                 if (input != null) {

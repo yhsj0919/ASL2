@@ -1,6 +1,9 @@
 package dev.asl.ng.runtime;
 
 import android.content.Context;
+import android.system.ErrnoException;
+import android.system.Os;
+import android.system.OsConstants;
 import java.io.File;
 import java.io.IOException;
 import java.io.InputStream;
@@ -75,9 +78,17 @@ public final class LinuxSpace {
     }
 
     public static int createUbuntu(Context context) throws IOException, InterruptedException {
+        return createUbuntu(context, ignored -> true);
+    }
+
+    // Reserve the ID under the same lock as image publication. The host can
+    // persist its first-run state before an installed space becomes visible.
+    public static int createUbuntu(Context context, java.util.function.IntPredicate reserve)
+            throws IOException, InterruptedException {
         synchronized (LinuxSpace.class) {
             int number = 1;
             while (new LinuxSpace(context, number).root.exists()) number++;
+            if (!reserve.test(number)) throw new IOException("无法保存新空间的初始化进度");
             new LinuxSpace(context, number).prepare();
             return number;
         }
@@ -133,6 +144,10 @@ public final class LinuxSpace {
 
                 @Override public java.nio.file.FileVisitResult visitFile(Path file,
                         java.nio.file.attribute.BasicFileAttributes attributes) throws IOException {
+                    // Older offline input bundles contain a dpkg hook for an
+                    // unregistered package. APT installs its own hook with ibus.
+                    if (layer.relativize(file).toString().equals("usr/share/python3/runtime.d/ibus.rtupdate"))
+                        return java.nio.file.FileVisitResult.CONTINUE;
                     Path target = destination.resolve(layer.relativize(file));
                     try {
                         Files.copy(file, target, java.nio.file.LinkOption.NOFOLLOW_LINKS,
@@ -671,6 +686,33 @@ public final class LinuxSpace {
         return hostDiscoveryGrant().resolveSibling(distro + "-" + number + ".json");
     }
 
+    public void refreshHostDiscovery() throws IOException {
+        synchronized (LinuxSpace.class) {
+            if (capabilities().hostDiscoveryAuthorized()) setHostDiscoveryAuthorized(true);
+        }
+    }
+
+    private void addDeviceInventory(org.json.JSONObject report) throws org.json.JSONException {
+        var usb = new org.json.JSONArray();
+        var manager = context.getSystemService(android.hardware.usb.UsbManager.class);
+        if (manager != null) for (var device : manager.getDeviceList().values()) {
+            var interfaces = new org.json.JSONArray();
+            for (int i = 0; i < device.getInterfaceCount(); ++i) {
+                var iface = device.getInterface(i);
+                interfaces.put(new org.json.JSONObject().put("class", iface.getInterfaceClass())
+                        .put("subclass", iface.getInterfaceSubclass()).put("protocol", iface.getInterfaceProtocol()));
+            }
+            usb.put(new org.json.JSONObject().put("vendorId", device.getVendorId()).put("productId", device.getProductId())
+                    .put("name", device.getProductName()).put("interfaces", interfaces));
+        }
+        var sensors = new org.json.JSONArray();
+        var service = context.getSystemService(android.hardware.SensorManager.class);
+        if (service != null) for (var sensor : service.getSensorList(android.hardware.Sensor.TYPE_ALL))
+            sensors.put(new org.json.JSONObject().put("name", sensor.getName())
+                    .put("type", sensor.getStringType()).put("vendor", sensor.getVendor()));
+        report.put("updatedAtMs", System.currentTimeMillis()).put("usb", usb).put("sensors", sensors);
+    }
+
     public void setHostDiscoveryAuthorized(boolean authorized) throws IOException {
         synchronized (LinuxSpace.class) {
             requireReady();
@@ -688,6 +730,7 @@ public final class LinuxSpace {
                             .put("android", info.androidVersion()).put("sdk", info.sdk())
                             .put("usbHostSupported", info.usbHost());
                     var report = new org.json.JSONObject().put("hostDevelopmentEnabled", true).put("host", host);
+                    addDeviceInventory(report);
                     Files.writeString(pending, report + "\n");
                     if (!Files.exists(grant)) Files.createFile(grant);
                     Files.move(pending, hostDiscoveryReport(), StandardCopyOption.ATOMIC_MOVE,
@@ -717,6 +760,19 @@ public final class LinuxSpace {
                 context.getPackageManager().hasSystemFeature(android.content.pm.PackageManager.FEATURE_USB_HOST));
     }
 
+    String systemBinds() {
+        // NativeGuest resolves explicit mounts before its /dev/shm fallback.
+        // Keep shared memory local to this space even when /dev is passed through.
+        return "/proc:/proc|" + new File(root, "tmp/shm").getAbsolutePath()
+                + ":/dev/shm|/dev:/dev|/sys:/sys";
+    }
+
+    String sessionPreload(boolean scoped) throws IOException {
+        // Graphical applications can spawn PTY children as well. On this
+        // Android kernel TCGETS works while libc's TCGETS2 returns EACCES.
+        return prepareHook(scoped).getPath() + (scoped ? "" : ":" + terminalCompat.getPath());
+    }
+
     String withHostDiscovery(String bindings) {
         if (android.os.Build.VERSION.SDK_INT >= 30 && android.os.Environment.isExternalStorageManager()) {
             bindings += "|" + android.os.Environment.getExternalStorageDirectory().getAbsolutePath() + ":/mnt/android";
@@ -732,6 +788,27 @@ public final class LinuxSpace {
         String guest = "/run/ng-audio.sock";
         environment.put("DDNATV_BINDS", environment.getOrDefault("DDNATV_BINDS", "") + "|" + socket + ":" + guest);
         environment.put("PULSE_SERVER", "unix:" + guest);
+    }
+
+    // NativeGuest maps /dev/shm to the space's tmp/shm. Recreate the
+    // backing directory after tmp cleanup, without following guest links
+    // or widening permissions on an existing user-supplied directory.
+    private void prepareSharedMemory() throws IOException {
+        try (var tmp = GuestRuntimeDirectory.pin(new File(root, "tmp").getPath())) {
+            String path = "/proc/self/fd/" + tmp.getFd() + "/shm";
+            boolean created = false;
+            try {
+                Os.mkdir(path, 01777);
+                created = true;
+            } catch (ErrnoException e) {
+                if (e.errno != OsConstants.EEXIST) throw e;
+            }
+            try (var shm = GuestRuntimeDirectory.pin(path)) {
+                if (created) Os.fchmod(shm.getFileDescriptor(), 01777);
+            }
+        } catch (ErrnoException e) {
+            throw new IOException("无法准备空间共享内存目录", e);
+        }
     }
 
     public void prepare() throws IOException, InterruptedException {
@@ -751,6 +828,7 @@ public final class LinuxSpace {
                 else importDistribution();
             }
             UbuntuLoaderCompatibility.prepare(root.toPath(),distro);
+            prepareSharedMemory();
             if (!usesObjectMount()) {
                 Files.createDirectories(root.toPath().resolve("var/lib/ng-inode/objects"));
                 Files.createDirectories(root.toPath().resolve("var/lib/ng-inode/names"));
@@ -872,6 +950,37 @@ public final class LinuxSpace {
         return GuestExecution.start(context, command);
     }
 
+    /** Complete interrupted inode transactions before starting the scoped process tree.
+     * The regular hook owns the same flock, recovery and index validation as the
+     * scoped hook, without a supervisor round trip for every directory entry.
+     * Neither this launcher nor the browser may clear the marker themselves. */
+    void recoverBeforeScopedLaunch(long expectedUid) throws IOException, InterruptedException {
+        Path marker = guestPath("/var/lib/ng-inode").toPath().resolve(".pending");
+        if (Files.notExists(marker, java.nio.file.LinkOption.NOFOLLOW_LINKS)) return;
+        var account = new SpaceAccounts(this).selected();
+        var identity = account == null ? new Identity(0, 0)
+                : new Identity(account.uid(), account.gid(), account.groups());
+        if (expectedUid > 0 && identity.uid() != expectedUid)
+            throw new IOException("空间的默认普通用户已变更，请重新打开应用");
+        long start = android.os.SystemClock.elapsedRealtime();
+        // A no-op runs the inode constructor before main. A concurrent writer
+        // can legitimately recreate .pending, so the scoped hook still checks it.
+        try (var recovery = startCommandAs(identity, List.of("/usr/bin/true"), Map.of("NG_INODE_PREFLIGHT", "1"))) {
+            recovery.input().close();
+            // The helper alone always exits successfully. Require confirmation
+            // from the hook, after it has retired the marker under the lock.
+            boolean ready = false;
+            try (var reader = new java.io.BufferedReader(new java.io.InputStreamReader(recovery.output()))) {
+                for (String line; (line = reader.readLine()) != null; )
+                    if ("NG_INODE_READY".equals(line)) ready = true;
+            }
+            if (!recovery.await().succeeded() || !ready)
+                throw new IOException("空间文件事务恢复失败，请检查存储空间后重试");
+        }
+        android.util.Log.i("NGGuest", "inode recovery " + id() + " elapsedMs=" +
+                (android.os.SystemClock.elapsedRealtime() - start));
+    }
+
     public GuestExecution.Command startCommand(List<String> command, java.util.Map<String, String> additions)
             throws IOException {
         return startCommand(command, additions, GuestExecution.Isolation.INHERIT);
@@ -905,9 +1014,9 @@ public final class LinuxSpace {
         }
         additions.forEach(environment::putIfAbsent);
         environment.put("DDNATV_REAL_EXE", target.getPath());
-        environment.put("DDNATV_BINDS", withHostDiscovery("/proc:/proc|/dev:/dev|/sys:/sys"));
+        environment.put("DDNATV_BINDS", withHostDiscovery(systemBinds()));
         mapAudioEndpoint(environment);
-        environment.put("LD_PRELOAD", prepareHook(isolation == GuestExecution.Isolation.SCOPED_CHILDREN).getPath());
+        environment.put("LD_PRELOAD", sessionPreload(isolation == GuestExecution.Isolation.SCOPED_CHILDREN));
         return GuestExecution.start(context, process, null, isolation);
     }
 
@@ -967,14 +1076,36 @@ public final class LinuxSpace {
         env.put("LANG", guestLocale());
         String zone = java.util.TimeZone.getDefault().getID();
         try {
-            Path file = guestPath("/etc/timezone").toPath();
-            if (Files.isRegularFile(file) && Files.size(file) <= 128) {
-                String configured = Files.readString(file).trim();
+            var file = GuestFiles.lookup(this, "/etc/timezone", true);
+            if (file != null) {
+                String configured = String.join("\n", file.readLines(128)).trim();
                 if (java.util.Arrays.asList(java.util.TimeZone.getAvailableIDs()).contains(configured))
                     zone = configured;
             }
         } catch (IOException ignored) {}
-        env.put("TZ", zone);
+        env.put("TZ", guestTimeZone(zone));
+    }
+
+    // glibc's internal tzfile open can bypass interposed path resolution.
+    // TZif v2+ stores the recurring POSIX rule at the end. Pass the rule
+    // (including both DST transitions), never a host path or a fixed offset.
+    private String guestTimeZone(String zone) {
+        try {
+            var file = GuestFiles.lookup(this, "/usr/share/zoneinfo/" + zone, true);
+            if (file == null) return zone;
+            byte[] data = file.readPrefix(65537);
+            int end = data.length - 1;
+            if (end < 45 || end >= 65536 || data[end] != '\n' ||
+                    data[0] != 'T' || data[1] != 'Z' || data[2] != 'i' || data[3] != 'f' ||
+                    data[4] < '2' || data[4] > '4') return zone;
+            int start = end;
+            while (start > 44 && data[start - 1] != '\n') --start;
+            if (start <= 44 || start == end || end - start > 255) return zone;
+            String rule = new String(data, start, end - start, java.nio.charset.StandardCharsets.US_ASCII);
+            if (rule.matches("(?:[A-Za-z]{3,}|<[A-Za-z0-9+-]{3,}>)[+-]?[0-9][A-Za-z0-9<>.,:+/-]*"))
+                return rule;
+        } catch (IOException ignored) {}
+        return zone;
     }
 
     String guestLocale() {

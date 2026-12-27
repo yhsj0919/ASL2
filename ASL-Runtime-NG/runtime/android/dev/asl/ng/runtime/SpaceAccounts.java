@@ -11,11 +11,16 @@ import java.util.Map;
 public final class SpaceAccounts {
     public record Account(String name, long uid, long gid, String home, List<Long> groups) {}
     private static final Object ACCOUNT_CHANGES = new Object();
+    private static final String IN_PROGRESS = "ng-new-account-";
     private final LinuxSpace space;
 
     public SpaceAccounts(LinuxSpace space) { this.space = space; }
 
-    public List<Account> ordinary() throws IOException {
+    public List<Account> ordinary() throws IOException { return accounts(false); }
+
+    public List<Account> unfinished() throws IOException { return accounts(true); }
+
+    private List<Account> accounts(boolean unfinished) throws IOException {
         var groups = Files.readAllLines(space.guestPath("/etc/group").toPath());
         var accounts = new ArrayList<Account>();
         for (String row : Files.readAllLines(space.guestPath("/etc/passwd").toPath())) {
@@ -25,6 +30,10 @@ public final class SpaceAccounts {
                     || fields[6].equals("/bin/sh") || fields[6].equals("/usr/bin/sh"))) continue;
             long uid = number(fields[2]), gid = number(fields[3]);
             if (uid < 1000 || uid >= 65534 || gid < 0 || !space.guestPath(fields[5]).isDirectory()) continue;
+            boolean pending = fields[4].startsWith(IN_PROGRESS) &&
+                    fields[0].matches("[a-z_][a-z0-9_-]{0,31}") &&
+                    fields[4].equals(creationTag(fields[0], false));
+            if (pending != unfinished) continue;
             var membership = new java.util.LinkedHashSet<Long>();
             for (String group : groups) {
                 var parts = group.split(":", -1);
@@ -35,6 +44,30 @@ public final class SpaceAccounts {
             accounts.add(new Account(fields[0], uid, gid, fields[5], List.copyOf(membership)));
         }
         return List.copyOf(accounts);
+    }
+
+    // Pair the new user's temporary GECOS with a per-attempt nonce. A name
+    // collision alone must never allow a retry to change an existing password.
+    private java.nio.file.Path creationFile(String name) throws IOException {
+        return space.guestPath("/etc").toPath().resolve(".ng-creating-" + name);
+    }
+
+    private String creationTag(String name, boolean create) throws IOException {
+        var file = creationFile(name);
+        if (Files.isRegularFile(file, java.nio.file.LinkOption.NOFOLLOW_LINKS) && Files.size(file) < 80) {
+            String saved = Files.readString(file);
+            if (saved.matches(IN_PROGRESS + "[a-f0-9-]{36}")) return saved;
+        }
+        if (!create) return null;
+        String tag = IN_PROGRESS + java.util.UUID.randomUUID();
+        var tmp = Files.createTempFile(file.getParent(), ".ng-new-", ".tmp");
+        try {
+            Files.writeString(tmp, tag);
+            Files.move(tmp, file, StandardCopyOption.ATOMIC_MOVE, StandardCopyOption.REPLACE_EXISTING);
+        } finally {
+            Files.deleteIfExists(tmp);
+        }
+        return tag;
     }
 
     private static long number(String text) {
@@ -83,10 +116,19 @@ public final class SpaceAccounts {
             throw new IOException("用户名需以小写字母或下划线开头，可含数字和短横线");
         synchronized (ACCOUNT_CHANGES) {
             space.prepare();
-            try (var command = space.startCommand(List.of("/usr/sbin/useradd", "-m", "-U", "-s", "/bin/bash", name),
-                    Map.of())) {
-                String output = new String(command.output().readAllBytes(), java.nio.charset.StandardCharsets.UTF_8).strip();
-                if (!command.await().succeeded()) throw new IOException("无法创建普通用户 · " + output);
+            boolean retry = unfinished().stream().anyMatch(user -> user.name().equals(name));
+            if (retry && password == null) throw new IOException("请重新输入此用户的密码");
+            if (!retry) {
+                if (Files.readAllLines(space.guestPath("/etc/passwd").toPath()).stream()
+                        .anyMatch(row -> row.startsWith(name + ":")))
+                    throw new IOException("用户名已存在 · " + name);
+                var add = new ArrayList<>(List.of("/usr/sbin/useradd", "-m", "-U", "-s", "/bin/bash"));
+                if (password != null) add.addAll(List.of("-c", creationTag(name, true)));
+                add.add(name);
+                try (var command = space.startCommand(add, Map.of())) {
+                    String output = new String(command.output().readAllBytes(), java.nio.charset.StandardCharsets.UTF_8).strip();
+                    if (!command.await().succeeded()) throw new IOException("无法创建普通用户 · " + output);
+                }
             }
             if (password != null) {
                 try (var command = space.startCommand(List.of("/usr/sbin/chpasswd", "-c", "SHA512"), Map.of())) {
@@ -96,6 +138,11 @@ public final class SpaceAccounts {
                     command.output().transferTo(java.io.OutputStream.nullOutputStream());
                     if (!command.await().succeeded()) throw new IOException("密码设置失败，未切换默认账号");
                 }
+                try (var command = space.startCommand(List.of("/usr/sbin/usermod", "-c", "", name), Map.of())) {
+                    command.output().transferTo(java.io.OutputStream.nullOutputStream());
+                    if (!command.await().succeeded()) throw new IOException("创建尚未完成，请重新输入密码");
+                }
+                Files.deleteIfExists(creationFile(name));
             }
             select(name);
         }

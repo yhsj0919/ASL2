@@ -58,6 +58,8 @@ class FusionAdjacentService : Service(), Choreographer.VsyncCallback {
     private var hostIds = LongArray(0)
     private var hostDecorations = IntArray(0)
     private var lastHostPoll = 0L
+    private var lastWindowPoll = 0L
+    private var lifetime = FusionWindowLifetime()
 
     override fun onBind(intent: Intent): IBinder = channel.binder
 
@@ -78,6 +80,7 @@ class FusionAdjacentService : Service(), Choreographer.VsyncCallback {
             when (message.what) {
                 START -> {
                     stopSession()
+                    lifetime = FusionWindowLifetime()
                     client = message.replyTo
                     space = data.getInt("space")
                     args = data.getStringArray("args")
@@ -144,6 +147,7 @@ class FusionAdjacentService : Service(), Choreographer.VsyncCallback {
             val height = data.getInt("height")
             if (!started) {
                 val directory = Files.createTempDirectory(cacheDir.toPath(), "wl-adjacent-").toFile()
+                ensureWaylandKeymap(directory)
                 socketDirectory = directory
                 val libraries = applicationInfo.nativeLibraryDir
                 System.load("$libraries/libwayland-server.so")
@@ -205,19 +209,28 @@ class FusionAdjacentService : Service(), Choreographer.VsyncCallback {
                 try {
                     val guest = LinuxSpace(this, selected)
                     SpaceAudio(this, guest, false).use { audio ->
-                        Fusion(guest, SpaceInitialization.driverPolicy).start(command, directory, false, useX11, inputSocket, density) {
-                            FusionAppearance.environment(this, guest, directory).toMutableMap().apply {
-                                try { put("PULSE_SERVER", audio.start()) }
-                                catch (failure: IOException) { Log.w("NGMic", "Adjacent session audio unavailable", failure) }
+                        val bridge = OpenTargetBridge(this, guest, directory)
+                        val events = SpaceEvents(this, guest, false)
+                        try {
+                            Fusion(guest, SpaceInitialization.driverPolicy).start(command, directory, false, useX11, inputSocket, density) {
+                                FusionAppearance.environment(this, guest, directory).toMutableMap().apply {
+                                    putAll(bridge.start())
+                                    putAll(events.start())
+                                    try { put("PULSE_SERVER", audio.start()) }
+                                    catch (failure: IOException) { Log.w("NGMic", "Adjacent session audio unavailable", failure) }
+                                }
+                            }.use { process ->
+                                failureKind = GuestExecution.Kind.INTERRUPTED
+                                handler.post { if (generation == token) child = process else process.stop() }
+                                readOutput(process, token)
+                                val outcome = process.await()
+                                Log.i("NGGuest", "FusionAdjacent ${guest.id()} $outcome")
+                                if (!outcome.succeeded() && outcome.kind() != GuestExecution.Kind.STOPPED)
+                                    "并排应用" + MainActivity.describeGuestOutcome(outcome) else null
                             }
-                        }.use { process ->
-                            failureKind = GuestExecution.Kind.INTERRUPTED
-                            handler.post { if (generation == token) child = process else process.stop() }
-                            readOutput(process, token)
-                            val outcome = process.await()
-                            Log.i("NGGuest", "FusionAdjacent ${guest.id()} $outcome")
-                            if (!outcome.succeeded() && outcome.kind() != GuestExecution.Kind.STOPPED)
-                                "并排应用" + MainActivity.describeGuestOutcome(outcome) else null
+                        } finally {
+                            bridge.close()
+                            events.close()
                         }
                     }
                 } catch (failure: Exception) {
@@ -261,6 +274,14 @@ class FusionAdjacentService : Service(), Choreographer.VsyncCallback {
                 message.data.putLongArray("ids", current)
                 message.data.putIntArray("decorations", decorations)
                 send(client, message)
+            }
+        }
+        if (child != null && frame.frameTimeNanos - lastWindowPoll >= 120_000_000L) {
+            lastWindowPoll = frame.frameTimeNanos
+            val mapped = if (x11) hostIds.isNotEmpty() else Compositor.nativeHasMappedToplevels()
+            if (lifetime.ended(mapped, frame.frameTimeNanos / 1_000_000L, false)) {
+                notifyExit(null)
+                return
             }
         }
         WaylandQaActivity.tagFrame(frame.preferredFrameTimeline.vsyncId)

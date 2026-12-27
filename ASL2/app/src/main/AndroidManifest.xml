@@ -3,8 +3,49 @@
     <uses-permission android:name="android.permission.ACCESS_NETWORK_STATE" />
     <uses-permission android:name="android.permission.RECORD_AUDIO" />
     <uses-permission android:name="android.permission.MANAGE_EXTERNAL_STORAGE" />
+    <uses-permission android:name="android.permission.SYSTEM_ALERT_WINDOW" />
+    <uses-permission android:name="android.permission.CAMERA" />
+    <uses-feature android:name="android.hardware.camera.any" android:required="false" />
+    <uses-permission android:name="android.permission.POST_NOTIFICATIONS" />
     <application android:label="ASL NG Phase 1" android:theme="@android:style/Theme.Material.NoActionBar"
         android:allowBackup="false">
+        <service android:name=".CameraSessionService" android:exported="false" />
+        <activity android:name=".OpenFileActivity" android:label="用 ASL2 打开"
+            android:exported="true" android:excludeFromRecents="true" android:taskAffinity=""
+            android:theme="@android:style/Theme.Translucent.NoTitleBar">
+            <intent-filter>
+                <action android:name="android.intent.action.VIEW" />
+                <category android:name="android.intent.category.DEFAULT" />
+                <data android:scheme="content" android:mimeType="*/*" />
+            </intent-filter>
+            <intent-filter>
+                <action android:name="android.intent.action.SEND" />
+                <category android:name="android.intent.category.DEFAULT" />
+                <data android:mimeType="application/*" />
+                <data android:mimeType="image/*" />
+                <data android:mimeType="audio/*" />
+                <data android:mimeType="video/*" />
+                <data android:mimeType="text/plain" />
+                <data android:mimeType="text/html" />
+                <data android:mimeType="text/csv" />
+            </intent-filter>
+            <intent-filter>
+                <action android:name="android.intent.action.VIEW"/>
+                <category android:name="android.intent.category.DEFAULT"/>
+                <category android:name="android.intent.category.BROWSABLE"/>
+                <data android:scheme="http"/>
+                <data android:scheme="https"/>
+            </intent-filter>
+            <intent-filter>
+                <action android:name="android.intent.action.VIEW"/>
+                <category android:name="android.intent.category.DEFAULT"/>
+                <category android:name="android.intent.category.BROWSABLE"/>
+                <data android:scheme="mailto"/>
+            </intent-filter>
+        </activity>
+        <provider android:name=".EventsProvider" android:authorities="${applicationId}.events" android:exported="false"/>
+        <receiver android:name=".NotificationActionReceiver" android:exported="false"/>
+        <activity android:name=".NotificationOpenActivity" android:theme="@android:style/Theme.NoDisplay" android:exported="false"/>
         <provider android:name=".SpaceAudioProvider" android:authorities="${applicationId}.space-audio"
             android:exported="false" />
         <activity android:name="dev.asl.ng.TerminalComparisonActivity" android:exported="${terminalQaExported}" />

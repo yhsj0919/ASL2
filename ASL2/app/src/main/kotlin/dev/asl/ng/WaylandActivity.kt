@@ -1,6 +1,6 @@
 package dev.asl.ng
 
-import android.app.Activity
+import androidx.activity.ComponentActivity
 import android.os.Bundle
 import android.system.Os
 import android.util.Log
@@ -10,8 +10,27 @@ import android.view.SurfaceView
 import com.droiddeck.launcher.wayland.WaylandCompositor
 import java.io.File
 import java.nio.file.Files
+import java.nio.file.StandardCopyOption
 
-abstract class WaylandActivity : Activity(), SurfaceHolder.Callback, Choreographer.VsyncCallback {
+/** wl_keyboard.keymap includes the terminating NUL in the advertised size. */
+internal fun android.content.Context.ensureWaylandKeymap(directory: File) {
+    val target = File(directory, "keymap.xkb").toPath()
+    if (Files.isRegularFile(target)) return
+    val staged = Files.createTempFile(directory.toPath(), ".keymap-", ".tmp")
+    try {
+        val data = assets.open("keymap.xkb").use { it.readBytes() }
+        require(data.isNotEmpty())
+        Files.newOutputStream(staged).use { output ->
+            output.write(data)
+            if (data.last() != 0.toByte()) output.write(0)
+        }
+        Files.move(staged, target, StandardCopyOption.ATOMIC_MOVE)
+    } finally {
+        Files.deleteIfExists(staged)
+    }
+}
+
+abstract class WaylandActivity : ComponentActivity(), SurfaceHolder.Callback, Choreographer.VsyncCallback {
     private companion object {
         // One native compositor per process. Reattachment replaces only its Android output.
         private lateinit var socketDirectory: File
@@ -36,6 +55,7 @@ abstract class WaylandActivity : Activity(), SurfaceHolder.Callback, Choreograph
         }
         try {
             prepareSocketDirectory(cacheDir)
+            ensureWaylandKeymap(socketDirectory)
             if (acceptance) Os.setenv("NG_PRESENT_FENCE_TRACE", "1", true)
             val nativeDir = applicationInfo.nativeLibraryDir
             System.load("$nativeDir/libwayland-server.so")

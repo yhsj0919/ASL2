@@ -66,13 +66,14 @@ internal class VideoCodecBridge private constructor(
                 val extra = File(dir, "fallback")
                 if (!Files.isSymbolicLink(extra.toPath())) fallback.forEach { File(extra, it).delete() }
                 extra.delete()
-                files.forEach { File(dir, it).delete() }
+                (files + fallback).forEach { File(dir, it).delete() }
             }
             dir.delete()
         }
 
         @Synchronized
-        fun open(context: Context, session: File, guestDirectory: (String) -> File): VideoCodecBridge {
+        fun open(context: Context, session: File, guestDirectory: (String) -> File,
+                 useM2m: Boolean = false): VideoCodecBridge {
             if (active != null) throw IOException("视频设备正由其他会话使用")
             if (!HostVideoCodecs.supportsAvcDecode()) throw IOException("未发现 AVC 硬件解码器")
             System.loadLibrary("aslcodec")
@@ -81,7 +82,7 @@ internal class VideoCodecBridge private constructor(
             var endpoint: File? = null
             var started = false
             try {
-                val extra = if (hasGuestCodec(guestDirectory)) emptyList() else {
+                val extra = if (useM2m || hasGuestCodec(guestDirectory)) emptyList() else {
                     Files.createDirectory(libraries.toPath().resolve("fallback"))
                     fallback.map { "fallback/$it" }
                 }
@@ -106,6 +107,17 @@ internal class VideoCodecBridge private constructor(
                 if (dir.mkdir()) {
                     val device = File(dir, "video-ng-dec")
                     if (nativeStartDecoder(device.path)) endpoint = device else cleanDecoder(device)
+                }
+                // The standard distribution V4L2 decoder returns CPU planes.
+                // Only the client requesting an M2M queue needs the DRM PRIME
+                // codec trio. Keep it private to this lease, away from normal
+                // VA-API, desktop, terminal and unrelated FFmpeg processes.
+                if (useM2m && endpoint != null) {
+                    for (name in fallback) {
+                        context.assets.open("ng-video/fallback/$name").use { input ->
+                            Files.copy(input, File(libraries, name).toPath())
+                        }
+                    }
                 }
                 val env = if (endpoint != null) environment + ("NG_VIDEO_QUEUE" to "1") else environment
                 val bridge = VideoCodecBridge(socket, endpoint, libraries, env)

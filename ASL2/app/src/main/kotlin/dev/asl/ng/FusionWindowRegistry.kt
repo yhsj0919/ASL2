@@ -11,7 +11,7 @@ import java.nio.file.StandardOpenOption
 
 /** Each Android fusion window runs in a separate process. A dead process releases its slot lock. */
 internal object FusionWindowRegistry {
-    data class Window(val space: Int, val args: List<String>, val uid: Long)
+    data class Window(val space: Int, val args: List<String>, val uid: Long, val desktopId: String? = null)
 
     val slots = listOf(FusionActivity::class.java, FusionActivity.SecondWindow::class.java)
     const val DESKTOP_SLOT = 2
@@ -32,6 +32,7 @@ internal object FusionWindowRegistry {
             val output = target.startWrite()
             try {
                 output.write(JSONObject().put("space", window.space).put("args", JSONArray(window.args)).put("uid", window.uid)
+                    .put("desktopId", window.desktopId)
                     .toString().toByteArray(Charsets.UTF_8))
                 target.finishWrite(output)
             } catch (failure: Exception) {
@@ -65,7 +66,8 @@ internal object FusionWindowRegistry {
             if (busy) put(slot, runCatching {
                 val json = JSONObject(record(context, slot).readFully().toString(Charsets.UTF_8))
                 val args = json.getJSONArray("args")
-                Window(json.getInt("space"), List(args.length()) { args.getString(it) }, json.optLong("uid", -1))
+                Window(json.getInt("space"), List(args.length()) { args.getString(it) }, json.optLong("uid", -1),
+                    json.optString("desktopId").takeIf { it.isNotBlank() })
             }.getOrNull())
         }
     }

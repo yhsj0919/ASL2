@@ -39,14 +39,24 @@ internal data class HomeSpace(
     val space: LinuxSpace,
     val title: String,
     val system: String,
-    val state: String,
+    val terminalState: String?,
     val select: () -> Unit,
     val manage: () -> Unit,
     val terminal: HomeAction,
     val desktop: HomeAction?,
+    val setupPending: Boolean,
+    val windows: Map<Int, FusionWindowRegistry.Window?>,
 ) {
     val id: LinuxSpace.Id = space.id()
     val key: String get() = "${id.distribution()}-${id.number()}"
+    val desktopActive get() = id.distribution() == "ubuntu" &&
+        windows[FusionWindowRegistry.DESKTOP_SLOT]?.space == id.number()
+    val state get() = listOfNotNull(terminalState,
+        "应用".takeIf { id.distribution() == "ubuntu" && windows.any { (slot, window) ->
+            slot != FusionWindowRegistry.DESKTOP_SLOT && window?.space == id.number()
+        } },
+        "桌面".takeIf { desktopActive },
+    ).joinToString(" · ")
 }
 
 @Composable
@@ -121,6 +131,17 @@ internal fun SpaceDashboard(
 ) {
     val colors = MiuixTheme.colorScheme
     LaunchedEffect(current.key) { grid.scrollToItem(0) }
+    val context = androidx.compose.ui.platform.LocalContext.current
+    val focused = androidx.compose.ui.platform.LocalWindowInfo.current.isWindowFocused
+    val windows by produceState(current.windows, current, focused) {
+        if (!focused) return@produceState
+        // The desktop lives in a different process. Its slot can be released
+        // just after Android has already returned focus to the dashboard.
+        repeat(2) { attempt ->
+            if (attempt != 0) kotlinx.coroutines.delay(700)
+            value = withContext(Dispatchers.IO) { FusionWindowRegistry.active(context, withDesktop = true) }
+        }
+    }
     LazyVerticalGrid(
         columns = GridCells.Adaptive(302.dp), state = grid, modifier = modifier,
         contentPadding = PaddingValues(start = 20.dp, end = 20.dp, bottom = 28.dp),
@@ -131,7 +152,6 @@ internal fun SpaceDashboard(
             Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
                 Text("${spaces.size} 个空间  ·  共享存储可用 $available", Modifier.padding(start = 4.dp).weight(1f),
                     color = colors.onSurface.copy(alpha = .62f), style = MiuixTheme.textStyles.body2)
-                val context = androidx.compose.ui.platform.LocalContext.current
                 val activity = context as? android.app.Activity
                 if (activity != null) Text("备份与恢复", Modifier.clip(CircleShape).clickable(enabled = enabled) {
                     WindowMenu.show(activity, SpaceDialog("备份与恢复", actions = backups))
@@ -140,7 +160,7 @@ internal fun SpaceDashboard(
             }
         }
         items(spaces, key = HomeSpace::key) { item ->
-            SpaceCard(item, item.id == current.id, enabled)
+            SpaceCard(item.copy(windows = windows), item.id == current.id, enabled)
         }
     }
 }
@@ -149,9 +169,11 @@ internal fun SpaceDashboard(
 private fun SpaceCard(item: HomeSpace, active: Boolean, enabled: Boolean) {
     val colors = MiuixTheme.colorScheme
     val shape = RoundedCornerShape(20.dp)
-    val login by produceState<String?>(null, item.space) {
+    val login by produceState<String?>(null, item.space, item.setupPending) {
         value = withContext(Dispatchers.IO) {
-            runCatching { SpaceAccounts(item.space).selected()?.name() ?: "root" }.getOrDefault("用户不可用")
+            runCatching {
+                SpaceAccounts(item.space).selected()?.name() ?: if (item.setupPending) "待设置账号" else "root"
+            }.getOrDefault("用户不可用")
         }
     }
     Card(Modifier.fillMaxWidth().then(if (active) Modifier.border(1.5.dp, colors.primary, shape) else Modifier)) {
@@ -186,14 +208,18 @@ private fun SpaceCard(item: HomeSpace, active: Boolean, enabled: Boolean) {
                     "Docker".takeIf { item.id in engines }).joinToString(" · ")
                 val status = if (running.isBlank()) colors.onSurface.copy(alpha = .4f) else colors.primary
                 Box(Modifier.size(7.dp).background(status, CircleShape))
-                Text(running.ifBlank { "就绪" }, Modifier.weight(1f).padding(start = 8.dp),
+                Text(running.ifBlank { if (item.setupPending) "初始化未完成" else "就绪" },
+                    Modifier.weight(1f).padding(start = 8.dp),
                     style = MiuixTheme.textStyles.body2, color = colors.onSurface.copy(alpha = .7f))
                 if (active) Text("当前空间", style = MiuixTheme.textStyles.body2, color = colors.primary)
             }
             Spacer(Modifier.fillMaxWidth().height(1.dp).background(colors.onSurface.copy(alpha = .08f)))
             Row(Modifier.fillMaxWidth().padding(top = 4.dp)) {
                 CardAction(MainDestination.TERMINAL.icon, item.terminal, enabled, Modifier.weight(1f))
-                item.desktop?.let { CardAction(MainDestination.APPLICATIONS.icon, it, enabled, Modifier.weight(1f)) }
+                item.desktop?.let {
+                    val action = if (item.desktopActive) it.copy(title = "重连桌面") else it
+                    CardAction(MainDestination.APPLICATIONS.icon, action, enabled, Modifier.weight(1f))
+                }
             }
         }
     }

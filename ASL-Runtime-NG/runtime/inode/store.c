@@ -151,19 +151,6 @@ static int ng_invalidate_count(struct ng_store *store, const char *id) {
     return ng_finish(fd, result);
 }
 
-static int ng_link(struct ng_store *store, const char *from, const char *to) {
-    if (!valid_name(to)) return -1;
-    int lock = ng_lock(store, LOCK_EX);
-    if (lock < 0) return -1;
-    char id[17];
-    int result = ng_resolve(store->names, from, id);
-    if (!result) result = ng_invalidate_count(store, id);
-    if (!result && fremovexattr(store->names, alias_key) &&
-            errno != ENODATA && errno != ENOTSUP) result = -1;
-    if (!result) result = symlinkat(id, store->names, to);
-    return ng_finish(lock, result);
-}
-
 // Only the supervised launcher traps every readlinkat. Keep a bounded
 // process-local memo of immutable private symlink targets. Enumerate the
 // live directory on every unlink: the memo is not a list of live names.
@@ -171,7 +158,10 @@ static int ng_link(struct ng_store *store, const char *from, const char *to) {
 // getting the same token and the same recycled symlink inode number.
 #ifdef NG_SCOPED_ABI
 struct ng_link_entry { uint64_t ino, token; char id[16]; };
-#define NG_LINK_SLOTS 8192u
+// A populated Plasma space can have over 22,000 names. Overflowing the
+// 8K table caused thousands of supervised readlinkat calls per unlink.
+// Keep the live enumeration and generation checks even for hot entries.
+#define NG_LINK_SLOTS 65536u
 struct ng_link_index {
     dev_t device;
     ino_t directory;
@@ -181,7 +171,7 @@ struct ng_link_index {
 static struct ng_link_index ng_links;
 static unsigned char ng_links_busy;
 
-static struct ng_link_index *ng_link_index_acquire(int names) {
+static struct ng_link_index *ng_link_index_acquire(int names, int exclusive) {
     // A contending caller, or a fork while another thread owns this
     // scratch space, falls back to the ordinary scan. Never wait here.
     if (__atomic_test_and_set(&ng_links_busy, __ATOMIC_ACQUIRE)) return NULL;
@@ -195,6 +185,7 @@ static struct ng_link_index *ng_link_index_acquire(int names) {
     ssize_t n = fgetxattr(names, alias_key, current, sizeof(current));
     if (n < 0 && errno != ENODATA) goto unavailable;
     if (n != sizeof(current) || !(current[0] || current[1])) {
+        if (!exclusive) goto unavailable;
         arc4random_buf(current, sizeof(current));
         if (!(current[0] || current[1]) ||
                 fsetxattr(names, alias_key, current, sizeof(current), 0)) goto unavailable;
@@ -212,27 +203,26 @@ unavailable:
     return NULL;
 }
 
+static struct ng_link_entry *ng_link_slot(struct ng_link_index *index,
+        const char *key, uint64_t *token) {
+    if (!index || strlen(key) != 16 || strspn(key, "0123456789abcdef") != 16)
+        return NULL;
+    *token = strtoull(key, NULL, 16);
+    size_t base = (*token ^ (*token >> 32)) & (NG_LINK_SLOTS - 1);
+    for (size_t i = 0; i < 32; i++) {
+        struct ng_link_entry *p = &index->slots[(base + i) & (NG_LINK_SLOTS - 1)];
+        if (!p->ino || p->token == *token) return p;
+    }
+    return NULL;
+}
+
 static int ng_index_matches(struct ng_link_index *index, int names,
         const struct dirent *entry, const char *id) {
     const char *key = entry->d_name;
-    struct ng_link_entry *slot = NULL;
     uint64_t token = 0;
-    if (index && entry->d_type == DT_LNK && entry->d_ino &&
-            strlen(key) == 16 && strspn(key, "0123456789abcdef") == 16) {
-        token = strtoull(key, NULL, 16);
-        size_t base = (token ^ (token >> 32)) & (NG_LINK_SLOTS - 1);
-        for (size_t i = 0; i < 8; i++) {
-            struct ng_link_entry *p = &index->slots[(base + i) & (NG_LINK_SLOTS - 1)];
-            if (!p->ino) { slot = p; break; }
-            if (p->token == token) {
-                // Only skip unrelated, immutable entries. Confirm every
-                // match live, including names reused for a new object.
-                if (p->ino == entry->d_ino && memcmp(p->id, id, 16)) return 0;
-                slot = p;
-                break;
-            }
-        }
-    }
+    struct ng_link_entry *slot = entry->d_type == DT_LNK && entry->d_ino
+            ? ng_link_slot(index, key, &token) : NULL;
+    if (slot && slot->ino == entry->d_ino && memcmp(slot->id, id, 16)) return 0;
     char actual[17];
     if (ng_resolve(names, key, actual)) return -1;
     if (slot) {
@@ -244,7 +234,123 @@ static int ng_index_matches(struct ng_link_index *index, int names,
 }
 #endif
 
-static int ng_count_locked(int names, const char *id, const char *removing) {
+static int ng_link(struct ng_store *store, const char *from, const char *to) {
+    if (!valid_name(to)) return -1;
+    int lock = ng_lock(store, LOCK_EX);
+    if (lock < 0) return -1;
+    char id[17];
+    if (ng_resolve(store->names, from, id) || ng_invalidate_count(store, id))
+        return ng_finish(lock, -1);
+#ifdef NG_SCOPED_ABI
+    struct ng_link_index *index = ng_link_index_acquire(store->names, 1);
+#endif
+    // Other processes must discard their index, including after a crash
+    // between publishing the alias and committing the next generation.
+    int result = fremovexattr(store->names, alias_key);
+    if (!result || errno == ENODATA || errno == ENOTSUP)
+        result = symlinkat(id, store->names, to);
+#ifdef NG_SCOPED_ABI
+    if (index) {
+        int saved = errno;
+        if (!result) {
+            // A recycled directory entry can also be the source of link().
+            // Repair both cached tokens without breaking a collision chain.
+            const char *keys[] = {from, to};
+            for (unsigned i = 0; i < 2; i++) {
+                uint64_t token;
+                struct ng_link_entry *slot = ng_link_slot(index, keys[i], &token);
+                if (slot && slot->ino) memcpy(slot->id, id, 16);
+            }
+            uint64_t next[2];
+            arc4random_buf(next, sizeof(next));
+            if ((next[0] || next[1]) &&
+                    !fsetxattr(store->names, alias_key, next, sizeof(next), XATTR_CREATE))
+                memcpy(index->generation, next, sizeof(next));
+        }
+        __atomic_clear(&ng_links_busy, __ATOMIC_RELEASE);
+        errno = saved;
+    }
+#endif
+    return ng_finish(lock, result);
+}
+
+// Ordinary processes need not read every symlink again during a run of
+// deletions. Each column counts one 16-bit part of every live object ID.
+// A bucket hit by just one name proves uniqueness for a freshly resolved
+// name; collisions can only force a full scan. Never decrement buckets.
+// The supervised path keeps its separate, per-token memo above.
+struct ng_removals {
+    dev_t device;
+    ino_t directory;
+    struct timespec changed;
+    uint64_t generation[2];
+    unsigned char hits[4][65536];
+};
+#ifndef NG_SCOPED_ABI
+static struct ng_removals ng_batch;
+static unsigned char ng_batch_busy;
+
+static int ng_names_stat(int names, struct stat *st) {
+#ifdef NG_STORE_FSTAT
+    return NG_STORE_FSTAT(names, st);
+#else
+    return fstat(names, st);
+#endif
+}
+
+// Called only under the names directory's exclusive lock. ng_link
+// invalidates alias_key *before* any new reference to an existing ID.
+static struct ng_removals *ng_removals_acquire(int names) {
+    if (__atomic_test_and_set(&ng_batch_busy, __ATOMIC_ACQUIRE)) return NULL;
+    uint64_t generation[2];
+    struct stat st;
+    ssize_t n = fgetxattr(names, alias_key, generation, sizeof(generation));
+    if (n < 0 && errno == ENODATA) {
+        arc4random_buf(generation, sizeof(generation));
+        if (fsetxattr(names, alias_key, generation, sizeof(generation), XATTR_CREATE)) goto fail;
+    } else if (n != sizeof(generation)) goto fail;
+    if (!(generation[0] || generation[1]) || ng_names_stat(names, &st)) goto fail;
+    if (ng_batch.device != st.st_dev || ng_batch.directory != st.st_ino ||
+            ng_batch.changed.tv_sec != st.st_ctim.tv_sec ||
+            ng_batch.changed.tv_nsec != st.st_ctim.tv_nsec ||
+            memcmp(ng_batch.generation, generation, sizeof(generation))) {
+        ng_batch.directory = 0;
+        ng_batch.device = st.st_dev;
+        memcpy(ng_batch.generation, generation, sizeof(generation));
+        memset(ng_batch.hits, 0, sizeof(ng_batch.hits));
+    }
+    return &ng_batch;
+fail:
+    __atomic_clear(&ng_batch_busy, __ATOMIC_RELEASE);
+    return NULL;
+}
+
+static void ng_removals_release(struct ng_removals *batch, int names, int success) {
+    if (!batch) return;
+    int saved = errno;
+    struct stat st;
+    if (success && !ng_names_stat(names, &st)) {
+        batch->directory = st.st_ino;
+        batch->changed = st.st_ctim;
+    } else batch->directory = 0;
+    __atomic_clear(&ng_batch_busy, __ATOMIC_RELEASE);
+    errno = saved;
+}
+
+static int ng_only_name(struct ng_removals *batch, const char *id) {
+    if (!batch || !batch->directory) return 0;
+    uint64_t key = strtoull(id, NULL, 16);
+    for (unsigned i = 0; i < 4; ++i, key >>= 16)
+        if (batch->hits[i][key & 0xffff] == 1) return 1;
+    return 0;
+}
+#endif
+
+static int ng_count_locked(int names, const char *id, const char *removing,
+                           struct ng_removals *populate) {
+#ifdef NG_SCOPED_ABI
+    (void)populate;
+#endif
     int fd = openat(names, ".", O_RDONLY | O_DIRECTORY | O_CLOEXEC);
     if (fd < 0) return -1;
     DIR *dir = fdopendir(fd);
@@ -258,7 +364,7 @@ static int ng_count_locked(int names, const char *id, const char *removing) {
     struct dirent *(*next)(DIR *) = readdir;
 #endif
 #ifdef NG_SCOPED_ABI
-    struct ng_link_index *index = removing ? ng_link_index_acquire(names) : NULL;
+    struct ng_link_index *index = ng_link_index_acquire(names, removing != NULL);
 #endif
     int count = 0;
     for (;;) {
@@ -278,6 +384,13 @@ static int ng_count_locked(int names, const char *id, const char *removing) {
 #else
         char current[17];
         if (ng_resolve(names, entry->d_name, current)) { count = -1; break; }
+        if (populate) {
+            uint64_t key = strtoull(current, NULL, 16);
+            for (unsigned i = 0; i < 4; ++i, key >>= 16) {
+                unsigned char *hit = &populate->hits[i][key & 0xffff];
+                if (*hit < 2) ++*hit;
+            }
+        }
         if (!strcmp(id, current)) count++;
 #endif
     }
@@ -291,7 +404,7 @@ static int ng_count_locked(int names, const char *id, const char *removing) {
 }
 
 static inline int ng_count(int names, const char *id) {
-    return ng_count_locked(names, id, NULL);
+    return ng_count_locked(names, id, NULL, NULL);
 }
 
 static int ng_unlink(struct ng_store *store, const char *name) {
@@ -299,14 +412,26 @@ static int ng_unlink(struct ng_store *store, const char *name) {
     if (lock < 0) return -1;
     char id[17];
     if (ng_resolve(store->names, name, id)) return ng_finish(lock, -1);
-    int count = ng_count_locked(store->names, id, name);
-    if (count < 1 || ng_invalidate_count(store, id) || unlinkat(store->names, name, 0))
-        return ng_finish(lock, -1);
-    if (count == 1 && unlinkat(store->objects, id, 0)) {
+#ifdef NG_SCOPED_ABI
+    int count = ng_count_locked(store->names, id, name, NULL);
+#else
+    struct ng_removals *batch = ng_removals_acquire(store->names);
+    // The first scan excludes the name about to be removed. Publish the
+    // result only after that exact removal succeeds, never on rollback.
+    int count = ng_only_name(batch, id) ? 1 : ng_count_locked(store->names, id, name,
+            batch && !batch->directory ? batch : NULL);
+#endif
+    int result = -1;
+    if (count > 0 && !ng_invalidate_count(store, id) && !unlinkat(store->names, name, 0))
+        result = 0;
+    if (!result && count == 1 && unlinkat(store->objects, id, 0)) {
         int error = errno;
         if (symlinkat(id, store->names, name)) error = EIO;
         errno = error;
-        return ng_finish(lock, -1);
+        result = -1;
     }
-    return ng_finish(lock, 0);
+#ifndef NG_SCOPED_ABI
+    ng_removals_release(batch, store->names, !result);
+#endif
+    return ng_finish(lock, result);
 }

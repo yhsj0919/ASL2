@@ -19,7 +19,7 @@ PATCHES = {
         "cf3a0d936bd58e84818e3b82b8b53dfeb19b3a950848f0a89a31de888b1b6ecc",
 }
 INPUTS = (
-    "adapter.c", "static-ng.c", "acl.c", "transaction.c", "identity-ng.c", "root.c",
+    "adapter.c", "dynamic-unix.c", "static-ng.c", "acl.c", "transaction.c", "identity-ng.c", "root.c",
     "store.c", "integrate.py", "directory-view.c", "namespace-fd.c", "namespace-ng.c",
     "scoped-root.c", "session-device.c", "guest-namespace-test.c", "go-exec.c",
     "go-guest.c", "go-sockets.c", "guest-netlink.c", "guest-netview.c", "guest-mount.c",

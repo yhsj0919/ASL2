@@ -4,13 +4,18 @@ static int ng_reconcile(int root);
 static _Thread_local unsigned ng_depth;
 struct ng_transaction { int root; int nested; };
 
-static void ng_end(struct ng_transaction *tx) {
-    if (tx->nested) { --ng_depth; return; }
-    if (tx->root < 0) return;
-    int saved = errno;
-    ng_host_call(SYS_unlinkat, tx->root, ".pending", 0, 0, 0);
+static int ng_finish_transaction(struct ng_transaction *tx) {
+    if (tx->nested) { --ng_depth; return 0; }
+    if (tx->root < 0) return 0;
+    int rc = ng_host_call(SYS_unlinkat, tx->root, ".pending", 0, 0, 0);
     close(tx->root);
     --ng_depth;
+    return rc;
+}
+
+static void ng_end(struct ng_transaction *tx) {
+    int saved = errno;
+    ng_finish_transaction(tx);
     errno = saved;
 }
 
@@ -39,13 +44,14 @@ static int ng_begin(struct ng_transaction *tx) {
 
 // Collect references before changing the index. Never follow guest symlinks.
 struct ng_tokens { uint64_t *items; size_t size, capacity; };
-static int ng_collect(int fd, struct ng_tokens *tokens, int depth, const struct stat *storage) {
+typedef struct dirent *(*ng_raw_readdir)(DIR *);
+static int ng_collect(int fd, struct ng_tokens *tokens, int depth, const struct stat *storage,
+                      ng_raw_readdir next) {
     if (depth > 160) { errno = ELOOP; return -1; }
     int copy = ng_store_open(fd, ".", O_DIRECTORY | O_CLOEXEC);
     if (copy < 0) return -1;
     DIR *dir = fdopendir(copy);
     if (!dir) return ng_finish(copy, -1);
-    struct dirent *(*next)(DIR *) = dlsym(RTLD_NEXT, "readdir");
     int result = -1;
     for (;;) {
         errno = 0;
@@ -53,13 +59,16 @@ static int ng_collect(int fd, struct ng_tokens *tokens, int depth, const struct 
         if (!entry) { result = errno ? -1 : 0; break; }
         const char *name = entry->d_name;
         if (!strcmp(name, ".") || !strcmp(name, "..")) continue;
+        // Only directories and symlinks can contain managed references.
+        // Keep stat as the authority on filesystems without d_type.
+        if (entry->d_type != DT_DIR && entry->d_type != DT_LNK && entry->d_type != DT_UNKNOWN) continue;
         struct stat st;
         if (ng_host_call(SYS_newfstatat, fd, name, &st, AT_SYMLINK_NOFOLLOW, 0)) break;
         if (S_ISDIR(st.st_mode)) {
             if (st.st_dev == storage->st_dev && st.st_ino == storage->st_ino) continue;
             int child = ng_store_open(fd, name, O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC);
             if (child < 0) break;
-            int rc = ng_collect(child, tokens, depth + 1, storage);
+            int rc = ng_collect(child, tokens, depth + 1, storage, next);
             ng_finish(child, rc);
             if (rc) break;
         } else if (S_ISLNK(st.st_mode)) {
@@ -91,23 +100,31 @@ static int ng_compare(const void *a, const void *b) {
 }
 
 static int ng_reconcile(int root) {
+    // Both scans need the raw entries. The guest readdir translates links
+    // via ng_guest_stat, which would try to lock names again.
+    ng_raw_readdir next = dlsym(RTLD_NEXT, "readdir");
+    if (!next) { errno = ENOSYS; return -1; }
     struct ng_tokens tokens = {0};
     int guest = ng_store_open(AT_FDCWD, g_ddnatv_root, O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC);
     if (guest < 0) return -1;
     struct stat storage;
     int rc = ng_host_call(SYS_fstat, root, &storage, 0, 0, 0);
-    if (!rc) rc = ng_collect(guest, &tokens, 0, &storage);
+    if (!rc) rc = ng_collect(guest, &tokens, 0, &storage, next);
     ng_finish(guest, rc);
     struct ng_store store;
     if (rc || ng_init(&store, root)) { free(tokens.items); return -1; }
     if (tokens.size) qsort(tokens.items, tokens.size, sizeof(uint64_t), ng_compare);
+    // Match the normal write order (root, then names). Stat readers only
+    // hold names, so exclude them while invalidating and retiring aliases.
+    int lock = ng_lock(&store, LOCK_EX);
+    if (lock < 0) { ng_release(&store); free(tokens.items); return -1; }
     int scan = ng_store_open(store.names, ".", O_DIRECTORY | O_CLOEXEC);
     DIR *dir = scan < 0 ? NULL : fdopendir(scan);
     if (!dir && scan >= 0) close(scan);
     rc = -1;
     while (dir) {
         errno = 0;
-        struct dirent *entry = readdir(dir);
+        struct dirent *entry = next(dir);
         if (!entry) { rc = errno ? -1 : 0; break; }
         const char *name = entry->d_name;
         if (strlen(name) != 16 || strspn(name, "0123456789abcdef") != 16) continue;
@@ -126,20 +143,42 @@ static int ng_reconcile(int root) {
         snprintf(retired, sizeof(retired), ".recovered-%s-%s", name, id);
         if (ng_host_call(SYS_renameat2, store.names, name, root, retired, RENAME_NOREPLACE)) break;
     }
+    int saved = errno;
     if (dir) closedir(dir);
+    close(lock);
     ng_release(&store);
     free(tokens.items);
+    errno = saved;
     return rc;
 }
 
-__attribute__((constructor)) static void ng_recover_pending(void) {
+static int ng_check_pending(void) {
     const char *base = g_ddnatv_root;
-    if (!base || !*base) return;
+    if (!base || !*base) return -1;
     char path[PATH_MAX];
     int len = snprintf(path, sizeof(path), "%s/var/lib/ng-inode/.pending", base);
-    if (len < 0 || (size_t)len >= sizeof(path)) return;
+    if (len < 0 || (size_t)len >= sizeof(path)) return -1;
     struct stat st;
-    if (ng_host_call(SYS_newfstatat, AT_FDCWD, path, &st, AT_SYMLINK_NOFOLLOW, 0)) return;
+    if (ng_host_call(SYS_newfstatat, AT_FDCWD, path, &st, AT_SYMLINK_NOFOLLOW, 0))
+        return errno == ENOENT ? 0 : -1;
+    if (!S_ISREG(st.st_mode)) return -1;
     struct ng_transaction tx = {.root = -1};
-    if (!ng_begin(&tx)) ng_end(&tx);
+    if (ng_begin(&tx)) return -1;
+    return ng_finish_transaction(&tx);
+}
+
+__attribute__((constructor)) static void ng_recover_pending(void) {
+    int saved = errno;
+    const char *flag = getenv("NG_INODE_PREFLIGHT");
+    int preflight = flag && !strcmp(flag, "1");
+    if (preflight) unsetenv("NG_INODE_PREFLIGHT");
+    int rc = ng_check_pending();
+    if (preflight) {
+        // Only the explicit launcher check must fail before main. A missing
+        // or incompatible hook must not be mistaken for a successful check.
+        static const char ready[] = "NG_INODE_READY\n";
+        if (rc || ng_host_call(SYS_write, STDOUT_FILENO, ready, sizeof(ready)-1, 0, 0)
+                != (long)sizeof(ready)-1) _exit(74);
+    }
+    errno = saved;
 }

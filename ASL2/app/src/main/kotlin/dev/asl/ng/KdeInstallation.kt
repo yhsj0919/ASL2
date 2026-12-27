@@ -41,18 +41,9 @@ internal object KdeInstallation {
             progress.accept("正在恢复 KDE 中文翻译和图标")
             // On minimal images dpkg excluded translations, including those in
             // separate -data packages. Repair only missing catalog owners.
-            val info = space.guestPath("/var/lib/dpkg/info")
-            val installed = info.listFiles().orEmpty().mapNotNull { file ->
-                val name = file.name.removeSuffix(".md5sums")
-                if (!file.name.endsWith(".md5sums") ||
-                    !name.matches(Regex("(plasma|libkf6|libplasma|kde|dolphin|kate|kscreen|kio|milou|konsole|ark|systemsettings|xdg-desktop-portal-kde|kirigami|polkit-kde|kwin|kcm|ksystem|kactivity|powerdevil|breeze|bluedevil|kinfocenter|libkscreen|kglobalaccel|kconfig|khotkeys|kdecoration)[a-z0-9+.-]*(?::arm64)?"))) return@mapNotNull null
-                val missing = file.useLines { lines -> lines.any { row ->
-                    val path = row.substringAfter("  ", "")
-                    path.startsWith("usr/share/locale/zh_CN/LC_MESSAGES/") &&
-                        (path.endsWith(".mo") || path.endsWith(".qm")) && !space.guestPath("/$path").isFile
-                } }
-                name.takeIf { missing }
-            }
+            val installed = missingChineseCatalogs(
+                Regex("(plasma|libkf6|libplasma|kde|dolphin|kate|kscreen|kio|milou|konsole|ark|systemsettings|xdg-desktop-portal-kde|kirigami|polkit-kde|kwin|kcm|ksystem|kactivity|powerdevil|breeze|bluedevil|kinfocenter|libkscreen|kglobalaccel|kconfig|khotkeys|kdecoration)[a-z0-9+.-]*(?::arm64)?")
+            )
             install(listOf("kf6-breeze-icon-theme", "qt6-translations-l10n"))
             // Never replace pinned KWin binaries with the distro build.
             val pinned = bundled.values.flatten().toSet()

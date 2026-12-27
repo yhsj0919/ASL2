@@ -2,14 +2,54 @@
 #include <unistd.h>
 #include <sys/stat.h>
 #include <sys/syscall.h>
+#include <sys/vfs.h>
 #include <fcntl.h>
 #include <stdio.h>
 #include <errno.h>
 #include <stdlib.h>
 #define CHECK(cond) do { if(!(cond)) { perror(#cond); return __LINE__; } } while(0)
+
+/* Probe the parent before the database exists, then reopen the managed
+ * inode without following a user-created final symlink. */
+static int check_statfs(void) {
+    char parent[80],name[96];
+    snprintf(parent,sizeof(parent),"/tmp/ng-static-fs-%d",getpid());
+    snprintf(name,sizeof(name),"%s/db",parent);
+    CHECK(!syscall(SYS_mkdirat,AT_FDCWD,parent,0700));
+    struct statfs fs,ref;
+    CHECK(!syscall(SYS_statfs,parent,&fs));
+    int dir=syscall(SYS_openat,AT_FDCWD,parent,O_DIRECTORY|O_RDONLY|O_CLOEXEC,0);
+    CHECK(dir>=0);
+    CHECK(!syscall(SYS_fstatfs,dir,&ref));
+    CHECK(fs.f_type==ref.f_type && fs.f_bsize==ref.f_bsize);
+    CHECK(syscall(SYS_statfs,name,&fs)==-1 && errno==ENOENT);
+    int flags=O_RDWR|O_CREAT|O_NOFOLLOW|O_CLOEXEC;
+    int fd=syscall(SYS_openat,AT_FDCWD,name,flags,0600);
+    CHECK(fd>=0 && write(fd,"a",1)==1);
+    struct stat st,other;
+    CHECK(!syscall(SYS_fstat,fd,&st) && st.st_uid==geteuid());
+    CHECK(!syscall(SYS_newfstatat,dir,"db",&other,AT_SYMLINK_NOFOLLOW));
+    CHECK(S_ISREG(other.st_mode) && st.st_ino==other.st_ino);
+    CHECK(!syscall(SYS_statfs,name,&fs) && fs.f_type==ref.f_type);
+    CHECK(!close(fd));
+    fd=syscall(SYS_openat,dir,"db",flags,0600);
+    char c;
+    CHECK(fd>=0 && read(fd,&c,1)==1 && c=='a');
+    CHECK(!close(fd));
+    CHECK(!syscall(SYS_symlinkat,"db",dir,"link"));
+    CHECK(syscall(SYS_openat,dir,"link",flags,0600)==-1 && errno==ELOOP);
+    CHECK(!syscall(SYS_unlinkat,dir,"link",0));
+    CHECK(!syscall(SYS_unlinkat,dir,"db",0));
+    CHECK(!close(dir));
+    CHECK(!syscall(SYS_unlinkat,AT_FDCWD,parent,AT_REMOVEDIR));
+    puts("PASS static statfs, missing file, nofollow create and reopen");
+    return 0;
+}
+
 int main(int argc,char **argv) {
+    if (argc==1) return check_statfs();
     if (argc!=2) return 2;
-    int uid=atoi(argv[1]);
+    uid_t uid=(uid_t)strtoul(argv[1],NULL,10);
     uid_t real,effective,saved;
     CHECK(!getresuid(&real,&effective,&saved) && real==uid && effective==uid && saved==uid);
     CHECK(getgroups(0,NULL)==0);

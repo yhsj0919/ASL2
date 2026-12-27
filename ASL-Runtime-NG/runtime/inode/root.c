@@ -106,6 +106,7 @@ static int ng_promote(int dir, const char *path, char guest[32]) {
     struct ng_owner owner = {0, 0};
     if (ng_host_call(SYS_fstat, fd, &current, 0, 0, 0)) goto out;
     if (current.st_ino != st.st_ino || current.st_dev != st.st_dev) { errno = EAGAIN; goto out; }
+    if (current.st_nlink != 1) { errno = EAGAIN; goto out; }
     mode = current.st_mode & 07777;
     // The host requires owner write permission to set user xattrs. The
     // published object retains the original guest mode, including 0444.
@@ -130,6 +131,10 @@ static int ng_promote(int dir, const char *path, char guest[32]) {
         errno = error;
         goto out;
     }
+    // Publish the same stat hint as ng_create under LOCK_EX. Removal
+    // still verifies references against the live names directory.
+    int one = 1;
+    fsetxattr(fd, count_key, &one, sizeof(one), 0);
     ng_remember_name(fd, NULL, dir, host);
     snprintf(guest, 32, "/ng/%s", token);
     result = 1;

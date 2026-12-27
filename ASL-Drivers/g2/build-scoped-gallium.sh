@@ -47,6 +47,8 @@ so=libgallium-26.3.2.so
 ninja -C build -j"${JOBS:-5}" "src/gallium/targets/dri/$so"
 strip --strip-unneeded -o "$out/$so" "build/src/gallium/targets/dri/$so"
 asl_check_glibc "$out/$so"
+bash "$repo/ASL-Drivers/g2/build-egl-stream.sh" "$out"
+asl_check_glibc "$out/libEGL.so.1"
 for flag in ZINK_SYNC_CACHE LP_NUM_THREADS; do grep -aFq "$flag" "$out/$so"; done
 readelf -d "$out/$so" | grep -E 'SONAME|NEEDED'
 sha256sum "$out/$so"

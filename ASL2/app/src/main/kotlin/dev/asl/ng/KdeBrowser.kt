@@ -10,7 +10,8 @@ import java.util.concurrent.ConcurrentHashMap
 
 // Keep Plasma on its own D-Bus and give the browser its scoped NG process tree.
 internal class KdeBrowser(private val dir: File, private val runtime: Fusion, private val dpi: Int,
-                         private val uid: Long, private val pulse: String?, private val token: String) : AutoCloseable {
+                         private val uid: Long, private val pulse: String?,
+                         private val video: Map<String, String>, private val token: String) : AutoCloseable {
     companion object {
         fun prepare(space: LinuxSpace, dir: File): String? {
             val desktop = space.guestPath("/usr/share/applications/google-chrome.desktop")
@@ -49,7 +50,7 @@ internal class KdeBrowser(private val dir: File, private val runtime: Fusion, pr
         val args = listOf("/usr/bin/google-chrome-stable") + lines.drop(1).filter {
             it == "--incognito" || it.startsWith("https://") || it.startsWith("http://") || it.startsWith("file://")
         }
-        val child = runtime.start(args, dir, true, false, null, dpi, uid) {
+        val child = runtime.start(args, dir, false, false, null, dpi, uid) {
             buildMap {
                 put("WAYLAND_DISPLAY", display)
                 put("XDG_CURRENT_DESKTOP", "KDE")
@@ -57,6 +58,7 @@ internal class KdeBrowser(private val dir: File, private val runtime: Fusion, pr
                 put("KDE_SESSION_VERSION", "6")
                 put("XDG_CONFIG_DIRS", "/opt/asl-kde/defaults:/etc/xdg")
                 pulse?.let { put("PULSE_SERVER", it) }
+                putAll(video)
             }
         }
         clients.add(child)

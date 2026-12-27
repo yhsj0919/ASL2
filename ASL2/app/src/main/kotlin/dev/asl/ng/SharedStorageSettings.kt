@@ -54,7 +54,11 @@ internal fun AssociationRow(title: String, detail: String = "", selected: Boolea
     ) {
         leading?.invoke()
         Column(Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(2.dp)) {
-            Text(title, color = if (selected) Color(0xFF3280F5) else MiuixTheme.colorScheme.onSurface)
+            Text(title, color = when {
+                !enabled -> MiuixTheme.colorScheme.onSurface.copy(alpha = .38f)
+                selected -> Color(0xFF3280F5)
+                else -> MiuixTheme.colorScheme.onSurface
+            })
             if (subtitle != null) Text(
                 subtitle,
                 style = MiuixTheme.textStyles.body2,

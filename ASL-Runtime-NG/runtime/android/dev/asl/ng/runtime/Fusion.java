@@ -11,12 +11,19 @@ public final class Fusion {
     private static final String GUEST_PIXBUF = "/opt/ng-gtk-pixbuf";
     private static final String EGL_MANIFEST = "/usr/share/glvnd/egl_vendor.d/50_ng.json";
     private static final String VK_MANIFEST = "/usr/share/vulkan/icd.d/ng.aarch64.json";
+    public enum VideoRequest { AUTO, VA_API, V4L2_M2M }
+
     @FunctionalInterface
     public interface SessionEnvironment {
-        Map<String, String> prepare(boolean videoRequested) throws IOException;
+        Map<String, String> prepare(VideoRequest request) throws IOException;
     }
 
-    public record App(String id, String title, List<String> args, boolean x11, String icon) {}
+    public record App(String id, String title, List<String> args, boolean x11, String icon,
+                      Set<String> mimeTypes, int targetIndex, boolean uriTarget) {
+        public App(String id, String title, List<String> args, boolean x11, String icon) {
+            this(id, title, args, x11, icon, Set.of(), args.size(), false);
+        }
+    }
     private static final List<String> APP_DIRECTORIES = List.of(
             "/root/.local/share/applications", "/usr/local/share/applications", "/usr/share/applications");
     private static final Map<String, Catalog> CATALOGS = new LinkedHashMap<>(16, 0.75f, true);
@@ -79,12 +86,23 @@ public final class Fusion {
         return null;
     }
 
-    private File resolve(String name) throws IOException {
+    private GuestFiles.Regular resolve(String name) throws IOException {
         for (String dir : List.of("/usr/local/bin/", "/usr/bin/", "/bin/")) {
-            File f = inside(name.startsWith("/") ? name : dir + name);
-            if (f.isFile() && f.canExecute()) return f;
+            var f = GuestFiles.lookup(space, name.startsWith("/") ? name : dir + name, true);
+            if (f != null && f.canExecute()) return f;
+            if (name.startsWith("/")) break;
         }
         throw new IOException("找不到可执行文件 " + name);
+    }
+
+    private boolean isElectronRuntime(GuestFiles.Regular target) throws IOException {
+        String path = target.resolvedPath();
+        String dir = path.substring(0, path.lastIndexOf('/') + 1);
+        // Distribution-independent Electron bundle layout. Only request the
+        // supervised launch if the runtime and its resource pack are together.
+        return GuestFiles.lookup(space, dir + "resources.pak", true) != null
+                && GuestFiles.lookup(space, dir + "v8_context_snapshot.bin", true) != null
+                && GuestFiles.lookup(space, dir + "chrome-sandbox", true) != null;
     }
 
     public void invalidateApps() {
@@ -152,19 +170,29 @@ public final class Fusion {
                 + (android.os.SystemClock.elapsedRealtimeNanos() - started) / 1000);
     }
 
-    private List<App> scanApps(List<File> directories) {
+    private List<App> scanApps(List<File> directories) throws IOException {
         var result = new ArrayList<App>();
+        var base = root.getCanonicalFile().toPath();
         Set<String> seen = new HashSet<>();
         for (File directory : directories) {
             File[] entries = directory.listFiles();
             if (entries == null) continue;
             for (File file : entries) {
-                if (!file.getName().endsWith(".desktop") || !seen.add(file.getName()) ||
-                    !file.isFile() || Files.isSymbolicLink(file.toPath()) || file.length()>262144) continue;
+                if (!file.getName().endsWith(".desktop") || !seen.add(file.getName())) continue;
                 try {
+                    List<String> lines;
+                    if (Files.isSymbolicLink(file.toPath())) {
+                        String path = "/" + base.relativize(file.toPath());
+                        var entry = GuestFiles.lookup(space, path, false);
+                        if (entry == null) continue;
+                        lines = entry.readLines(262144);
+                    } else {
+                        if (!file.isFile() || file.length() > 262144) continue;
+                        lines = Files.readAllLines(file.toPath());
+                    }
                     Map<String,String> fields = new HashMap<>();
                     boolean active = false;
-                    for (String line : Files.readAllLines(file.toPath())) {
+                    for (String line : lines) {
                         if (line.startsWith("[")) active = line.trim().equals("[Desktop Entry]");
                         int eq = line.indexOf('=');
                         if (active && eq>0) fields.put(line.substring(0,eq),line.substring(eq+1).trim());
@@ -175,6 +203,8 @@ public final class Fusion {
                     String exec = fields.getOrDefault("Exec","");
                     if (title==null || title.isBlank() || exec.isBlank()) continue;
                     List<String> args = new ArrayList<>();
+                    int targetIndex = -1;
+                    boolean uriTarget = false;
                     boolean quoted=false,escaped=false;
                     StringBuilder word=new StringBuilder();
                     for(char c : (exec+" ").toCharArray()) {
@@ -183,6 +213,10 @@ public final class Fusion {
                         else if(c=='"') quoted=!quoted;
                         else if(!quoted && Character.isWhitespace(c)){
                             String value=word.toString();
+                            if (targetIndex < 0 && value.matches("%[fFuU]")) {
+                                targetIndex = args.size();
+                                uriTarget = value.equalsIgnoreCase("%u");
+                            }
                             if(!value.isEmpty() && !value.matches("%[fFuUik]"))
                                 args.add(value.equals("%c") ? title : value.replace("%%","%"));
                             word.setLength(0);
@@ -192,7 +226,13 @@ public final class Fusion {
                     resolve(args.get(0));
                     boolean x11 = "x11".equalsIgnoreCase(fields.get("X-ASL-Backend"))
                         || List.of("xterm", "uxterm").contains(new File(args.get(0)).getName());
-                    result.add(new App(file.getName(), title, List.copyOf(args), x11, fields.get("Icon")));
+                    var mimeTypes = new LinkedHashSet<String>();
+                    for (String item : fields.getOrDefault("MimeType", "").split(";")) {
+                        String type = item.trim().toLowerCase(Locale.ROOT);
+                        if (!type.isEmpty()) mimeTypes.add(type);
+                    }
+                    result.add(new App(file.getName(), title, List.copyOf(args), x11, fields.get("Icon"),
+                            Set.copyOf(mimeTypes), targetIndex < 0 ? args.size() : targetIndex, uriTarget));
                 } catch(IOException ignored) { /* Skip a broken entry, not the rest of the catalog. */ }
             }
         }
@@ -202,9 +242,11 @@ public final class Fusion {
 
     private static final String X11_SESSION = """
         set -eu
+        if [[ "$0" == ng-x11-session ]]; then export NG_UNIX_SESSION=$$; fi
         export XAUTHORITY="$1/authority"
         export XENVIRONMENT="${XENVIRONMENT:-$1/xresources}"
         state="$1"
+        if [[ "$XDG_RUNTIME_DIR" != /run/ng-display ]]; then state="$XDG_RUNTIME_DIR"; fi
         ready="$state/display"
         shift
         server= redirect= child= ibus=
@@ -243,7 +285,7 @@ public final class Fusion {
                 if /usr/bin/glib-compile-schemas --targetdir="$state" /usr/share/glib-2.0/schemas;
                 then export GSETTINGS_SCHEMA_DIR="$state"; fi
             fi
-            GSETTINGS_BACKEND=memory /usr/bin/dbus-run-session -- /usr/bin/python3 "$XDG_RUNTIME_DIR/x11-ibus.py" "$ready.ibus" "$ready.ibus-pid" &
+            GSETTINGS_BACKEND=memory /usr/bin/dbus-run-session -- /usr/bin/python3 /run/ng-display/x11-ibus.py "$ready.ibus" "$ready.ibus-pid" &
             ibus=$!
             if await_ready "$ibus" "$ready.ibus"; then
                 read -r IBUS_ADDRESS < "$ready.ibus" || true
@@ -349,11 +391,12 @@ public final class Fusion {
     private static final class RenderResources implements Closeable {
         final ComponentVersions.DriverLease driver;
         java.nio.file.Path manifest;
+        GuestRuntimeDirectory runtime;
 
         RenderResources(ComponentVersions.DriverLease driver) { this.driver = driver; }
 
         @Override public void close() throws IOException {
-            try (var release = driver) {
+            try (var release = driver; var directory = runtime) {
                 if (manifest != null) Files.deleteIfExists(manifest);
             }
         }
@@ -383,7 +426,8 @@ public final class Fusion {
             try { space.prepareX11Input(); }
             catch (IOException error) { android.util.Log.w("NGInput", "Could not install IBus input component", error); }
         }
-        String target=resolve(args.get(0)).getPath();
+        var program = resolve(args.get(0));
+        String target = program.resolvedPath();
         String launcher=space.launch().executable();
         String lib=driver+"/lib";
         String guestLibraries = root + "/usr/lib/aarch64-linux-gnu:" + root + "/usr/lib64:" + root + "/usr/lib";
@@ -406,10 +450,14 @@ public final class Fusion {
             if (gtk != null) libs = gtk + ":" + libs;
         }
         long librariesReady = android.os.SystemClock.elapsedRealtimeNanos();
-        boolean bashScript = !x11 && isBashScript(new File(target));
-        String executable = x11 || bashScript ? resolve("/bin/bash").getPath() : target;
+        // Let the guest exec path handle managed objects and shebangs. The
+        // loader must not see internal object names as application paths.
+        String interpreter = program.managed() || x11 ? "" : scriptInterpreter(program);
+        boolean guestExec = program.managed() || !interpreter.isEmpty();
+        boolean useShell = x11 || guestExec;
+        String executable = inside(useShell ? "/bin/bash" : target).getPath();
         List<String> cmd=new ArrayList<>(List.of(launcher,root+"/usr/lib/ld-linux-aarch64.so.1",
-            "ld-linux-aarch64.so.1","--library-path",libs,"--argv0",x11 || bashScript ? "/bin/bash" : args.get(0),executable));
+            "ld-linux-aarch64.so.1","--library-path",libs,"--argv0",useShell ? "/bin/bash" : args.get(0),executable));
         File xwayland = x11 ? space.sharedXWayland() : null;
         if (x11) {
             File authority = Files.createTempDirectory(session.toPath(), "x11-").toFile();
@@ -418,13 +466,28 @@ public final class Fusion {
             Files.writeString(new File(authority, "xresources").toPath(),
                     "Xft.dpi: " + dpi + "\nXTerm*selectToClipboard: true\n"
                     + "XTerm*faceName: monospace:lang=zh-cn\n");
-            cmd.addAll(List.of("--noprofile", "--norc", "-c", X11_SESSION, "ng-x11",
-                    GUEST_DISPLAY + "/" + authority.getName()));
-            cmd.add("/" + root.getCanonicalFile().toPath().relativize(new File(target).toPath()));
+            cmd.addAll(List.of("--noprofile", "--norc", "-c"));
+            // A private kernel session identifies the ordinary-user X11
+            // clients and their IM daemon without trusting an Android UID alone.
+            if (inputSocket != null && inside("/usr/bin/setsid").canExecute()) {
+                cmd.addAll(List.of("exec /usr/bin/setsid /bin/bash --noprofile --norc -c \"$@\"",
+                        "ng-x11", X11_SESSION, "ng-x11-session"));
+            } else {
+                cmd.addAll(List.of(X11_SESSION, "ng-x11"));
+            }
+            cmd.add(GUEST_DISPLAY + "/" + authority.getName());
+            cmd.add(target);
+        } else if (interpreter.equals("/bin/bash") || interpreter.equals("/usr/bin/bash")) {
+            cmd.add(target);
+        } else if (guestExec) {
+            cmd.addAll(List.of("--noprofile", "--norc", "-c", "exec \"$@\"", "ng-launch", target));
         }
-        if (bashScript) cmd.add("/" + root.getCanonicalFile().toPath().relativize(new File(target).toPath()));
-        var render = RenderLaunch.forCommand(args, driverLease, !x11 && trace
-                && space.context().getPackageName().equals("dev.asl.ng.acceptance"));
+        // Browser isolation and device negotiation must not depend on QA tracing.
+        var render = RenderLaunch.forCommand(args, driverLease, !x11);
+        if (!render.scoped() && !x11 && isElectronRuntime(program)
+                && new File(driver, "lib/libng-render.so.1").isFile())
+            render = new RenderLaunch(true, true);
+        if (render.scoped()) space.recoverBeforeScopedLaunch(expectedUid);
         int optionIndex = cmd.size();
         cmd.addAll(args.subList(1,args.size()));
         long deadline=android.os.SystemClock.elapsedRealtime()+5000;
@@ -443,7 +506,7 @@ public final class Fusion {
         if (expectedUid > 0 && !Long.toString(expectedUid).equals(env.get("NG_UID")))
             throw new IOException("空间的默认普通用户已变更，请重新打开应用");
         env.put("DDNATV_REAL_EXE",executable);
-        String binds = "/proc:/proc|/dev:/dev|/sys:/sys";
+        String binds = space.systemBinds();
         binds += "|" + session.getPath() + ":" + GUEST_DISPLAY
                 + "|" + driver.getPath() + ":" + GUEST_GRAPHICS;
         if (gtk != null) binds += "|" + gtk + ":" + GUEST_PIXBUF;
@@ -452,7 +515,7 @@ public final class Fusion {
         String suffix = space.id().distribution() + "-" + space.id().number();
         boolean scoped = render.scoped() || (trace && !x11 && space.context().getPackageName().equals("dev.asl.ng.acceptance")
                 && new File(space.context().getCacheDir(), "qa-scoped-" + suffix).isFile());
-        env.put("LD_PRELOAD",space.prepareHook(scoped).getPath());
+        env.put("LD_PRELOAD", space.sessionPreload(scoped));
         File driverWayland = new File(lib, "libwayland-client.so.0");
         if (!scoped && !x11 && !space.isUbuntu() && driverWayland.isFile()) {
             // Keep the shared ICD paired with the client protocol ABI it was built against.
@@ -466,9 +529,12 @@ public final class Fusion {
             env.put("NG_X11_DPI", Integer.toString(dpi));
             if (inputSocket != null) env.put("ASL_IBUS_SOCKET", inputSocket);
         }
-        env.put("XDG_RUNTIME_DIR", GUEST_DISPLAY);
+        long uid = Long.parseLong(env.getOrDefault("NG_UID", "0"));
+        if (uid != 0)
+            resources.runtime = GuestRuntimeDirectory.create(space, uid, Long.parseLong(env.get("NG_GID")));
+        env.put("XDG_RUNTIME_DIR", resources.runtime == null ? GUEST_DISPLAY : resources.runtime.path);
         space.applyLocale(env);
-        env.put("WAYLAND_DISPLAY", "wayland-0");
+        env.put("WAYLAND_DISPLAY", resources.runtime == null ? "wayland-0" : GUEST_DISPLAY + "/wayland-0");
         env.put("XDG_SESSION_TYPE","wayland");
         if (hasGtk) {
             if (gtk != null) env.put("NG_GTK_PIXBUF", GUEST_PIXBUF);
@@ -545,7 +611,9 @@ public final class Fusion {
             env.put("NG_HELPER_GALLIUM_AUTO", profile.getGallium());
         if (trace && !scoped) env.put("NG_WSI_DEBUG","1");
         File sessionLibraries = null;
-        for (var entry : clientEnvironment.prepare(render.scoped()).entrySet()) {
+        var request = !render.scoped() ? VideoRequest.AUTO
+                : render.chromium() ? VideoRequest.VA_API : VideoRequest.V4L2_M2M;
+        for (var entry : clientEnvironment.prepare(request).entrySet()) {
             String value = entry.getValue();
             if ("WAYLAND_DISPLAY".equals(entry.getKey()) && value.matches("/tmp/asl-kde\\.[a-zA-Z0-9]{8}/wayland-[0-9]+")) {
                 // Nested clients negotiate buffers with the guest compositor.
@@ -613,12 +681,9 @@ public final class Fusion {
         return guest;
     }
 
-    private static boolean isBashScript(File file) throws IOException {
-        try (var input = new FileInputStream(file)) {
-            String prefix = new String(input.readNBytes(32), java.nio.charset.StandardCharsets.US_ASCII);
-            String firstLine = prefix.split("\n", 2)[0];
-            return firstLine.equals("#!/bin/bash") || firstLine.equals("#!/usr/bin/bash");
-        }
+    private static String scriptInterpreter(GuestFiles.Regular file) throws IOException {
+        String prefix = new String(file.readPrefix(64), java.nio.charset.StandardCharsets.US_ASCII);
+        return prefix.startsWith("#!") ? prefix.substring(2).split("\n", 2)[0].strip() : "";
     }
 }
 

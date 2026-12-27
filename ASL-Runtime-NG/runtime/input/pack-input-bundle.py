@@ -41,6 +41,9 @@ def main():
                     continue
                 if name.startswith(("usr/share/man/", "usr/share/locale/", "usr/share/applications/")):
                     continue
+                # Package update hooks require an actual dpkg registration.
+                if name == "usr/share/python3/runtime.d/ibus.rtupdate":
+                    continue
                 if name.startswith("usr/share/doc/") and not name.endswith("/copyright"):
                     continue
                 if PurePosixPath(name).is_absolute() or ".." in PurePosixPath(name).parts:

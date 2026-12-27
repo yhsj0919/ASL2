@@ -39,9 +39,10 @@ class MainActivity : ComponentActivity() {
         } + " · " + outcome.code()
     }
 
-    private class SpaceTerminal(val space: LinuxSpace.Id, context: MainActivity, launch: GuestExecution) {
+    private class SpaceTerminal(val space: LinuxSpace.Id, context: MainActivity, launch: GuestExecution, events: SpaceEvents) {
         var onExit: ((GuestExecution.Outcome) -> Unit)? = null
         val terminal = UbuntuTerminal(context, launch) { outcome ->
+            events.close()
             Log.i("NGGuest", "$space $outcome")
             if (sessions.exited(space, this)) onExit?.invoke(outcome)
         }
@@ -192,18 +193,12 @@ class MainActivity : ComponentActivity() {
             val name = spaceTitle(target)
             val state = sessions.state(id)
             val isUbuntu = id.distribution() == "ubuntu"
-            val desktop = isUbuntu && windows[FusionWindowRegistry.DESKTOP_SLOT]?.space == id.number()
-            val hasApp = isUbuntu && windows.any { (slot, win) ->
-                slot != FusionWindowRegistry.DESKTOP_SLOT && win?.space == id.number()
+            val incomplete = setupPending(id)
+            val terminalState = when (state) {
+                SpaceSessions.State.ACTIVE -> "终端"
+                SpaceSessions.State.STOPPING -> "终端结束中"
+                else -> null
             }
-            val running = listOfNotNull(
-                when (state) {
-                    SpaceSessions.State.ACTIVE -> "终端"
-                    SpaceSessions.State.STOPPING -> "终端结束中"
-                    else -> null
-                },
-                "应用".takeIf { hasApp }, "桌面".takeIf { desktop },
-            ).joinToString(" · ")
             fun activate() {
                 if (preparing) return
                 if (space?.id() != id) {
@@ -211,17 +206,22 @@ class MainActivity : ComponentActivity() {
                     showHome()
                 }
             }
-            HomeSpace(target, name, system, running, ::activate,
+            HomeSpace(target, name, system, terminalState, ::activate,
                 { if (!preparing) showManagement(target, id.number()) },
-                action(if (state == SpaceSessions.State.ACTIVE) "返回终端" else "打开终端",
+                action(when {
+                    incomplete -> "继续初始化"
+                    state == SpaceSessions.State.ACTIVE -> "返回终端"
+                    else -> "打开终端"
+                },
                     state != SpaceSessions.State.STOPPING) {
                     activate()
                     openTerminal(target, name)
                 },
-                if (isUbuntu) action(if (desktop) "重连桌面" else "桌面") {
+                if (isUbuntu && !incomplete) action("桌面") {
                     activate()
                     showKde(target, id.number())
                 } else null,
+                incomplete, windows,
             )
         }
         val counts = cards.groupingBy { it.title }.eachCount()
@@ -235,6 +235,7 @@ class MainActivity : ComponentActivity() {
         val workspaceSettings = space?.let { target ->
             listOf(action("初始化与修复") {
                 if (spaceInUse(target)) status.text = "请先结束该空间的终端、应用、桌面和 Docker 引擎"
+                else if (resumeSetupIfNeeded(target)) return@action
                 else if (ubuntu && KdeInstallation.ready(target)) {
                     manage("中文和桌面组件已修复，重新进入桌面后生效", cancellable = true) {
                         KdeInstallation.repairLanguage(this, target) { line -> runOnUiThread { status.text = line } }
@@ -257,14 +258,20 @@ class MainActivity : ComponentActivity() {
             action("加速度计终端") { openDevice(AccelerometerActivity::class.java) },
         ) }.orEmpty()
         val images = listOf(action("Ubuntu 26.04 ARM64") {
-            setupAccount("Ubuntu 26.04") { name, password -> initializeSpace(username = name, password = password) }
+            val pending = getPreferences(MODE_PRIVATE).getInt("pendingInitialization", -1)
+            if (pending !in spaces || !resumeSetupIfNeeded(LinuxSpace(this, pending))) {
+                setupAccount("Ubuntu 26.04") { name, password -> initializeSpace(username = name, password = password) }
+            }
         }) +
             alternateImages.map { (distro, label) ->
                 val pending = getPreferences(MODE_PRIVATE).getBoolean("setupPending.$distro", false)
                 if (distro in alternatives && !pending) {
                     action("$label ARM64 · 已安装") { select(1, distro); homePage.value = HomePage.DASHBOARD; showHome() }
                 } else action("$label ARM64") {
-                    setupAccount(label) { name, password -> initializeAlternate(distro, label, name, password) }
+                    if (!pending || distro !in alternatives ||
+                        !resumeSetupIfNeeded(LinuxSpace.distribution(this, distro))) {
+                        setupAccount(label) { name, password -> initializeAlternate(distro, label, name, password) }
+                    }
                 }
             }
         val apps = if (ubuntu) listOf(
@@ -276,7 +283,7 @@ class MainActivity : ComponentActivity() {
         ) else emptyList()
         val restore = backupActions()
         val backup = buildList {
-            if (space != null) add(action("备份当前空间", ubuntu) {
+            if (space != null) add(action("备份当前空间", ubuntu && !setupPending(space.id())) {
                 if (spaceInUse(space)) status.text = "请先结束当前空间的会话"
                 else backupSpace(space, number)
             })
@@ -316,6 +323,49 @@ class MainActivity : ComponentActivity() {
         },
     )
 
+    // Only an interrupted first install must finish selecting a user. Existing
+    // imported and explicitly root-managed spaces keep their current policy.
+    private fun setupPending(id: LinuxSpace.Id): Boolean {
+        val prefs = getPreferences(MODE_PRIVATE)
+        return if (id.distribution() == "ubuntu") prefs.getInt("pendingInitialization", -1) == id.number()
+            else prefs.getBoolean("setupPending.${id.distribution()}", false)
+    }
+
+    private fun resumeSetupIfNeeded(space: LinuxSpace): Boolean {
+        val id = space.id()
+        if (!setupPending(id)) return false
+        val distro = id.distribution()
+        val ubuntu = distro == "ubuntu"
+        if (spaceInUse(space)) {
+            status.text = "请先结束该空间的会话，再继续初始化"
+            return true
+        }
+        val label = alternateImages[distro] ?: "Ubuntu 26.04"
+        val accounts = SpaceAccounts(space)
+        val unfinished = runCatching { accounts.unfinished().firstOrNull() }.getOrNull()
+        fun resume() {
+            if (ubuntu) initializeSpace(id.number())
+            else initializeAlternate(distro, label, null, null)
+        }
+        when {
+            runCatching { accounts.selected() }.getOrNull() != null -> resume()
+            unfinished != null -> {
+                dialog.value = SpaceDialog("继续初始化 $label", "上次创建账号时中断，请重新输入密码。",
+                    resumeName = unfinished.name(), dismissLabel = "取消", account = { name, password ->
+                        if (ubuntu) initializeSpace(id.number(), name, password)
+                        else initializeAlternate(distro, label, name, password)
+                    })
+            }
+            runCatching { accounts.ordinary().isNotEmpty() }.getOrDefault(false) ->
+                showAccounts(space, "上次初始化未完成，请选择普通用户或新建账号后继续。", ::resume)
+            else -> setupAccount(label) { name, password ->
+                if (ubuntu) initializeSpace(id.number(), name, password)
+                else initializeAlternate(distro, label, name, password)
+            }
+        }
+        return true
+    }
+
     private fun setupAccount(label: String, install: (String, String) -> Unit) {
         dialog.value = SpaceDialog("初始化 $label", "为此空间创建普通用户。终端和应用将使用这个账号。",
             dismissLabel = "取消", account = install)
@@ -326,14 +376,15 @@ class MainActivity : ComponentActivity() {
         SpaceAccounts(space).createAndSelect(username, password)
     }
 
-    private fun initializeAlternate(distro: String, label: String, username: String, password: String) =
+    private fun initializeAlternate(distro: String, label: String, username: String?, password: String?) =
         begin("正在导入 $label ARM64…", cancellable = true) {
             val preferences = getPreferences(MODE_PRIVATE)
-            preferences.edit().putBoolean("setupPending.$distro", true).commit()
+            check(preferences.edit().putBoolean("setupPending.$distro", true).commit()) { "无法保存新空间的初始化进度" }
             val space = LinuxSpace.distribution(this, distro)
             space.prepare()
-            applySetupAccount(space, username, requireNotNull(password))
-            preferences.edit().remove("setupPending.$distro").apply()
+            if (username != null) applySetupAccount(space, username, requireNotNull(password))
+            checkNotNull(SpaceAccounts(space).selected()) { "尚未选择普通用户，请继续初始化" }
+            check(preferences.edit().remove("setupPending.$distro").commit()) { "无法保存空间的初始化结果" }
             runOnUiThread {
                 select(space.id().number(), distro)
                 preparing = false
@@ -352,14 +403,16 @@ class MainActivity : ComponentActivity() {
             return
         }
         begin(if (resume == null) "正在导入 Ubuntu 26.04…" else "正在准备 Ubuntu 组件…", cancellable = true) {
-            val number = resume ?: LinuxSpace.createUbuntu(this).also {
+            val number = resume ?: LinuxSpace.createUbuntu(this) {
                 preferences.edit().putInt("pendingInitialization", it).commit()
             }
             val space = LinuxSpace(this, number)
             SpaceInitialization.apply(this, space) { line -> runOnUiThread { status.text = line } }
             if (username != null) applySetupAccount(space, username, requireNotNull(password))
-            if (preferences.getInt("pendingInitialization", -1) == number)
-                preferences.edit().remove("pendingInitialization").apply()
+            if (preferences.getInt("pendingInitialization", -1) == number) {
+                checkNotNull(SpaceAccounts(space).selected()) { "尚未选择普通用户，请继续初始化" }
+                check(preferences.edit().remove("pendingInitialization").commit()) { "无法保存空间的初始化结果" }
+            }
             runOnUiThread {
                 select(number)
                 preparing = false
@@ -421,10 +474,10 @@ class MainActivity : ComponentActivity() {
         status.text = ""
         val space = LinuxSpace(this, number)
         val request = Intent(this, target).putExtra("space", number)
+            .putExtra("desktopId", app.id())
             .putExtra("graphicsOverride", devicePrefs(space).getString("graphics.${app.id()}", "default"))
             .putExtra("title", app.title()).putExtra("x11", app.x11())
             .putExtra("args", app.args().toTypedArray())
-            .putExtra("startFullscreen", true)
             .putExtra("accountUid", uid)
             .putExtra("requestedAtNanos", SystemClock.elapsedRealtimeNanos())
         // Android may keep a recents entry after an APK update without its launch extras.
@@ -461,13 +514,15 @@ class MainActivity : ComponentActivity() {
                         manage("已重命名") { space.rename(name) }
                     })
             })
-            add(action("备份", ubuntu) { requireStopped { backupSpace(space, number) } })
+            add(action("备份", ubuntu && !setupPending(id)) { requireStopped { backupSpace(space, number) } })
             add(action("删除") {
                 requireStopped {
                     dialog.value = SpaceDialog("删除「$title」？", "该空间内的用户、软件和文件将被删除。已有备份、其他空间和共享组件将保留。",
                         listOf(action("删除") { requireStopped { manage("已删除 $title") {
                             SoftwareTpm.configure(this@MainActivity, space, false)
                             space.delete()
+                            if (id.distribution() == "ubuntu") FusionChrome.clear(this@MainActivity, id.number())
+                            FileAssociations.clear(this@MainActivity, space)
                             devicePrefs(space).edit().clear().apply()
                             java.io.File(noBackupFilesDir, "renderer-${id.distribution()}-${id.number()}").delete()
                             val preferences = getPreferences(MODE_PRIVATE)
@@ -483,6 +538,10 @@ class MainActivity : ComponentActivity() {
     }
 
     private fun backupSpace(space: LinuxSpace, number: Int) {
+        if (setupPending(space.id())) {
+            status.text = "请先完成空间初始化再备份"
+            return
+        }
         if (spaceInUse(space)) {
             status.text = "请先结束该空间的终端、应用、桌面和 Docker 引擎再备份"
             return
@@ -572,7 +631,15 @@ class MainActivity : ComponentActivity() {
                     changeAccount("已选择 ${user.name()}") { accounts.select(user.name()) }
                 }
             }
-            choose("默认普通用户", choices + action("新建普通用户") {
+            val incomplete = accounts.unfinished().map { user ->
+                action("继续创建 ${user.name()}") {
+                    dialog.value = SpaceDialog("继续创建普通用户", "请重新输入密码。", dismissLabel = "取消",
+                        resumeName = user.name(), account = { name, password ->
+                            changeAccount("默认用户已设为 $name") { accounts.createAndSelect(name, password) }
+                        })
+                }
+            }
+            choose("默认普通用户", choices + incomplete + action("新建普通用户") {
                 dialog.value = SpaceDialog("新建普通用户", dismissLabel = "取消",
                     account = { name, password ->
                         changeAccount("默认用户已设为 $name") { accounts.createAndSelect(name, password) }
@@ -584,6 +651,7 @@ class MainActivity : ComponentActivity() {
     }
 
     private fun showKde(space: LinuxSpace, number: Int) {
+        if (resumeSetupIfNeeded(space)) return
         try {
             val occupied = FusionWindowRegistry.active(this, withDesktop = true)
             val slot = FusionWindowRegistry.DESKTOP_SLOT
@@ -614,12 +682,23 @@ class MainActivity : ComponentActivity() {
         }
     }
 
+    // A cancelled unpack can leave an ID reserved before its root was
+    // published. A restore may reuse that ID, but not the setup policy.
+    private fun discardUnpublishedReservation() {
+        val prefs = getPreferences(MODE_PRIVATE)
+        val number = prefs.getInt("pendingInitialization", -1)
+        if (number > 0 && !LinuxSpace(this, number).isReady) {
+            check(prefs.edit().remove("pendingInitialization").commit()) { "无法清理未完成的导入记录" }
+        }
+    }
+
     private fun backupActions(): List<HomeAction> {
         val backups = LinuxSpace.backups(this)
         return listOf(
             action("从备份恢复", backups.isNotEmpty()) {
                 choose("恢复为新空间", backups.map { backup ->
                     action(backup.label()) { manage("恢复完成", cancellable = true) {
+                        discardUnpublishedReservation()
                         val number = LinuxSpace.restore(this, backup)
                         runOnUiThread { select(number); homePage.value = HomePage.DASHBOARD }
                     } }
@@ -681,6 +760,7 @@ class MainActivity : ComponentActivity() {
             manage("备份已导出") { LinuxSpace.exportBackup(this, backup, uri) }
         } else if (request == IMPORT_BACKUP) {
             manage("已从文件恢复", cancellable = true) {
+                discardUnpublishedReservation()
                 val number = LinuxSpace.restoreDocument(this, uri)
                 runOnUiThread { select(number); homePage.value = HomePage.DASHBOARD }
             }
@@ -688,6 +768,7 @@ class MainActivity : ComponentActivity() {
     }
 
     private fun openTerminal(space: LinuxSpace, label: String) {
+        if (resumeSetupIfNeeded(space)) return
         if (preparing) return
         val started = SystemClock.elapsedRealtimeNanos()
         val id = space.id()
@@ -697,26 +778,29 @@ class MainActivity : ComponentActivity() {
         }
         sessions.find(id)?.let { attachTerminal(label, it, started, true); return }
         begin("正在打开 $label 终端…") {
+            val events = SpaceEvents(this, space, false)
             val launch = try {
                 space.prepare()
-                val base = SpaceAccounts(space).launch()
+                val base = events.apply(SpaceAccounts(space).launch())
                 val tcti = SoftwareTpm.environment(this, space)
                 GuestExecution.prepare(this, if (tcti == null) base else LinuxSpace.Launch(
                     base.executable(), base.cwd(), base.arguments(), base.environment() + "TPM2TOOLS_TCTI=$tcti"))
             } catch (error: Exception) {
+                events.close()
                 Log.e("NGGuest", "$id START_FAILED", error)
                 throw IOException("终端启动失败 · ${error.message}", error)
             }
             runOnUiThread {
                 preparing = false
                 if (isFinishing || isDestroyed || sessions.state(id) == SpaceSessions.State.STOPPING) {
+                    events.close()
                     launch.discard()
                     if (!isFinishing && !isDestroyed) status.text = "正在结束会话，请稍后重试"
                     return@runOnUiThread
                 }
                 val existing = sessions.find(id)
-                if (existing != null) launch.discard()
-                val entry = existing ?: sessions.getOrCreate(id) { SpaceTerminal(id, this, launch) }
+                if (existing != null) { events.close(); launch.discard() }
+                val entry = existing ?: sessions.getOrCreate(id) { SpaceTerminal(id, this, launch, events) }
                 attachTerminal(label, entry, started, existing != null)
             }
         }

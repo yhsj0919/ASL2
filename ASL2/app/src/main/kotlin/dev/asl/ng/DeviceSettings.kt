@@ -7,6 +7,9 @@ import android.widget.Toast
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.foundation.layout.*
+import androidx.compose.foundation.lazy.LazyColumn
+import androidx.compose.foundation.lazy.items
+import androidx.compose.ui.unit.dp
 import androidx.compose.runtime.*
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.platform.LocalContext
@@ -68,6 +71,8 @@ internal fun DeviceSettings(space: LinuxSpace) = key(space.id()) {
             setClipboardEnabled(context, it)
         }
     }
+    NotificationSetting(space)
+    DesktopTrayOverlaySetting(space)
     Card(Modifier.fillMaxWidth()) {
         Column {
             Toggle("音频输出", "通过 Android 扬声器或当前音频设备播放 Linux 声音。", prefs.getBoolean("output", true)) {
@@ -82,6 +87,7 @@ internal fun DeviceSettings(space: LinuxSpace) = key(space.id()) {
                 })
         }
     }
+    CameraSetting(space)
     var showSensors by remember { mutableStateOf(false) }
     val sensors = remember(showSensors) {
         if (showSensors) context.getSystemService(android.hardware.SensorManager::class.java)
@@ -101,11 +107,7 @@ internal fun DeviceSettings(space: LinuxSpace) = key(space.id()) {
 
 @Composable
 internal fun HostSetting(space: LinuxSpace) = key(space.id()) {
-    Card(Modifier.fillMaxWidth()) {
-        Toggle("安卓宿主发现", "允许当前空间读取设备型号、系统版本和 USB 主机状态。", space.hostInfo().isPresent) {
-            space.setHostDiscoveryAuthorized(it)
-        }
-    }
+    HostDevelopmentSetting(space)
     val host = LocalContext.current
     Card(Modifier.fillMaxWidth()) {
         Toggle("软件 TPM 2.0", "用于开发和测试。首次开启会按需安装组件，重开 Linux 终端或图形会话后生效。",
@@ -122,10 +124,9 @@ internal fun graphicsMode(context: Context, space: LinuxSpace) =
     graphicsFile(context, space, "renderer").takeIf { it.exists() }?.readText() ?: "auto"
 
 @Composable
-internal fun GraphicsSetting(space: LinuxSpace) = key(space.id()) {
+internal fun GraphicsSetting(space: LinuxSpace, onAppGraphics: () -> Unit) = key(space.id()) {
     val context = LocalContext.current
     var active by remember { mutableStateOf(graphicsMode(context, space)) }
-    var showApps by remember { mutableStateOf(false) }
     Card(Modifier.fillMaxWidth()) {
         Column {
             for ((mode, label, description) in listOf(
@@ -139,37 +140,66 @@ internal fun GraphicsSetting(space: LinuxSpace) = key(space.id()) {
             }
         }
     }
-    if (space.id().distribution() == "ubuntu") {
-        Card(Modifier.fillMaxWidth()) {
-            Column {
-                AssociationRow("按应用选择渲染方式", if (showApps) "收起" else "›") { showApps = !showApps }
-                if (showApps) AppGraphics(space)
-            }
-        }
+    if (space.id().distribution() == "ubuntu") Card(Modifier.fillMaxWidth()) {
+        AssociationRow("按应用选择渲染方式", "›") { onAppGraphics() }
     }
 }
 
 @Composable
-private fun AppGraphics(space: LinuxSpace) {
+internal fun AppGraphics(space: LinuxSpace, modifier: Modifier) {
     val context = LocalContext.current
-    val modes = listOf("default", "g2", "manet", "software")
+    ApplicationOptions(space, modifier) { app ->
+        val prefs = context.devicePrefs(space)
+        val modes = listOf("default", "g2", "manet", "software")
+        val key = "graphics.${app.id()}"
+        var selected by remember(key) { mutableIntStateOf(modes.indexOf(prefs.getString(key, "default")).coerceAtLeast(0)) }
+        top.yukonga.miuix.kmp.extra.SuperDropdown(title = app.title(),
+            items = listOf("跟随空间", "G2", "Manet", "软件渲染"), selectedIndex = selected, showValue = true,
+            onSelectedIndexChange = { index ->
+                prefs.edit().putString(key, modes[index]).apply()
+                selected = index
+            })
+    }
+}
+
+@Composable
+internal fun WindowButtonsSetting(space: LinuxSpace, modifier: Modifier) {
+    val context = LocalContext.current
+    val number = space.id().number()
+    ApplicationOptions(space, modifier) { app ->
+        val options = FusionChrome.Buttons.entries
+        var current by remember { mutableStateOf(FusionChrome.buttons(context, number, app.id())) }
+        top.yukonga.miuix.kmp.extra.SuperDropdown(title = app.title(),
+            items = options.map { it.label }, selectedIndex = current.ordinal, showValue = true,
+            onSelectedIndexChange = { index ->
+                try {
+                    FusionChrome.save(context, number, app.id(), options[index])
+                    current = options[index]
+                } catch (_: java.io.IOException) {
+                    Toast.makeText(context, "保存窗口按钮设置失败", Toast.LENGTH_SHORT).show()
+                }
+            })
+    }
+}
+
+@Composable
+private fun ApplicationOptions(space: LinuxSpace, modifier: Modifier,
+                               option: @Composable (dev.asl.ng.runtime.Fusion.App) -> Unit) {
     val apps by produceState<Result<List<dev.asl.ng.runtime.Fusion.App>>?>(null, space) {
         value = withContext(Dispatchers.IO) { runCatching { dev.asl.ng.runtime.Fusion(space).apps() } }
     }
-    val prefs = context.devicePrefs(space)
     val catalog = apps
-    when {
-        catalog == null -> top.yukonga.miuix.kmp.basic.Text("正在读取应用…")
-        catalog.isFailure -> top.yukonga.miuix.kmp.basic.Text("无法读取应用列表")
-        else -> catalog.getOrThrow().forEach { app ->
-            val key = "graphics.${app.id()}"
-            var selected by remember(key) { mutableIntStateOf(modes.indexOf(prefs.getString(key, "default")).coerceAtLeast(0)) }
-            top.yukonga.miuix.kmp.extra.SuperDropdown(title = app.title(),
-                items = listOf("跟随空间", "G2", "Manet", "软件渲染"), selectedIndex = selected, showValue = true,
-                onSelectedIndexChange = { index ->
-                    prefs.edit().putString(key, modes[index]).apply()
-                    selected = index
-                })
+    LazyColumn(modifier, contentPadding = PaddingValues(start = 20.dp, end = 20.dp, bottom = 40.dp),
+        verticalArrangement = Arrangement.spacedBy(4.dp)) {
+        val message = when {
+            catalog == null -> "正在读取应用…"
+            catalog.isFailure -> "无法读取应用列表"
+            catalog.getOrThrow().isEmpty() -> "尚未安装图形应用"
+            else -> null
+        }
+        if (message != null) item { top.yukonga.miuix.kmp.basic.Text(message) }
+        else items(catalog?.getOrNull().orEmpty(), key = { it.id() }) { app ->
+            Card(Modifier.fillMaxWidth()) { option(app) }
         }
     }
 }

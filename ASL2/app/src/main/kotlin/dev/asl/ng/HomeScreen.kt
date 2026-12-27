@@ -120,7 +120,12 @@ internal object HomeScreen {
             else -> null
         }
         var previous by remember { mutableStateOf(home) }
-        fun back() { page = if (page == HomePage.SETTINGS) previous else home }
+        var section by remember(current?.key) { mutableStateOf<String?>(null) }
+        val settingsScroll = androidx.compose.foundation.lazy.rememberLazyListState()
+        fun back() {
+            if (section != null) section = null
+            else page = if (page == HomePage.SETTINGS) previous else home
+        }
         fun switch() {
             if (busy()) return
             WindowMenu.show(activity, SpaceDialog("切换空间", actions = spaces.map { item ->
@@ -132,6 +137,7 @@ internal object HomeScreen {
         BackHandler(dialog() == null && (page != home || busy())) { if (!busy()) back() }
         dialog()?.let { SpaceDialog(it, dismissDialog) }
         HomeFrame(primary, navigate = {
+            if (!busy()) section = null
             if (!busy()) when (it) {
                 MainDestination.DASHBOARD -> page = HomePage.DASHBOARD
                 MainDestination.APPLICATIONS -> page = HomePage.APPLICATIONS
@@ -149,7 +155,7 @@ internal object HomeScreen {
                     if (primary == null && page != home) IconButton(onClick = { if (!busy()) back() }) {
                         Icon(BackIcon, contentDescription = "返回")
                     }
-                    Text(page.title, style = MiuixTheme.textStyles.title1)
+                    Text(section ?: page.title, style = MiuixTheme.textStyles.title1)
                     Spacer(Modifier.weight(1f))
                     if (page == HomePage.DASHBOARD) {
                         Button(onClick = { page = HomePage.SETUP }, enabled = !busy()) {
@@ -185,29 +191,57 @@ internal object HomeScreen {
                             ApplicationCenter(current.space, appActions, "", openApp, showAppActions, main)
                         page == HomePage.DOCKER && current != null ->
                             DockerPage(current, !busy(), main)
+                        page == HomePage.SETTINGS && section == "应用渲染" && current != null ->
+                            AppGraphics(current.space, main)
+                        page == HomePage.SETTINGS && section == "右上角按钮" && current != null ->
+                            WindowButtonsSetting(current.space, main)
+                        page == HomePage.SETTINGS && section == "默认应用" && current != null ->
+                            Column(main.verticalScroll(rememberScrollState()).padding(horizontal = 20.dp, vertical = 8.dp),
+                                verticalArrangement = Arrangement.spacedBy(16.dp)) {
+                                DefaultApplicationSettings(current.space)
+                            }
+                        page == HomePage.SETTINGS && section == "软件源管理" && current != null ->
+                            AptSourceSettings(current.space, main)
                         page == HomePage.SETTINGS -> LazyColumn(
-                            main, contentPadding = PaddingValues(start = 20.dp, end = 20.dp, bottom = 40.dp),
+                            main, state = settingsScroll, contentPadding = PaddingValues(start = 20.dp, end = 20.dp, bottom = 40.dp),
                             verticalArrangement = Arrangement.spacedBy(16.dp)
                         ) {
                             settings.filter { it.actions.isNotEmpty() }.forEach { group ->
                                 item {
                                     SettingsGroup(group.title) {
                                         if (current != null && group.title == "设备互通") DeviceSettings(current.space)
-                                        if (current != null && group.title == "图形渲染") GraphicsSetting(current.space)
+                                        if (current != null && group.title == "图形渲染") GraphicsSetting(current.space) { section = "应用渲染" }
                                         if (current != null && group.title == "开发调试") HostSetting(current.space)
+                                        if (current != null && group.title == "基础环境") {
+                                            Card(Modifier.fillMaxWidth()) {
+                                                AssociationRow("软件源管理", "›") { section = "软件源管理" }
+                                            }
+                                        }
                                         if (group.title != "设备互通") ActionCard(group.actions)
                                     }
                                 }
-                                if (group.title == "设备互通") item { SettingsGroup("存储与 USB") { SharedStorageSettings() } }
+                                if (group.title == "设备互通") item { SettingsGroup("存储与 USB") {
+                                    SharedStorageSettings()
+                                    if (current != null) UsbStorageSetting(current.space)
+                                } }
                                 if (group.title == "图形渲染") {
                                     item { SettingsGroup("窗口") {
-                                        FusionDisplay.WindowSettings(activity)
+                                        FusionDisplay.WindowSettings(activity, current?.id?.distribution() == "ubuntu") {
+                                            section = "右上角按钮"
+                                        }
                                         Text("更改缩放或分辨率后，融合应用需退出后重新打开。KDE 桌面需选择「结束桌面会话」后重新打开，仅断开显示不会生效。",
                                             modifier = Modifier.padding(horizontal = 16.dp),
                                             color = MiuixTheme.colorScheme.onSurface.copy(alpha = 0.65f),
                                             style = MiuixTheme.textStyles.body2)
                                     } }
                                     item { SettingsGroup("触屏操作") { TouchModeSetting() } }
+                                    if (current != null) item {
+                                        SettingsGroup("应用") {
+                                            Card(Modifier.fillMaxWidth()) {
+                                                AssociationRow("默认应用", "›") { section = "默认应用" }
+                                            }
+                                        }
+                                    }
                                 }
                             }
                         }

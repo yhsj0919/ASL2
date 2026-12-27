@@ -57,6 +57,55 @@ int main(void) {
     printf("72 unlinks in 1329 names, readlinkat=%u\n", resolutions);
     assert(resolutions < 2000);
 
+    // Exercise the size of a populated Plasma space. Populate only the
+    // private index with unrelated names, then measure two live unlinks.
+    char target[17];
+    for (unsigned i = 1328; i < 22619; i++) {
+        serial(key, i);
+        serial(target, i + 1);
+        assert(!symlinkat(target, s.names, key));
+    }
+    close(create(&s, "large-scan"));
+    close(create(&s, "large-hot"));
+    assert(!ng_unlink(&s, "large-scan"));
+    resolutions = 0;
+    assert(!ng_unlink(&s, "large-hot"));
+    printf("hot unlink in 22K names, readlinkat=%u\n", resolutions);
+    assert(resolutions < 100);
+    resolutions = 0;
+    assert(ng_count(s.names, "ffffffffffffffff") == 0);
+    assert(resolutions < 100);
+    // A single supervised writer can retain unrelated entries across
+    // links. Simulate inode recycling for both source and destination.
+    // Keep these hash buckets outside the dense sequential keys above.
+    const char *first = "aaaaaaaaaaaa6311", *second = "aaaaaaaaaaaa6312";
+    close(create(&s, first));
+    close(create(&s, second));
+    assert(!ng_unlink(&s, second));
+    uint64_t token;
+    struct ng_link_entry *src = ng_link_slot(&ng_links, first, &token);
+    struct ng_link_entry *dst = ng_link_slot(&ng_links, second, &token);
+    assert(src && src->ino && dst);
+    memset(src->id, '0', 16);
+    dst->token = token;
+    dst->ino = 1;
+    memset(dst->id, '0', 16);
+    resolutions = 0;
+    assert(!ng_link(&s, first, second));
+    assert(!memcmp(src->id, dst->id, 16));
+    char live[17];
+    assert(!ng_resolve(s.names, first, live));
+    assert(ng_count(s.names, live) == 2);
+    assert(!ng_unlink(&s, second));
+    assert(ng_count(s.names, live) == 1);
+    assert(!ng_unlink(&s, first));
+    printf("link, count and unlink in 22K names, readlinkat=%u\n", resolutions);
+    assert(resolutions < 100);
+    for (unsigned i = 1328; i < 22619; i++) {
+        serial(key, i);
+        assert(!unlinkat(s.names, key, 0));
+    }
+
     // Simulate interruption after invalidating the generation. A cold
     // caller must walk the live names again before dropping the object.
     assert(!fremovexattr(s.names, alias_key));

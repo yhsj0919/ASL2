@@ -25,10 +25,8 @@ class KdeDesktopActivity : FusionActivity() {
             cd "${'$'}HOME"
             # Scale only the nested output. Qt and GTK inherit it through Wayland.
             unset QT_SCALE_FACTOR GDK_DPI_SCALE
-            mkdir -p "${'$'}XDG_RUNTIME_DIR/asl-bin"
-            printf '%s\n' '#!/bin/bash' 'exec /usr/bin/kwin_wayland_wrapper --scale "${'$'}ASL_KDE_SCALE" "${'$'}@"' > "${'$'}XDG_RUNTIME_DIR/asl-bin/kwin_wayland_wrapper"
-            chmod 700 "${'$'}XDG_RUNTIME_DIR/asl-bin/kwin_wayland_wrapper"
-            export PATH="${'$'}XDG_RUNTIME_DIR/asl-bin:${'$'}PATH"
+            export DROIDDECK_NESTED_SCALE="${'$'}ASL_KDE_SCALE"
+            /usr/bin/python3 /opt/asl-kde/output.py
             if [ ! -d /tmp/.X11-unix ]; then mkdir -m 1777 /tmp/.X11-unix; fi
             export LANG=zh_CN.UTF-8 LANGUAGE=zh_CN:zh LC_MESSAGES=zh_CN.UTF-8
             export XDG_SESSION_TYPE=wayland XDG_CURRENT_DESKTOP=KDE XDG_MENU_PREFIX=plasma-
@@ -52,16 +50,20 @@ class KdeDesktopActivity : FusionActivity() {
             if [ -f /run/ng-display/kde-browser ]; then
                 kbuildsycoca6 --noincremental || true
             fi
-            if [ "${'$'}TZ" = Asia/Shanghai ]; then export TZ=CST-8; fi
-            /usr/bin/pipewire &
-            /usr/bin/wireplumber &
+            if [ -z "${'$'}{ASL_SHARED_CAMERA:-}" ]; then
+                /usr/bin/pipewire &
+                /usr/bin/wireplumber &
+            fi
             exec /usr/bin/startplasma-wayland
         """.trimIndent()
 
         private val START_SESSION = """
             set -eu
             if [ "${'$'}(id -u)" != 0 ]; then
-                export WAYLAND_DISPLAY="${'$'}XDG_RUNTIME_DIR/${'$'}WAYLAND_DISPLAY"
+                case "${'$'}WAYLAND_DISPLAY" in
+                    /*) ;;
+                    *) export WAYLAND_DISPLAY="${'$'}XDG_RUNTIME_DIR/${'$'}WAYLAND_DISPLAY" ;;
+                esac
                 export QT_XCB_GL_INTEGRATION=none
                 XDG_RUNTIME_DIR=${'$'}(mktemp -d /tmp/asl-kde.XXXXXXXX)
                 export XDG_RUNTIME_DIR
@@ -102,7 +104,7 @@ class KdeDesktopActivity : FusionActivity() {
                     Files.copy(input, launcherUpdate, java.nio.file.StandardCopyOption.REPLACE_EXISTING)
                 }
                 Files.setPosixFilePermissions(launcherUpdate, fileMode)
-                for (asset in listOf("input.py", "input.desktop", "bashrc")) {
+                for (asset in listOf("output.py", "input.py", "input.desktop", "bashrc")) {
                     val file = defaults.parent.resolve(asset)
                     activity.assets.open("kde/$asset").use { Files.copy(it, file, java.nio.file.StandardCopyOption.REPLACE_EXISTING) }
                     Files.setPosixFilePermissions(file, fileMode)
@@ -134,9 +136,7 @@ class KdeDesktopActivity : FusionActivity() {
         }
     }
 
-    override fun startsFullscreen() = true
-
-    override fun onBackPressed() {
+    override fun handleSessionBack() {
         if (isFinishing) return
         val options = SpaceDialog("KDE 桌面", actions = listOf(
             HomeAction("断开桌面显示", Runnable { returnToSpaces(false) }),

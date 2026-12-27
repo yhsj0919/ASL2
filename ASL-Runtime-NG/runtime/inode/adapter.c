@@ -297,6 +297,9 @@ static int ng_fd_stat(int fd, struct stat *st) {
     if (strspn(id, "0123456789abcdef") != 16) return 0;
     id[16] = 0;
     if (ng_metadata(fd, NULL, st)) return -1;
+    // The last object name is gone. An open fd remains valid, even if
+    // the old token or object number is subsequently allocated again.
+    if (!st->st_nlink) return 1;
     struct ng_store store;
     if (ng_mount(&store)) return -1;
     int lock = ng_lock(&store, LOCK_SH);
@@ -595,6 +598,9 @@ static ssize_t ng_display_inode_name(char *buf, ssize_t length, size_t cap) {
     return length;
 }
 
+static int ng_search(int dir, const char *path, int mutate);
+#include "dynamic-unix.c"
+
 static int ng_stat_target(int dirfd, const char *path, int flags, struct stat *st) {
     if (!path || !*path) return (flags & AT_EMPTY_PATH) ? ng_fd_stat(dirfd, st) : 0;
 #ifdef NG_SCOPED_ABI
@@ -610,8 +616,17 @@ static int ng_stat_target(int dirfd, const char *path, int flags, struct stat *s
         long fd = strtol(path + 14, &end, 10);
         if (end != path + 14 && !*end && fd >= 0 && fd <= INT_MAX) return ng_fd_stat(fd, st);
     }
+    // ng_directory also fills stat for real non-directory entries.
+    st->st_mode=0;
     int fd=ng_directory(dirfd,path,flags,st);
     if(fd>=0) return ng_finish(fd,1);
+    if(fd==-2 && S_ISSOCK(st->st_mode) && !ng_status_origin &&
+       !(flags&~(AT_SYMLINK_NOFOLLOW|AT_NO_AUTOMOUNT|AT_EMPTY_PATH|AT_STATX_SYNC_TYPE))){
+        ng_socket_identity(st);
+        return 1;
+    }
+    if(fd==-2 && errno==ENOENT && !(flags&~(AT_SYMLINK_NOFOLLOW|AT_NO_AUTOMOUNT|AT_EMPTY_PATH|AT_STATX_SYNC_TYPE)))
+        return ng_dynamic_socket(dirfd,path,NG_SOCK_STAT,st);
     return fd == -2 ? 0 : -1;
 }
 
@@ -810,7 +825,7 @@ char *bindtextdomain(const char *domain, const char *dir) {
 }
 #endif
 
-static int ng_tempfile(char *pattern, int suffix, int flags) {
+static int ng_temp_entry(char *pattern, int suffix, int flags, int directory) {
     size_t len = strlen(pattern);
     if (suffix < 0 || (size_t)suffix + 6 > len) { errno = EINVAL; return -1; }
     char *slot = pattern + len - suffix - 6;
@@ -823,8 +838,9 @@ static int ng_tempfile(char *pattern, int suffix, int flags) {
         if (n < 0) return -1;
         if (n != sizeof(bytes)) { errno = EIO; return -1; }
         for (int i = 0; i < 6; i++) slot[i] = alphabet[bytes[i] % 62];
-        int fd = open(pattern, (flags & ~O_ACCMODE) | O_RDWR | O_CREAT | O_EXCL, 0600);
-        if (fd >= 0) { errno = saved; return fd; }
+        int result = directory ? mkdir(pattern, 0700) :
+                open(pattern, (flags & ~O_ACCMODE) | O_RDWR | O_CREAT | O_EXCL, 0600);
+        if (result >= 0) { errno = saved; return result; }
         if (errno != EEXIST) return -1;
     }
     errno = EEXIST;

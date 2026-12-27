@@ -23,6 +23,7 @@ static char *ng_private_libpath;
 #ifdef NG_SCOPED_ABI
 static char *ng_guest_library_dirs;
 static char *ng_input_directory;
+static void ng_release_dynamic_pin(void);
 #endif
 
 /* glibc opens locale data internally. Keep a directory reference
@@ -49,6 +50,9 @@ static void ng_set_locale_path(void) {
 }
 
 static void ng_take_bootstrap_environment(void) {
+#ifdef NG_SCOPED_ABI
+    ng_release_dynamic_pin();
+#endif
     if (!g_ddnatv_root_len) return;
     const char *preload = getenv("LD_PRELOAD"), *libpath = getenv("LD_LIBRARY_PATH");
     if (preload && (ng_private_preload = strdup(preload))) unsetenv("LD_PRELOAD");
@@ -174,7 +178,13 @@ for fn in ("mkstemp", "mkostemp", "mkstemps", "mkostemps"):
     extra = "flags" if fn.startswith("mko") else "0"
     inject("files", fn, f"""char guest_dir[PATH_MAX];
     if (geteuid() && ng_host(AT_FDCWD, template, guest_dir))
-        return ng_tempfile(template, {suffix}, {extra});""")
+        return ng_temp_entry(template, {suffix}, {extra}, 0);""")
+
+# As with mkstemp, glibc's internal mkdir does not go through the public
+# API. An untracked 0700 directory would belong to guest root.
+inject("files", "mkdtemp", """char guest_dir[PATH_MAX];
+    if (template && geteuid() && ng_host(AT_FDCWD, template, guest_dir))
+        return ng_temp_entry(template, 0, 0, 1) == 0 ? template : NULL;""")
 
 inject("files", "opendir", """#ifdef NG_SCOPED_ABI
     DIR *task_stream;
@@ -376,16 +386,35 @@ for name in ["chown", "lchown", "fchownat"]:
     int promoted = ng_promote({directory}, pathname, guest);
     if (promoted < 0) return -1;
     if (promoted) return ng_guest_owner(guest, owner, group);""")
+# A hash is not an entitlement to unlink a second name. When the original
+# is absent, remove a verified socket instead and return its own result.
+source = fileops.read_text()
+blind_unlink = "unlink_mapped_unix_socket(target);"
+assert source.count(blind_unlink) == 2
+fileops.write_text(source.replace(blind_unlink, ""))
 for name in ["unlink", "unlinkat"]:
     directory = "dirfd" if name == "unlinkat" else "AT_FDCWD"
+    remove_file = "!flags" if name == "unlinkat" else "1"
     inject("fileops", name, f"""if (ng_path(pathname)) return ng_guest_remove(pathname);
     char guest[32];
     NG_WRITE();
     if (ng_search({directory}, pathname, 1)) return -1;
-    if (ng_reference({directory}, pathname, guest)) return ng_root_unlink({directory}, pathname, guest);""")
+    if (ng_reference({directory}, pathname, guest)) return ng_root_unlink({directory}, pathname, guest);
+    if ({remove_file}) {{
+        int socket_result = ng_dynamic_socket({directory}, pathname, NG_SOCK_UNLINK, NULL);
+        if (socket_result) return socket_result < 0 ? -1 : 0;
+    }}""")
 inject("fileops", "linkat", """if (ng_path(oldpath) || ng_path(newpath)) return ng_guest_link(oldpath, newpath);
     NG_WRITE();
     if (ng_parent_write(newdirfd, newpath)) return -1;
+    /* AT_SYMLINK_FOLLOW applies to guest symlinks. A private NG
+     * reference already denotes a regular file, never follow it as a
+     * host-relative symlink. Leave other flags and real links intact. */
+    if (flags == AT_SYMLINK_FOLLOW) {
+        char reference[32];
+        if (ng_reference(olddirfd, oldpath, reference))
+            return ng_root_link(olddirfd, oldpath, newdirfd, newpath);
+    }
     if (!flags) {
         char from[PATH_MAX], to[PATH_MAX], guest[32];
         if (ng_host(olddirfd, oldpath, from) && ng_host(newdirfd, newpath, to) &&
@@ -513,9 +542,9 @@ fileops.write_text(source.replace(link_result, """ret = postprocess_readlink(pat
 identity = Path("hook/identity.c")
 source = identity.read_text()
 for name in ["getuid", "geteuid", "getgid", "getegid"]:
-    key = "NG_UID" if "uid" in name else "NG_GID"
+    key = "ng_initial_uid" if "uid" in name else "ng_initial_gid"
     source = source.replace(name + "(void) { return 0; }",
-        name + '(void) { const char *value = getenv("' + key + '"); return value ? strtoul(value, NULL, 10) : 0; }')
+        name + '(void) { return ' + key + '; }')
 source = re.sub(r'int getgroups\(int size, gid_t list\[\]\) \{.*?\n\}',
                 'int getgroups(int size, gid_t list[]) { return ng_groups(size, list, 0, 0); }', source, flags=re.S)
 source = source.replace('(void)size; (void)list; return 0;', 'return ng_setgroups(size, list);')
@@ -535,6 +564,37 @@ int setregid(gid_t r, gid_t e) { return ng_same_ids(1, r, e, -1); }
 int setresuid(uid_t r, uid_t e, uid_t s) { return ng_same_ids(0, r, e, s); }
 int setresgid(gid_t r, gid_t e, gid_t s) { return ng_same_ids(1, r, e, s); }
 #else
+// Bash supplies its own getenv(), which has no shell variables yet when
+// it initializes the current user. Read the launch identity before main.
+static uid_t ng_initial_uid;
+static gid_t ng_initial_gid;
+__attribute__((constructor(101))) static void ng_read_launch_identity(int argc, char **argv, char **envp) {
+    (void)argc; (void)argv;
+    int saved = errno;
+    for (char **p = envp; p && *p; ++p) {
+        if (strncmp(*p, "NG_UID=", 7) && strncmp(*p, "NG_GID=", 7)) continue;
+        const char *v = *p + 7;
+        char *end;
+        errno = 0;
+        unsigned long id = strtoul(v, &end, 10);
+        if (errno || end == v || *end || id >= UINT32_MAX) id = 65534;
+        if ((*p)[3] == 'U') ng_initial_uid = id;
+        else ng_initial_gid = id;
+    }
+    errno = saved;
+}
+// Bash 5.3 uses the libc entry points rather than getuid() or syscall().
+// Preserve kernel errors, then supply the same identity as the other hooks.
+int getresuid(uid_t *r, uid_t *e, uid_t *s) {
+    int ret = call_orig_syscall(SYS_getresuid, (long)r, (long)e, (long)s, 0, 0, 0);
+    if (!ret) *r = *e = *s = getuid();
+    return ret;
+}
+int getresgid(gid_t *r, gid_t *e, gid_t *s) {
+    int ret = call_orig_syscall(SYS_getresgid, (long)r, (long)e, (long)s, 0, 0, 0);
+    if (!ret) *r = *e = *s = getgid();
+    return ret;
+}
 """ + source[start:end] + "#endif\n" + source[end:]
 for name in ('setgroups', 'initgroups'):
     index = source.index('{', source.index('int ' + name + '(')) + 1
@@ -655,6 +715,37 @@ inject("fileops", "getcwd", """#ifdef NG_SCOPED_ABI
 
 sockets = Path("hook/sockets.c")
 source = sockets.read_text()
+bind_unix = "return orig_bind ? orig_bind(sockfd, (struct sockaddr *)&mod_sun, sizeof(mod_sun)) : -1;"
+assert source.count(bind_unix) == 1
+source = source.replace(bind_unix, "return ng_socket_bind(orig_bind, sockfd, guest, &mod_sun);")
+rewrite = "            rewrite_unix_socket_path(path, mod_sun.sun_path, sizeof(mod_sun.sun_path));"
+assert source.count(rewrite) == 1
+source = source.replace(rewrite, """            if (path[0]=='/' &&
+                ng_dynamic_socket(AT_FDCWD, path, NG_SOCK_CONNECT, NULL)<0) return -1;
+""" + rewrite)
+peer_start = source.index("static void present_peer_as_root(struct ucred *cred) {")
+peer_body = source.index("{", peer_start) + 1
+source = source[:peer_body] + """
+#ifndef NG_SCOPED_ABI
+    // In an unscoped single-account session the Android uid is shared
+    // across spaces. Only translate peers in this private kernel session.
+    const char *anchor = getenv("NG_UNIX_SESSION");
+    if (anchor || getuid() != 0) {
+        int saved = errno;
+        char *end = NULL;
+        long sid = anchor ? strtol(anchor, &end, 10) : -1;
+        if (sid > 1 && !*end && cred->pid > 0 &&
+            cred->uid == (uid_t)call_orig_syscall(DDNATV_NR_REAL_GETUID, 0, 0, 0, 0, 0, 0) &&
+            cred->gid == (gid_t)call_orig_syscall(DDNATV_NR_REAL_GETGID, 0, 0, 0, 0, 0, 0) &&
+            getsid(0) == sid && getsid(cred->pid) == sid) {
+            cred->uid = getuid();
+            cred->gid = getgid();
+        }
+        errno = saved;
+        return;
+    }
+#endif
+""" + source[peer_body:]
 assert source.count("cred.pid = getpid();") == 1
 sockets.write_text(source.replace("cred.pid = getpid();", """#ifdef NG_SCOPED_ABI
         cred.pid = ng_native_pid();
@@ -704,7 +795,17 @@ inject("fileops", "fchmod", """struct stat st;
     if (object < 0) return -1;
     if (object) {
 #ifdef NG_SCOPED_ABI
-        /* Do not turn a restricted fchmod into a metadata write. */
+        /* A copy may reapply the exact permissions of the new file.
+         * Only delegate unchanged, unprivileged modes to the kernel.
+         * Never synthesize success or write metadata around a filter. */
+        struct stat physical;
+        if (S_ISREG(st.st_mode) && st.st_uid == geteuid() &&
+                !(mode & 07000) && !((mode ^ st.st_mode) & 07777)) {
+            if (call_orig_syscall(SYS_fstat, fd, (long)&physical, 0, 0, 0, 0)) return -1;
+            if (physical.st_ino == st.st_ino && physical.st_dev == st.st_dev &&
+                    !((mode ^ physical.st_mode) & 07777))
+                return call_orig_syscall(SYS_fchmod, fd, mode, 0, 0, 0, 0);
+        }
         errno = EPERM;
         return -1;
 #endif
@@ -765,7 +866,29 @@ assert source.count(go_prepare) == 1
 source = source.replace(go_prepare, "if (probe.is_dynamic && probe.android_interp) prepare_static_program_ex(elf_target, 1);")
 go_launch = "                char **new_argv = build_ldso_argv(ld_so, hook_so, ld_lib_path, elf_target, exec_prog_name(target), argv);"
 assert source.count(go_launch)==1
-source=source.replace(go_launch, """                if (!probe.android_interp && probe.e_machine==EM_AARCH64 && (ng_dynamic_go(elf_target) || ng_managed_elf(elf_target)))
+exec_mode = "                ensure_exec_bit(elf_target, probe.mode);"
+assert source.count(exec_mode)==1
+source=source.replace(exec_mode, """#ifdef NG_SCOPED_ABI
+                int ng_linux = !probe.android_interp && probe.e_machine==EM_AARCH64;
+                int ng_go = ng_linux && ng_dynamic_go(elf_target);
+                /* probe.mode comes from the private object (0600). It must
+                 * never cause chmod of the guest's executable. */
+                char ng_pin[64];
+                struct stat ng_meta;
+                int ng_program = ng_linux && !ng_go ?
+                        ng_pin_dynamic_program(elf_target,ng_pin,&ng_meta) : -2;
+                if (ng_program==-1) return -1;
+                if (ng_program==-2)
+#endif
+""" + exec_mode)
+source=source.replace(go_launch, """#ifdef NG_SCOPED_ABI
+                if (ng_program>=0)
+                    return ng_exec_dynamic_pin(orig_execve,ld_so,hook_so,ld_lib_path,elf_target,
+                                               exec_prog_name(target),argv,envp,ng_program,ng_pin,&ng_meta);
+                if (ng_go)
+#else
+                if (!probe.android_interp && probe.e_machine==EM_AARCH64 && (ng_dynamic_go(elf_target) || ng_managed_elf(elf_target)))
+#endif
                     return ng_go_exec(orig_execve, ld_so, elf_target, ld_lib_path, argv, envp);
 """ + go_launch)
 source = source.replace("        prepare_static_program_ex(elf_target, 1); // a Go program",

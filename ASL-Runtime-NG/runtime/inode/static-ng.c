@@ -103,7 +103,7 @@ static int ng_listener(int trace_go) {
         STEP_IO(write), STEP_IO(pwrite64), STEP_IO(writev), STEP_IO(pwritev), STEP_IO(fallocate),
 #undef STEP_IO
 #endif
-        WATCH(newfstatat), WATCH(fstat), WATCH(statx), WATCH(readlinkat),
+        WATCH(newfstatat), WATCH(fstat), WATCH(statx), WATCH(readlinkat), WATCH(statfs),
         WATCH(getresuid), WATCH(getresgid), WATCH(getgroups),
         WATCH(getuid), WATCH(getgid), WATCH(geteuid), WATCH(getegid),
         WATCH(linkat), WATCH(unlinkat), WATCH(faccessat), WATCH(faccessat2),
@@ -145,9 +145,8 @@ static int ng_listener(int trace_go) {
         BPF_STMT(BPF_RET|BPF_K,(trace_go && ng_mount_enabled)?SECCOMP_RET_USER_NOTIF:SECCOMP_RET_ALLOW),
         BPF_JUMP(BPF_JMP|BPF_JEQ|BPF_K,SYS_fremovexattr,0,1),
         BPF_STMT(BPF_RET|BPF_K,(trace_go && ng_mount_enabled)?SECCOMP_RET_USER_NOTIF:SECCOMP_RET_ALLOW),
-        BPF_JUMP(BPF_JMP|BPF_JEQ|BPF_K,SYS_llistxattr,2,0),
-        BPF_JUMP(BPF_JMP|BPF_JEQ|BPF_K,SYS_lgetxattr,1,0),
-        BPF_JUMP(BPF_JMP|BPF_JEQ|BPF_K,SYS_statfs,0,1),
+        BPF_JUMP(BPF_JMP|BPF_JEQ|BPF_K,SYS_llistxattr,1,0),
+        BPF_JUMP(BPF_JMP|BPF_JEQ|BPF_K,SYS_lgetxattr,0,1),
         BPF_STMT(BPF_RET|BPF_K,trace_go?SECCOMP_RET_USER_NOTIF:SECCOMP_RET_ALLOW),
         BPF_JUMP(BPF_JMP|BPF_JEQ|BPF_K,SYS_unshare,0,1),
         BPF_STMT(BPF_RET|BPF_K,(trace_go && ng_mount_enabled)?SECCOMP_RET_TRACE:SECCOMP_RET_ALLOW),
@@ -1660,7 +1659,7 @@ static long ng_static_request(int listener, struct seccomp_notif *q, unsigned *f
     if(job && (nr==SYS_mount || nr==SYS_umount2))return ng_local_mount(job,pid,nr,a);
     if(nr==SYS_mount || nr==SYS_chroot || nr==SYS_umount2)
         return ng_mount_op(mount_view,pid,nr,a[0],a[1],a[3]);
-    if(nr==SYS_llistxattr || nr==SYS_lgetxattr || nr==SYS_statfs) {
+    if(nr==SYS_llistxattr || nr==SYS_lgetxattr) {
         char path[PATH_MAX],key[256],proc[64];
         if(ng_string(pid,a[0],path,sizeof(path))) return -1;
         if(!*path) {errno=ENOENT;return -1;}
@@ -1671,30 +1670,11 @@ static long ng_static_request(int listener, struct seccomp_notif *q, unsigned *f
              * labels, or a capability-writing operation. */
             if(strcmp(key,"security.capability")) {errno=ENOTSUP;return -1;}
         }
-        int dir,fsroot=-1;
-        if(job && nr==SYS_statfs){
-            if(ng_step_path(job,pid,AT_FDCWD,path))return -1;
-            int root=ng_volume_at(job->mounts.bridge,pid,AT_FDCWD,path);
-            if(root<0){
-                if(ng_image_resolve(mount_view->anchor-1,path,1,job->mounts.bridge))return -1;
-                root=ng_volume_at(job->mounts.bridge,pid,AT_FDCWD,path);
-            }
-            fsroot=root;
-            dir=ng_mount_child(root>=0?root:mount_view->anchor-1,pid,AT_FDCWD,path);
-        }else dir=ng_child_base(pid,AT_FDCWD,path);
+        int dir=ng_child_base(pid,AT_FDCWD,path);
         if(dir==-1) return -1;
-        int fd=openat(dir,path,O_CLOEXEC|O_PATH|((nr==SYS_statfs && !job)?0:O_NOFOLLOW));
+        int fd=openat(dir,path,O_CLOEXEC|O_PATH|O_NOFOLLOW);
         if(dir>=0) ng_finish(dir,fd);
         if(fd<0) return -1;
-        if(nr==SYS_statfs) {
-            struct statfs out;
-            int result=ng_host_call(SYS_fstatfs,fd,&out,0,0,0);
-            if(!result && job && ng_readonly_volume(job->mounts.bridge,fsroot))out.f_flags|=1; /* ST_RDONLY */
-            if(!result && ng_guest_copy(pid,&out,a[1],sizeof(out),1)!=sizeof(out)) {
-                errno=EFAULT;result=-1;
-            }
-            return ng_finish(fd,result);
-        }
         /* O_PATH|O_NOFOLLOW pins the entry. Query the pinned inode even
          * when the name was replaced during a concurrent layer copy. */
         snprintf(proc,sizeof(proc),"/proc/self/fd/%d",fd);
@@ -1723,6 +1703,40 @@ static long ng_static_request(int listener, struct seccomp_notif *q, unsigned *f
 #ifndef NG_SCOPED_ABI
     case SYS_socket: return ng_nl_socket(listener,q,flags);
 #endif
+    case SYS_statfs: {
+        /* Static callers probe the filesystem before opening files. Resolve
+         * in the same guest view as openat and query the pinned filesystem. */
+        char path[PATH_MAX];
+        if(ng_string(pid,a[0],path,sizeof(path)))return -1;
+        if(!*path){errno=ENOENT;return -1;}
+        int dir,readonly=0,mode=O_CLOEXEC|O_PATH;
+#ifndef NG_SCOPED_ABI
+        if(!rooted && ng_snapshot_path(pid,AT_FDCWD,path,0)<0)return -1;
+        if(job){
+            if(ng_step_path(job,pid,AT_FDCWD,path))return -1;
+            int root=ng_volume_at(job->mounts.bridge,pid,AT_FDCWD,path);
+            if(root<0){
+                if(ng_image_resolve(mount_view->anchor-1,path,1,job->mounts.bridge))return -1;
+                root=ng_volume_at(job->mounts.bridge,pid,AT_FDCWD,path);
+            }
+            dir=ng_mount_child(root>=0?root:mount_view->anchor-1,pid,AT_FDCWD,path);
+            readonly=ng_readonly_volume(job->mounts.bridge,root);
+            mode|=O_NOFOLLOW;
+        }else
+#endif
+            dir=ng_child_base(pid,AT_FDCWD,path);
+        if(dir==-1)return -1;
+        int fd=openat(dir,path,mode);
+        if(dir>=0)ng_finish(dir,fd);
+        if(fd<0)return -1;
+        struct statfs out={0};
+        int result=ng_host_call(SYS_fstatfs,fd,&out,0,0,0);
+        if(!result && readonly)out.f_flags|=1; /* ST_RDONLY */
+        if(!result && ng_guest_copy(pid,&out,a[1],sizeof(out),1)!=sizeof(out)){
+            errno=EFAULT;result=-1;
+        }
+        return ng_finish(fd,result);
+    }
     case SYS_getgroups: {
         int count=getgroups(0,NULL);
         if (count<0 || !a[0]) return count;

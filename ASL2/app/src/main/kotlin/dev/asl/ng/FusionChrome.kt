@@ -1,6 +1,8 @@
 package dev.asl.ng
 
 import android.app.Activity
+import android.content.Context
+import android.util.AtomicFile
 import android.graphics.Canvas
 import android.graphics.ColorFilter
 import android.graphics.Paint
@@ -14,9 +16,53 @@ import android.widget.LinearLayout
 import java.io.File
 import java.io.IOException
 import java.nio.file.Files
+import java.util.Properties
 import kotlin.math.roundToInt
 
 internal object FusionChrome {
+    enum class Buttons(val label: String) {
+        DEFAULT("跟随全局"), SHOW("显示"), HIDE("隐藏");
+
+        fun visible(requested: Boolean, global: Boolean) = when (this) {
+            DEFAULT -> requested && global
+            SHOW -> true
+            HIDE -> false
+        }
+    }
+
+    // The app center writes, and both fusion processes read when returning
+    // to the foreground. Do not cache SharedPreferences across processes.
+    private fun preferences(context: Context, number: Int) =
+        AtomicFile(File(context.noBackupFilesDir, "buttons-ubuntu-$number"))
+
+    private fun read(file: AtomicFile) = Properties().apply {
+        if (file.baseFile.exists()) file.openRead().use { load(it) }
+    }
+
+    fun buttons(context: Context, number: Int, id: String?): Buttons {
+        if (id == null || number <= 0) return Buttons.DEFAULT
+        return try {
+            val saved = read(preferences(context, number)).getProperty(id)
+            Buttons.entries.firstOrNull { it.name == saved } ?: Buttons.DEFAULT
+        } catch (_: IOException) { Buttons.DEFAULT }
+    }
+
+    fun save(context: Context, number: Int, id: String, value: Buttons) {
+        val file = preferences(context, number)
+        val entries = read(file)
+        if (value == Buttons.DEFAULT) entries.remove(id) else entries.setProperty(id, value.name)
+        val out = file.startWrite()
+        try {
+            entries.store(out, null)
+            file.finishWrite(out)
+        } catch (error: IOException) {
+            file.failWrite(out)
+            throw error
+        }
+    }
+
+    fun clear(context: Context, number: Int) = preferences(context, number).delete()
+
     private const val DISABLED = "automatic-close-button-disabled"
 
     @JvmStatic fun closeEnabled(activity: Activity) = !File(activity.filesDir, DISABLED).isFile
@@ -43,11 +89,11 @@ internal object FusionChrome {
         controls.setBackgroundColor(FusionAppearance.chromeColor(FusionAppearance.isDark(activity)))
         fun add(label: String, glyph: Int, action: Runnable) {
             controls.addView(button(activity, label, glyph, action),
-                LinearLayout.LayoutParams(dp(activity, if (dialog) 40 else 48), dp(activity, if (dialog) 28 else 40)))
+                LinearLayout.LayoutParams(dp(activity, if (dialog) 40 else 44), dp(activity, if (dialog) 28 else 36)))
         }
         if (dialog && maximize != null) add("最大化/还原", 2, maximize)
         if (!dialog && minimize != null) add("最小化", 0, minimize)
-        if (dialog || closeEnabled(activity)) add("关闭", 1, close)
+        add("关闭", 1, close)
     }
 
     @JvmStatic
@@ -62,7 +108,7 @@ internal object FusionChrome {
 
     @JvmStatic
     fun icon(activity: Activity, glyph: Int): Drawable = ControlIcon(glyph,
-        if (FusionAppearance.isDark(activity)) 0xfff5f5f5.toInt() else 0xff1a1a1a.toInt(), dp(activity, 18))
+        if (FusionAppearance.isDark(activity)) 0xfff5f5f5.toInt() else 0xff1a1a1a.toInt(), dp(activity, if (glyph == 3) 18 else 16))
 
     @JvmStatic
     fun refresh(activity: Activity, controls: LinearLayout) {

@@ -61,7 +61,43 @@ static void stop_refresh(gpointer source)
     g_source_remove(GPOINTER_TO_UINT(source));
 }
 
-G_MODULE_EXPORT void gtk_module_init(gint *argc, gchar ***argv) {}
+/* A window may destroy its action map synchronously inside an activation.
+ * Keep only actions still emitting a signal alive through this event dispatch.
+ * The caller can then inspect the result of the close request. */
+static gboolean finish_activation(gpointer action)
+{
+    return G_SOURCE_REMOVE;
+}
+
+static void retain_active_actions(GtkWidget *window, gpointer unused)
+{
+    gchar **names = g_action_group_list_actions(G_ACTION_GROUP(window));
+    for (gchar **name = names; name && *name; ++name) {
+        GAction *action = g_action_map_lookup_action(G_ACTION_MAP(window), *name);
+        if (action && g_signal_get_invocation_hint(action))
+            g_idle_add_full(G_PRIORITY_DEFAULT_IDLE, finish_activation, g_object_ref(action), g_object_unref);
+    }
+    g_strfreev(names);
+}
+
+static gboolean watch_action_window(GSignalInvocationHint *hint, guint count,
+                                    const GValue *values, gpointer unused)
+{
+    GtkWidget *widget = g_value_get_object(values);
+    if (GTK_IS_APPLICATION_WINDOW(widget) && G_IS_ACTION_MAP(widget) && G_IS_ACTION_GROUP(widget) &&
+        !g_signal_handler_find(widget, G_SIGNAL_MATCH_FUNC, 0, 0, NULL, retain_active_actions, NULL))
+        g_signal_connect(widget, "destroy", G_CALLBACK(retain_active_actions), NULL);
+    return TRUE;
+}
+
+G_MODULE_EXPORT void gtk_module_init(gint *argc, gchar ***argv)
+{
+    gpointer widget_class = g_type_class_ref(GTK_TYPE_WIDGET);
+    guint realize = g_signal_lookup("realize", GTK_TYPE_WIDGET);
+    if (realize)
+        g_signal_add_emission_hook(realize, 0, watch_action_window, NULL, NULL);
+    g_type_class_unref(widget_class);
+}
 
 G_MODULE_EXPORT void gtk_module_display_init(GdkDisplay *display)
 {

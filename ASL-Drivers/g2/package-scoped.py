@@ -11,6 +11,7 @@ import tempfile
 base, output = map(pathlib.Path, sys.argv[1:])
 gallium = output / "libgallium-26.3.2.so"
 members = {"lib/libvulkan_g2.so": output / "libvulkan_g2_lazy.so",
+           "lib/libEGL.so.1": output / "libEGL.so.1",
            "lib/libgallium-26.3.2.so": gallium,
            "lib/libng-render.so.1": output / "libng-render.so.1"}
 if not os.environ.get("ASL_ARM64_ABI_DIR"):
@@ -35,6 +36,11 @@ for src in members.values():
         header = elf.read(20)
         if header[:6] != b"\x7fELF\x02\x01" or header[16:] != b"\x03\x00\xb7\x00":
             raise RuntimeError(f"{src} 不是 AArch64 ELF 共享库")
+        if src == members["lib/libEGL.so.1"]:
+            image = elf.read()
+            if not all(tag in image for tag in (b"libEGL_g2_dispatch.so.1\0",
+                                                  b"eglGetProcAddress\0", b"glBufferSubData\0")):
+                raise RuntimeError("需要 build-egl-stream.sh 生成的 G2 EGL 入口")
         if src == gallium:
             image = elf.read()
             if not all(flag in image for flag in (b"libgallium-26.3.2.so", b"ZINK_SYNC_CACHE",
@@ -51,9 +57,16 @@ with tempfile.TemporaryDirectory(dir=output) as tmp:
         seen = set()
         for item in original:
             path = item.name.removeprefix("./")
-            if path in seen or path in ("lib/libng-render.so.1", "lib/dri/swrast_dri.so"):
+            if path in seen or path in ("lib/libng-render.so.1", "lib/dri/swrast_dri.so",
+                                        "lib/libEGL_g2_dispatch.so.1"):
                 raise RuntimeError(f"需要未组装的基础包，检测到重复组件 {path}")
             seen.add(path)
+            if path == "lib/libEGL.so.1":
+                with original.extractfile(item) as data:
+                    dispatch = copy.copy(item)
+                    dispatch.name = "lib/libEGL_g2_dispatch.so.1"
+                    dest.addfile(dispatch, data)
+                continue
             if path in members or path in notices:
                 continue
             dest.addfile(item, original.extractfile(item) if item.isfile() else None)
@@ -68,7 +81,8 @@ with tempfile.TemporaryDirectory(dir=output) as tmp:
                 extra = copy.copy(item)
                 extra.name = "lib/dri/swrast_dri.so"
                 dest.addfile(extra, original.extractfile(item))
-        if not {"lib/libvulkan_g2.so", "lib/libgallium-26.3.2.so", "lib/dri/zink_dri.so"} <= seen:
+        if not {"lib/libvulkan_g2.so", "lib/libgallium-26.3.2.so", "lib/dri/zink_dri.so",
+                "lib/libEGL.so.1"} <= seen:
             raise RuntimeError("输入包不是预期的 G2 与 Mesa 组合")
         for path, src in (members | notices).items():
             info = tarfile.TarInfo(path)
