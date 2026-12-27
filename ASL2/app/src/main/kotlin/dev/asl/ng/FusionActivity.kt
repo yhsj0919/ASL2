@@ -232,7 +232,9 @@ open class FusionActivity : WaylandActivity() {
     protected open fun startsFullscreen() = intent.getBooleanExtra("startFullscreen", false)
 
     private fun sessionEnvironment(space: LinuxSpace, session: File, requestVideo: Boolean): Map<String, String> {
-        val environment = FusionAppearance.environment(this, space, session).toMutableMap()
+        val environment = if (this is KdeDesktopActivity) mutableMapOf<String, String>().apply {
+            x11Input?.let { put("ASL_KDE_INPUT", it.socketName) }
+        } else FusionAppearance.environment(this, space, session).toMutableMap()
         if (acceptance && (requestVideo || File(cacheDir, "qa-video-${space.id().distribution()}-${space.id().number()}").isFile)) {
             val bridge = dev.asl.codec.VideoCodecBridge.open(this, session, space::guestPath)
             videoBridge = bridge
@@ -868,7 +870,7 @@ open class FusionActivity : WaylandActivity() {
         }
         if (worker != null) return
         if (!displayOnlyQa && hasWindowFocus()) clipboardQaDistro?.let { input?.startClipboardRegression(it, x11) }
-        if (x11) {
+        if (x11 || this is KdeDesktopActivity) {
             try {
                 x11Input = X11Input({ active -> onTextFocus(false, active) },
                     { text -> if (!adjacentFocused) input?.fromGuest(text) })
@@ -959,7 +961,7 @@ open class FusionActivity : WaylandActivity() {
         updateAdjacentControls()
         adjacentHosts.values.forEach { FusionChrome.refresh(this, it.controls) }
         layoutWindow()
-        compositorSession?.let { directory ->
+        if (this !is KdeDesktopActivity) compositorSession?.let { directory ->
             try { FusionAppearance.update(this, directory) }
             catch (error: IOException) { Log.w("NGFusion", "Could not update fusion appearance", error) }
         }
@@ -972,7 +974,8 @@ open class FusionActivity : WaylandActivity() {
             return true
         }
         if (input?.handlePaste(key) == true) return true
-        if (key.keyCode == KeyEvent.KEYCODE_F11 || (fullscreen && key.keyCode == KeyEvent.KEYCODE_ESCAPE)) {
+        if (this !is KdeDesktopActivity &&
+            (key.keyCode == KeyEvent.KEYCODE_F11 || (fullscreen && key.keyCode == KeyEvent.KEYCODE_ESCAPE))) {
             if (key.action == KeyEvent.ACTION_UP) {
                 fullscreen = !fullscreen
                 layoutWindow()
@@ -1029,7 +1032,7 @@ open class FusionActivity : WaylandActivity() {
     fun sendText(text: String, preedit: Boolean) {
         if (adjacentFocused) sendAdjacent(FusionAdjacentService.TEXT, if (preedit) 1 else 0, 0,
             Bundle().apply { putString("text", text) })
-        else if (x11) x11Input?.send(text, preedit)
+        else if (x11 || this is KdeDesktopActivity) x11Input?.send(text, preedit)
         else if (preedit) Compositor.preeditText(text)
         else Compositor.commitText(text)
     }

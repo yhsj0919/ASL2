@@ -783,3 +783,50 @@ static int ng_mkdir_inherit(int dir,const char *path,mode_t mode) {
     errno=error;
     return -1;
 }
+
+#ifndef NG_SCOPED_ABI
+/* glibc reads translation catalogs with hidden open calls. Give it a
+ * process-local directory handle; never publish the Android root path. */
+static pthread_once_t ng_catalog_once = PTHREAD_ONCE_INIT;
+static char ng_catalog_dir[48];
+static void ng_open_catalogs(void) {
+    char resolved[PATH_MAX];
+    const char *path = rewrite_path("/usr/share/locale", resolved, sizeof(resolved));
+    if (!path || !strcmp(path, "/usr/share/locale")) return;
+    int fd = ng_store_open(AT_FDCWD, path, O_PATH | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC);
+    if (fd >= 0) snprintf(ng_catalog_dir, sizeof(ng_catalog_dir), "/proc/self/fd/%d", fd);
+}
+
+char *bindtextdomain(const char *domain, const char *dir) {
+    char *(*next)(const char *, const char *) = dlsym(RTLD_NEXT, "bindtextdomain");
+    if (!next) { errno = ENOSYS; return NULL; }
+    if (dir && (!strcmp(dir, "/usr/share/locale") || !strcmp(dir, "/usr/share/locale/"))) {
+        pthread_once(&ng_catalog_once, ng_open_catalogs);
+        if (*ng_catalog_dir) dir = ng_catalog_dir;
+    }
+    char *value = next(domain, dir);
+    return value && *ng_catalog_dir && !strcmp(value, ng_catalog_dir)
+        ? (char *)"/usr/share/locale" : value;
+}
+#endif
+
+static int ng_tempfile(char *pattern, int suffix, int flags) {
+    size_t len = strlen(pattern);
+    if (suffix < 0 || (size_t)suffix + 6 > len) { errno = EINVAL; return -1; }
+    char *slot = pattern + len - suffix - 6;
+    if (memcmp(slot, "XXXXXX", 6)) { errno = EINVAL; return -1; }
+    static const char alphabet[] = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789";
+    int saved = errno;
+    for (int attempt = 0; attempt < 238328; attempt++) {
+        unsigned char bytes[6];
+        long n = call_orig_syscall(SYS_getrandom, (unsigned long)bytes, sizeof(bytes), 0, 0, 0, 0);
+        if (n < 0) return -1;
+        if (n != sizeof(bytes)) { errno = EIO; return -1; }
+        for (int i = 0; i < 6; i++) slot[i] = alphabet[bytes[i] % 62];
+        int fd = open(pattern, (flags & ~O_ACCMODE) | O_RDWR | O_CREAT | O_EXCL, 0600);
+        if (fd >= 0) { errno = saved; return fd; }
+        if (errno != EEXIST) return -1;
+    }
+    errno = EEXIST;
+    return -1;
+}

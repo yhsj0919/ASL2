@@ -256,6 +256,22 @@ public final class Fusion {
         wait "$child"
         """;
 
+    // Public GLib schemas are compiled by the management account. Older
+    // Android umasks left the generated cache readable only by guest root.
+    private void publishGtkSchemas(File index) throws IOException, InterruptedException {
+        if (!Files.isRegularFile(index.toPath(), java.nio.file.LinkOption.NOFOLLOW_LINKS)) return;
+        if ((androidMode(index) & 0777) != 0600) return;
+        try (var fix = space.startCommand(List.of("/usr/bin/chmod", "0644",
+                "/usr/share/glib-2.0/schemas/gschemas.compiled"), Map.of())) {
+            if (!fix.await().succeeded()) throw new IOException("GTK schema cache chmod failed");
+        }
+    }
+
+    private static int androidMode(File file) throws IOException {
+        try { return android.system.Os.lstat(file.getPath()).st_mode; }
+        catch (android.system.ErrnoException e) { throw new IOException(e); }
+    }
+
     private void prepareGtkSchemas(String launcher, String guestLibraries) throws InterruptedException {
         try {
             File schemas = inside("/usr/share/glib-2.0/schemas");
@@ -268,7 +284,10 @@ public final class Fusion {
                 if (sources == null || sources.length == 0) return;
                 long modified = schemas.lastModified();
                 for (File source : sources) modified = Math.max(modified, source.lastModified());
-                if (compiled.isFile() && compiled.lastModified() >= modified) return;
+                if (compiled.isFile() && compiled.lastModified() >= modified) {
+                    publishGtkSchemas(compiled);
+                    return;
+                }
                 ProcessBuilder command = new ProcessBuilder(launcher, root + "/usr/lib/ld-linux-aarch64.so.1",
                         "ld-linux-aarch64.so.1", "--library-path", guestLibraries, compiler.getPath(),
                         "/usr/share/glib-2.0/schemas").directory(new File(root, "root")).redirectErrorStream(true);
@@ -284,6 +303,7 @@ public final class Fusion {
                     String diagnostics = new String(output.readAllBytes(), java.nio.charset.StandardCharsets.UTF_8);
                     var outcome = process.await();
                     if (!outcome.succeeded()) android.util.Log.w("NGFusion", "GTK schema index: " + outcome + " " + diagnostics);
+                    else publishGtkSchemas(compiled);
                 }
             }
         } catch (IOException error) {
@@ -509,6 +529,9 @@ public final class Fusion {
         for (var entry : clientEnvironment.prepare(render.scoped()).entrySet()) {
             String value = entry.getValue();
             if ("WAYLAND_DISPLAY".equals(entry.getKey()) && value.matches("/tmp/asl-kde\\.[a-zA-Z0-9]{8}/wayland-[0-9]+")) {
+                // Nested clients negotiate buffers with the guest compositor.
+                // The direct Android allocator belongs to the outer display only.
+                env.remove("NG_WAYLAND_GRALLOC_DIR");
                 env.put("WAYLAND_DISPLAY", value);
             } else if ("LD_LIBRARY_PATH".equals(entry.getKey())) {
                 // Only a host-staged directory in this session may extend the private loader path.

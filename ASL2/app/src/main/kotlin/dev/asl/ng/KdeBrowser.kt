@@ -52,6 +52,10 @@ internal class KdeBrowser(private val dir: File, private val runtime: Fusion, pr
         val child = runtime.start(args, dir, true, false, null, dpi, uid) {
             buildMap {
                 put("WAYLAND_DISPLAY", display)
+                put("XDG_CURRENT_DESKTOP", "KDE")
+                put("KDE_FULL_SESSION", "true")
+                put("KDE_SESSION_VERSION", "6")
+                put("XDG_CONFIG_DIRS", "/opt/asl-kde/defaults:/etc/xdg")
                 pulse?.let { put("PULSE_SERVER", it) }
             }
         }

@@ -87,7 +87,20 @@ class KdeDesktopActivity : FusionActivity() {
                     Files.copy(input, launcherUpdate, java.nio.file.StandardCopyOption.REPLACE_EXISTING)
                 }
                 Files.setPosixFilePermissions(launcherUpdate, fileMode)
+                for (asset in listOf("input.py", "input.desktop")) {
+                    val file = defaults.parent.resolve(asset)
+                    activity.assets.open("kde/$asset").use { Files.copy(it, file, java.nio.file.StandardCopyOption.REPLACE_EXISTING) }
+                    Files.setPosixFilePermissions(file, fileMode)
+                }
+                for (version in listOf("gtk-3.0", "gtk-4.0")) {
+                    val gtk = Files.createDirectories(defaults.resolve(version))
+                    Files.setPosixFilePermissions(gtk, directoryMode)
+                    val settings = gtk.resolve("settings.ini")
+                    Files.writeString(settings, "[Settings]\ngtk-icon-theme-name=breeze\ngtk-decoration-layout=:minimize,maximize,close\n")
+                    Files.setPosixFilePermissions(settings, fileMode)
+                }
                 mapOf(
+                    "kwinrc" to "[Wayland]\nInputMethod=/opt/asl-kde/input.desktop\nVirtualKeyboardEnabled=true\nVirtualKeyboardMode=2\n",
                     "plasma-localerc" to "[Formats]\nLANG=zh_CN.UTF-8\n[Translations]\nLANGUAGE=zh_CN:zh\n",
                     "startkderc" to "[General]\nsystemdBoot[\$i]=false\n",
                     "kscreenlockerrc" to "[Daemon]\nAutolock[\$i]=false\nLockOnResume[\$i]=false\n",

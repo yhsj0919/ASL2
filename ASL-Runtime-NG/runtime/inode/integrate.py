@@ -167,6 +167,15 @@ def inject(file, name, body):
         raise ValueError(name)
     path.write_text(source[:match.end()] + "\n    " + body + "\n" + source[match.end():])
 
+# glibc's internal temporary-file creator bypasses the public open hook.
+# Use the regular exclusive-create path to preserve guest ownership on rename.
+for fn in ("mkstemp", "mkostemp", "mkstemps", "mkostemps"):
+    suffix = "suffixlen" if fn.endswith("s") else "0"
+    extra = "flags" if fn.startswith("mko") else "0"
+    inject("files", fn, f"""char guest_dir[PATH_MAX];
+    if (geteuid() && ng_host(AT_FDCWD, template, guest_dir))
+        return ng_tempfile(template, {suffix}, {extra});""")
+
 inject("files", "opendir", """#ifdef NG_SCOPED_ABI
     DIR *task_stream;
     if (!ng_status_origin && ng_task_dir_open(name, &task_stream)) return task_stream;

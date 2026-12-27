@@ -43,6 +43,10 @@ record RenderLaunch(boolean scoped, boolean chromium) {
         env.put("MESA_SHADER_CACHE_DISABLE", "true");
         List<String> options = new ArrayList<>();
         if (!has(args, "--ozone-platform")) options.add("--ozone-platform=wayland");
+        if (!has(args, "--disable-wayland-ime")) {
+            if (!has(args, "--enable-wayland-ime")) options.add("--enable-wayland-ime");
+            if (!has(args, "--wayland-text-input-version")) options.add("--wayland-text-input-version=3");
+        }
         if (!has(args, "--gpu-sandbox-failures-fatal")) options.add("--gpu-sandbox-failures-fatal");
         if (!has(args, "--render-node-override")) {
             options.add("--render-node-override=" + profile.getRenderDevice());

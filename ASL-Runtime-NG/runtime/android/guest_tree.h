@@ -896,6 +896,19 @@ static int handle_tree_stop(struct ng_tree *tree, pid_t tid, int status) {
             return ptrace(PTRACE_LISTEN, tid, NULL, NULL);
         return resume_task(task, 0);
     }
+    /* A thread group can exit while clone is still in flight. A seized
+     * child then reports EXIT before the creator reports its birth, or
+     * without a birth notification at all. Only advance the kernel's
+     * terminal stop. Never resume a live unbound syscall or signal stop. */
+    if (event == PTRACE_EVENT_EXIT && sig == SIGTRAP && (!task || !task->process)) {
+        unsigned long exit_status = 0;
+        if (ptrace(PTRACE_GETEVENTMSG, tid, NULL, &exit_status) < 0)
+            return errno == ESRCH ? 0 : -1;
+        TREE_LOG("early exit tid=%d status=%lu", tid, exit_status);
+        if (!task) task = register_task(tree, tid);
+        if (!task) return -1;
+        return resume_task(task, 0);
+    }
     if (!task || !task->process) { errno = EPROTO; return -1; }
     unsigned long message = 0;
     switch (event) {
