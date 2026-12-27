@@ -291,6 +291,9 @@ static long ng_static_request(int listener, struct seccomp_notif *q, unsigned *f
     if(job) {
         /* Named-volume metadata. Resolve once under the pinned volume and
          * operate on that inode only. Never chmod the mountpoint or image. */
+        if((nr==SYS_fchmod || nr==SYS_fchown || (nr==SYS_utimensat && !a[1])) && job->mounts.bridge){
+            if(ng_volume_fd_readonly(job->mounts.bridge,pid,a[0])){errno=EROFS;return -1;}
+        }
         if(nr==SYS_fchmodat || nr==SYS_utimensat) {
             char name[PATH_MAX];
             if(!a[1]) {
@@ -309,6 +312,7 @@ static long ng_static_request(int listener, struct seccomp_notif *q, unsigned *f
             if(ng_string(pid,a[1],name,sizeof(name))) return -1;
             if(ng_image_resolve(mount_view->anchor-1,name,0,job->mounts.bridge)) return -1;
             int root=ng_volume_at(job->mounts.bridge,pid,a[0],name);
+            if(ng_readonly_volume(job->mounts.bridge,root)){errno=EROFS;return -1;}
             if(root<0 && job->mounts.bridge && job->mounts.bridge->writable_image && strcmp(name,"/"))
                 root=mount_view->anchor-1;
             if(root<0) {errno=EROFS;return -1;}
@@ -581,6 +585,15 @@ static long ng_static_request(int listener, struct seccomp_notif *q, unsigned *f
         if(job && (!job->mounts.bridge || !job->mounts.bridge->writable_image ||
             !strncmp(target,".ng-ref-",8))) {errno=EPERM;return -1;}
         if(job && ng_image_resolve(mount_view->anchor-1,link,0,job->mounts.bridge)) return -1;
+        if(job){
+            int fd=ng_volume_at(job->mounts.bridge,pid,a[1],link);
+            if(ng_readonly_volume(job->mounts.bridge,fd)){errno=EROFS;return -1;}
+            if(fd>=0){
+                int parent=ng_mount_parent(fd,pid,a[1],link,1);
+                if(parent<0)return -1;
+                return ng_finish(parent,symlinkat(target,parent,link));
+            }
+        }
 #endif
         int dir=ng_child_base(pid,a[1],link);
         if(dir==-1) return -1;
@@ -775,6 +788,7 @@ static long ng_static_request(int listener, struct seccomp_notif *q, unsigned *f
         }
         if((nr==SYS_openat && (a[2]&(O_CREAT|O_TRUNC|O_ACCMODE|O_APPEND))) ||
            nr==SYS_renameat || nr==SYS_renameat2 || nr==SYS_unlinkat || nr==SYS_mkdirat || nr==SYS_fchownat || nr==SYS_linkat) {
+            if(ng_readonly_volume(job->mounts.bridge,volume_fd)){errno=EROFS;return -1;}
             if(nr==SYS_linkat && (a[4] || !*path)) {errno=EINVAL;return -1;}
             if(nr==SYS_fchownat && (job->euid || !job->mounts.bridge || !job->mounts.bridge->writable_image)) {errno=EPERM;return -1;}
             if(volume_fd<0 && job->mounts.bridge && job->mounts.bridge->writable_image)

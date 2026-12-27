@@ -4,17 +4,19 @@
 
 NG 使用同一个 `ng-compose` 二进制提供两个入口。安装到 `/usr/local/bin/docker` 和 `/usr/local/lib/docker/cli-plugins/docker-compose`，相应的原版程序保存在 `/usr/local/libexec/ng-upstream/docker` 和 `/usr/local/libexec/ng-upstream/docker-compose`。独立验收安装流程见 [trial.sh](qa-assets/container/trial.sh)。已有空间升级要保留原版程序，不能把适配入口自身再次复制到上游目录。
 
-Docker 29.9.3 和 Compose 沿用上游构建器选择。NG 的 VFS 快照支持 BuildKit 只读上下文及执行器可写 rootfs。更新时须同步 NG hook 和 ng-oci。SpaceEngine 只给 dockerd 设置私有运行时搜索目录，系统 runc 保持原样。仅在可信工作负载使用。
-
-需要联网时明确选择 host。Compose 在对应服务的 build 下设置 network: host，仅影响构建。NG 对构建提供 IPv4 出站和客体 DNS。它没有提供完整宿主网络命名空间。离线步骤使用 RUN --network=none。默认 Docker 网桥未启用，未指定网络的 RUN 仍可能报 network bridge not found。当前构建步骤沿用 NG OCI 可运行程序范围，工作目录须为 /。
+同步更新 NG hook、ng-oci、ng-network、ng-compose 和独立包。ng-compose 的两个安装位置都要更新。适用范围是本机受管 Docker 29.9.3、VFS、默认 Docker 构建器与可信项目。ASL 页面无需转换 Dockerfile。
 
 ```sh
-docker build --network=host -t local-web:dev .
-docker compose build --no-cache
+docker build -t local-web:dev .
+docker compose build
 docker compose up -d --no-build
 ```
 
-验收前执行 `GOOS=linux GOARCH=arm64 CGO_ENABLED=0 go build -o ng-bk-probe qa-assets/container/snapshot.go`，在独立空间安装到 /usr/local/bin/ng-bk-probe。脚本核对只读挂载、SIGURG 中断激活、两次构建阶段 javac 和 DNS/TCP。构建时连接 example.com 的 443 端口，不发送业务数据。
+本机适配入口在构建未指定网络时使用 BuildKit 的 host 传输选项，交给私有 OCI 工作进程申请 NG 默认桥接网络租约。每个联网步骤有自己的名称、地址、路由视图和 DNS。内核 bridge 和 iptables 仍禁用。显式离线构建可用 docker build --network=none，Compose 使用 build.network: none。不要据此假定 Dockerfile 中逐条网络指令与命令行覆盖组合均已验证。远端、独立 buildx 和其他构建器不在本机验收范围。
+
+WORKDIR 在镜像根内解析。RUN --mount 已测试 VFS 目录 bind 只读、cache 跨构建读写。未覆盖的挂载和运行条件集中见[当前能力边界](../../ASL-Runtime-NG/docs/玄戒Docker兼容验收.md)。
+
+验收前执行 `GOOS=linux GOARCH=arm64 CGO_ENABLED=0 go build -o ng-bk-probe qa-assets/container/snapshot.go`，在独立空间安装到 /usr/local/bin/ng-bk-probe。脚本核对只读挂载、SIGURG 中断激活、构建期 javac、工作目录、只读错误、缓存读回、DNS/TCP 和跨容器 IPv6 数据库查询。构建时连接 example.com 的 443 端口，不发送业务数据。
 
 独立包用例 `image` 使用本地 `localhost/asl-ng-jdbc:1` 和 `postgres:16-bookworm`。见 [Java 源码、Dockerfile 和构建脚本](qa-assets/container/net-image.sh) 及 [基础 Compose 配置](qa-assets/container/native-pg.yaml)。需空闲的宿主回环端口 18763 和 18764。每轮生成独立项目和标签，清理仅针对本轮资源。按进程保存 image-ubuntu.log、image-debian.log、image-fedora.log，执行 `python verify.py 日志目录 image`。
 
@@ -173,7 +175,7 @@ go build -trimpath -buildvcs=false -o ng-compose ASL-Runtime-NG/runtime/compose/
 
 将 ng-network 和 ng-oci 放入测试空间的 `/usr/local/bin`，使用同一提交的 NG 监督器。SpaceEngine 在两个文件都可执行时启动本地网络适配服务。Docker 客户端仍连接 `/run/docker.sock`，守护进程使用 `/run/asl-docker/daemon.sock`。仅限可信空间使用，避免向其他设备开放 Docker API。
 
-将 ng-compose 作为 `/usr/local/lib/docker/cli-plugins/docker-compose`，原版 Compose 位于 `/usr/local/libexec/ng-upstream/docker-compose`。检测到本机网络适配服务的守护进程套接字时，直接转交原版 Compose 处理原始 YAML。NG 从容器创建请求读取各网络的别名和 Compose 服务名。缺少该套接字时保留旧版本兼容逻辑。
+将 ng-compose 作为 `/usr/local/lib/docker/cli-plugins/docker-compose`，原版 Compose 位于 `/usr/local/libexec/ng-upstream/docker-compose`。检测到本机网络适配服务时，容器操作交给原版 Compose 处理原始 YAML。独立 build 子命令按文首规则为缺少 network 的构建补入默认传输。NG 从容器创建请求读取各网络的别名和 Compose 服务名。缺少该套接字时保留旧版本兼容逻辑。
 
 用例 `native-pg` 需要 Java JDBC 测试镜像、postgres:16-bookworm、ubuntu:24.04 及 ng-accept.so。Ubuntu 容器用于分别在两个网络检查别名。验收会强制结束本次创建的 PostgreSQL 服务，再单独重建数据库和整组重建。只对独立测试包内随机生成的项目运行。
 

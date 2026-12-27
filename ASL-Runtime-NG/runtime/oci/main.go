@@ -563,18 +563,65 @@ const buildDir = "/var/lib/asl-docker/engine/buildkit/executor/"
 func (o options) buildStep() bool {
 	return len(o.id) > 0 && strings.Trim(o.id, "abcdefghijklmnopqrstuvwxyz0123456789") == "" && o.cmd == "run" && o.bundle == buildDir+o.id
 }
+
+// A build's lease belongs to the supervisor, never to the executable layer.
+func (o options) superviseStep() error {
+	j, err := o.inspect()
+	if err != nil {
+		return err
+	}
+	if !j.Managed {
+		return o.runStep()
+	}
+	key := fmt.Sprintf("%x", sha256.Sum256([]byte("view-"+j.ID)))
+	dir := filepath.Join("/var/lib/asl-docker/engine/ng-live", key)
+	if err = os.MkdirAll(dir, 0700); err != nil {
+		return err
+	}
+	c, err := net.DialTimeout("unix", "/run/asl-docker/net-control.sock", 3*time.Second)
+	if err != nil {
+		return err
+	}
+	defer c.Close()
+	c.SetDeadline(time.Now().Add(5 * time.Second))
+	rec := map[string]any{"ID": j.ID, "Name": j.BridgeName, "Backend": j.BridgeIP, "Ports": j.Ports, "Build": true, "Groups": map[string][]string{"": nil}}
+	if err = json.NewEncoder(c).Encode(rec); err != nil {
+		return err
+	}
+	var response string
+	if err = json.NewDecoder(c).Decode(&response); err != nil {
+		return err
+	}
+	if response != "" {
+		return errors.New(response)
+	}
+	runtime.LockOSThread()
+	const exe = "/usr/local/bin/ng-oci"
+	child, err := os.StartProcess(exe, []string{exe, "__step", o.id}, &os.ProcAttr{Files: []*os.File{os.Stdin, os.Stdout, os.Stderr}, Sys: &syscall.SysProcAttr{Pdeathsig: syscall.SIGKILL}})
+	if err != nil {
+		return err
+	}
+	status, err := child.Wait()
+	if err != nil {
+		return err
+	}
+	if !status.Success() {
+		return fmt.Errorf("build step: %s", status)
+	}
+	return nil
+}
 func (o options) runStep() error {
 	j, err := o.inspect()
 	if err != nil {
 		return err
 	}
-	if err = os.Chdir(j.Root); err != nil {
+	if err = os.Chdir(filepath.Join(j.Root, j.Process.Cwd)); err != nil {
 		return err
 	}
 	if err = j.bindGuest(); err != nil {
 		return err
 	}
-	if err = profile(0, j.Writable, j.Network, false, false); err != nil {
+	if err = profile(0, j.Writable, j.Network, false, j.Managed); err != nil {
 		return err
 	}
 	return syscall.Exec(j.Entry, j.Process.Args, j.Process.Env)
@@ -613,8 +660,8 @@ func (o options) inspect() (*job, error) {
 	if p.Terminal != (o.console != "") {
 		return nil, errors.New("terminal and console socket must be specified together")
 	}
-	if len(p.Args) == 0 || p.Cwd != "/" || !p.NoNewPrivileges || len(s.Hooks) > 0 {
-		return nil, errors.New("expected no-new-privileges job at / without hooks")
+	if len(p.Args) == 0 || !filepath.IsAbs(p.Cwd) || !p.NoNewPrivileges || len(s.Hooks) > 0 {
+		return nil, errors.New("expected no-new-privileges job with absolute cwd without hooks")
 	}
 	// Docker defaults describe guest credentials only. Never install host capabilities.
 	for _, caps := range p.Capabilities {
@@ -641,6 +688,14 @@ func (o options) inspect() (*job, error) {
 		if ns.Path != "" && ns.Type != "network" {
 			return nil, errors.New("joining an existing namespace is unsupported")
 		}
+	}
+	cwd, e := imagePath(root, p.Cwd)
+	if e != nil {
+		return nil, fmt.Errorf("workdir: %w", e)
+	}
+	p.Cwd = cwd
+	if !filepath.IsAbs(p.Args[0]) && strings.Contains(p.Args[0], "/") {
+		p.Args[0] = filepath.Join(cwd, p.Args[0])
 	}
 	resolvedArgs, resolveErr := imageCommand(root, p.Env, p.Args)
 	if resolveErr != nil {
@@ -733,6 +788,20 @@ func (o options) inspect() (*job, error) {
 	live := map[string][]string{}
 	var bridgeIP uint32
 	ports := map[uint16]uint16{}
+	jobID := o.id
+	if o.buildStep() && hostNetwork {
+		hash := sha256.Sum256([]byte("build-" + o.id))
+		jobID = fmt.Sprintf("%x", hash)
+		bridgeName = "build-" + jobID[:16]
+		bridgeIP = 0x7f000000 | uint32(hash[0])<<16 | uint32(hash[1])<<8 | uint32(hash[2])
+		if bridgeIP <= 0x7f00000b {
+			return nil, errors.New("reserved build backend")
+		}
+		managed = true
+		key := fmt.Sprintf("%x", sha256.Sum256([]byte("view-"+jobID)))
+		live[key] = nil
+		s.Annotations = map[string]string{"dev.asl.ng.routes": "N " + key + ";E"}
+	}
 	if !hostNetwork && !o.buildStep() && filepath.Base(o.id) == o.id {
 		var host struct {
 			NetworkMode     string
@@ -924,13 +993,31 @@ func (o options) inspect() (*job, error) {
 		if m.Destination == "/etc/hosts" || m.Destination == "/etc/hostname" || m.Destination == "/etc/resolv.conf" {
 			continue
 		}
+		if o.buildStep() && m.Type == "bind" && filepath.Dir(m.Source) == filepath.Join(engine, "vfs/dir") {
+			if !filepath.IsAbs(m.Destination) || m.Destination == "/" || filepath.Clean(m.Destination) != m.Destination || strings.ContainsAny(m.Source+m.Destination, " \t\n\r") {
+				return nil, errors.New("invalid build mount")
+			}
+			mode := "K"
+			for _, opt := range m.Options {
+				switch opt {
+				case "ro", "rro":
+					mode = "R"
+				case "bind", "rbind", "rw":
+				default:
+					return nil, fmt.Errorf("unsupported build mount option %s", opt)
+				}
+			}
+			plan.WriteString(mode + " " + m.Destination + " " + m.Source + "\n")
+			volumes++
+			continue
+		}
 		home := strings.HasPrefix(m.Source, "/home/") && strings.Count(m.Source, "/") >= 3 && !strings.Contains(m.Source, "/.")
 		named := filepath.Dir(filepath.Dir(m.Source)) == filepath.Join(engine, "volumes") && filepath.Base(m.Source) == "_data"
 		if m.Type != "bind" || filepath.Clean(m.Source) != m.Source ||
 			(!home && !named) || !filepath.IsAbs(m.Destination) ||
 			filepath.Clean(m.Destination) != m.Destination || m.Destination == "/" ||
 			strings.ContainsAny(m.Source+m.Destination, " \t\r\n\x00") || len(m.Destination) >= 128 || volumes >= 16 {
-			return nil, errors.New("expected local named volumes or guest home subdirectories at distinct absolute paths")
+			return nil, fmt.Errorf("unsupported volume %s %s at %s %v", m.Type, m.Source, m.Destination, m.Options)
 		}
 		for _, flag := range m.Options {
 			if flag == "ro" || flag == "rro" {
@@ -947,7 +1034,7 @@ func (o options) inspect() (*job, error) {
 	if len(manifest) >= 16384 {
 		return nil, errors.New("NG job manifest too large")
 	}
-	return &job{Managed: managed, Groups: memberships, Requested: requested, Live: live, Publish: pubs, BridgeIP: bridgeIP, BridgeName: bridgeName, Ports: ports, Network: network, Plan: manifest, Writable: !s.Root.Readonly || volumes != 0, Port: uint16(port), Dir: o.path(), Bundle: o.bundle, ID: o.id, Root: root, Entry: name, Process: p}, nil
+	return &job{Managed: managed, Groups: memberships, Requested: requested, Live: live, Publish: pubs, BridgeIP: bridgeIP, BridgeName: bridgeName, Ports: ports, Network: network, Plan: manifest, Writable: !s.Root.Readonly || volumes != 0, Port: uint16(port), Dir: o.path(), Bundle: o.bundle, ID: jobID, Root: root, Entry: name, Process: p}, nil
 }
 
 func born(pid int) string {
@@ -1443,7 +1530,7 @@ func initJob(dir string) error {
 	if j.Port != 0 {
 		return j.inetd()
 	}
-	if e = os.Chdir(j.Root); e != nil {
+	if e = os.Chdir(filepath.Join(j.Root, j.Process.Cwd)); e != nil {
 		return e
 	}
 	if e = j.bindGuest(); e != nil {
@@ -1536,6 +1623,17 @@ func (o options) run() error {
 	return errors.New("unsupported action: " + o.cmd)
 }
 func main() {
+	if len(os.Args) == 3 && os.Args[1] == "__step" {
+		o := options{cmd: "run", id: os.Args[2], bundle: buildDir + os.Args[2]}
+		if !o.buildStep() {
+			os.Exit(126)
+		}
+		if err := o.runStep(); err != nil {
+			fmt.Fprintln(os.Stderr, "NG build job:", err)
+			os.Exit(126)
+		}
+		return
+	}
 	if len(os.Args) == 3 && os.Args[1] == "__publish" {
 		if publishJob(os.Args[2]) != nil {
 			os.Exit(126)
@@ -1559,7 +1657,7 @@ func main() {
 	o := parse(os.Args[1:])
 	if filepath.Base(os.Args[0]) == "runc" {
 		if o.buildStep() {
-			if err := o.runStep(); err != nil {
+			if err := o.superviseStep(); err != nil {
 				fmt.Fprintln(os.Stderr, "NG build:", err)
 				os.Exit(1)
 			}

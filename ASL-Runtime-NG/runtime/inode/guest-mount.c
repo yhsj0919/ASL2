@@ -12,7 +12,7 @@ struct ng_bridge {
     struct ng_listener *listeners;
     unsigned server_mode,declared,binds_cap,binds6_cap,peers_cap,peers6_cap;
     unsigned refs, nvol, nbind, npeers;
-    int writable_image, live_dir[8];
+    int writable_image, build_step, live_dir[8];
     unsigned network_count, dns_port, nsubnets,n6;
     unsigned nbind6, nprefix6;
     struct {unsigned char ip[16];unsigned bits;} prefixes6[64];
@@ -23,11 +23,16 @@ struct ng_bridge {
     pid_t leader;
     unsigned shm_seq;
     struct { int key, id, fd; size_t size; } shm[16];
-    struct { int fd; char target[128]; } volumes[16];
+    struct { int fd,readonly; char target[128]; } volumes[16];
     struct { unsigned ip; unsigned short guest,host; } *binds;
     struct { unsigned ip,dest; unsigned short guest,host; } *peers;
     char hosts[4096];
 };
+static int ng_readonly_volume(struct ng_bridge *b,int fd){
+    if(b && fd>=0)for(unsigned i=0;i<b->nvol;i++)
+        if(b->volumes[i].fd==fd)return b->volumes[i].readonly;
+    return 0;
+}
 static int ng_bridge_volume(struct ng_bridge *b,char *path) {
     if(!b) return -1;
     for(unsigned i=0;i<b->nvol;i++) {
@@ -302,6 +307,20 @@ static int ng_mount_location(int fd,char out[PATH_MAX]) {
 }
 /* Relative lookups must stay on the volume that contains cwd/dirfd.
  * ng_mount_parent revalidates the live descriptor before the operation. */
+static int ng_volume_fd_readonly(struct ng_bridge *b,pid_t pid,int fd){
+    if(!b)return 0;
+    char ref[64],host[PATH_MAX],base[PATH_MAX];
+    snprintf(ref,sizeof(ref),"/proc/%d/fd/%d",pid,fd);
+    for(unsigned i=0;i<b->nvol;i++){
+        if(!b->volumes[i].readonly)continue;
+        long n=ng_host_call(SYS_readlinkat,AT_FDCWD,ref,host,sizeof(host)-1,0);
+        if(n<=0 || ng_mount_location(b->volumes[i].fd,base))return 1;
+        host[n]=0;
+        size_t len=strlen(base);
+        if(!strncmp(host,base,len)&&(!host[len]||host[len]=='/'))return 1;
+    }
+    return 0;
+}
 static int ng_volume_at(struct ng_bridge *b,pid_t tid,int dir,char *path) {
     if(!b || !b->nvol || !*path) return -1;
     if(*path=='/') return ng_bridge_volume(b,path);

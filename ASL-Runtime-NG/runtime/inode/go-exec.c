@@ -367,6 +367,8 @@ static int ng_job_plan(struct ng_guest_mount *view,int fs,const char *root,char 
     if(!b) return -1;
     view->bridge=b;
     b->refs=1;
+    for(struct ng_snapshot *v=ng_snapshots;v;v=v->next)
+        if(v->writable && !strcmp(v->source,root))b->build_step=1;
     int legacy=strncmp(plan,"NG2\n",4)!=0;
     char *save=NULL;
     for(char *line=strtok_r(plan+(legacy?0:4),"\n",&save);line;line=strtok_r(NULL,"\n",&save)) {
@@ -397,7 +399,7 @@ static int ng_job_plan(struct ng_guest_mount *view,int fs,const char *root,char 
         } else {
             char *target="/data",*volume=line;
             if(!legacy) {
-                if(strncmp(line,"V /",3)) return -1;
+                if(strncmp(line,"V /",3) && strncmp(line,"K /",3) && strncmp(line,"R /",3)) return -1;
                 target=line+2;volume=strchr(target,' ');
                 if(!volume) return -1;
                 *volume++=0;
@@ -410,7 +412,15 @@ static int ng_job_plan(struct ng_guest_mount *view,int fs,const char *root,char 
                 size_t m=strlen(old),k=m<n?m:n;
                 if(!strncmp(old,target,k) && (m==n || old[k]=='/' || target[k]=='/')) return -1;
             }
-            if(!strncmp(volume,"/home/",6)) {
+            if(!legacy && (*line=='K'||*line=='R')){
+                struct ng_snapshot *active=ng_snapshots;
+                while(active && (!active->writable || strcmp(active->source,root)))active=active->next;
+                const char *prefix="/var/lib/asl-docker/engine/vfs/dir/";
+                if(!active || strncmp(volume,prefix,strlen(prefix)))return -1;
+                const char *id=volume+strlen(prefix);
+                if(!*id || id[strspn(id,"abcdefghijklmnopqrstuvwxyz0123456789")])return -1;
+                b->volumes[b->nvol].readonly=*line=='R';
+            }else if(!strncmp(volume,"/home/",6)) {
                 const char *sub=strchr(volume+6,'/');
                 if(!sub || !sub[1] || strstr(volume,"/.") || strstr(volume,"//")) return -1;
             } else {
@@ -957,7 +967,7 @@ static int ng_go_events(pid_t root,int *status,int *done,int draining) {
                                 regs.regs[4]=addr;changed=1;break;
                             }
                         }
-                        if(managed || h){regs.regs[4]=0;current->path_errno=EACCES;changed=1;break;}
+                        if(managed || h || (b->build_step && (!ip || ip>>24==127))){regs.regs[4]=0;current->path_errno=EACCES;changed=1;break;}
                     }
                 }
                 /* fall through */
@@ -1012,7 +1022,8 @@ static int ng_go_events(pid_t root,int *status,int *done,int draining) {
                                     to=b->peers[i].dest;h=b->peers[i].host;break;
                                 }
                             }
-                            if(!managed && !h && current->outbound && (ip>>24!=127 || ip==INADDR_LOOPBACK)) break;
+                            if(!managed && !h && current->outbound && (ip>>24!=127 || ip==INADDR_LOOPBACK) &&
+                               (!b || !b->build_step || (ip && ip>>24!=127))) break;
                         } else if(!ip || ip==INADDR_LOOPBACK) {
                             if(!ip)ng_port_request(b,port,0);
                             if(port==current->loopback_port) h=current->published_port;

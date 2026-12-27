@@ -161,10 +161,74 @@ func run(args []string, input *bytes.Reader, capture bool) ([]byte, error) {
 	return nil, cmd.Run()
 }
 
+// Only the local supervised OCI worker supplies an isolated egress path.
+// Docker's transport selection must never be applied to other contexts.
+func localWorker() bool {
+	for _, key := range []string{"DOCKER_CONTEXT", "BUILDX_BUILDER", "DOCKER_TLS_VERIFY", "BUILDKIT_HOST"} {
+		if os.Getenv(key) != "" {
+			return false
+		}
+	}
+	switch os.Getenv("DOCKER_HOST") {
+	case "", "unix:///run/docker.sock", "unix:///var/run/docker.sock":
+	default:
+		return false
+	}
+	if os.Getenv("DOCKER_HOST") == "" {
+		d := os.Getenv("DOCKER_CONFIG")
+		if d == "" {
+			d = filepath.Join(os.Getenv("HOME"), ".docker")
+		}
+		data, e := os.ReadFile(filepath.Join(d, "config.json"))
+		var c struct{ CurrentContext string }
+		if e == nil {
+			if json.Unmarshal(data, &c) != nil || (c.CurrentContext != "" && c.CurrentContext != "default") {
+				return false
+			}
+		} else if !os.IsNotExist(e) {
+			return false
+		}
+	}
+	for _, p := range []string{"/run/asl-docker/net-control.sock", "/run/asl-docker/daemon.sock", "/run/docker.sock"} {
+		if st, e := os.Stat(p); e != nil || st.Mode()&os.ModeSocket == 0 {
+			return false
+		}
+	}
+	st, e := os.Stat("/run/asl-docker/build-bin/runc")
+	return e == nil && st.Mode().IsRegular()
+}
+func buildArgs(args []string) []string {
+	if len(args) < 2 || args[0] != "build" {
+		return args
+	}
+	for _, a := range args {
+		if a == "--host" || a == "--context" || strings.HasPrefix(a, "--host=") || strings.HasPrefix(a, "--context=") || strings.HasPrefix(a, "-H") || a == "--config" || strings.HasPrefix(a, "--config=") || a == "--network" || strings.HasPrefix(a, "--network=") || a == "--builder" || strings.HasPrefix(a, "--builder=") {
+			return args
+		}
+	}
+	return append([]string{"build", "--network=host"}, args[1:]...)
+}
+func composeDefault(spec obj) bool {
+	changed := false
+	for _, s := range object(spec["services"]) {
+		b := object(object(s)["build"])
+		if b != nil && b["network"] == nil {
+			b["network"] = "host"
+			changed = true
+		}
+	}
+	return changed
+}
 func dispatch(args []string) error {
 	pass := func() error { _, err := run(args, nil, false); return err }
+	for _, v := range args {
+		if v == "--builder" || strings.HasPrefix(v, "--builder=") || v == "--config" || strings.HasPrefix(v, "--config=") {
+			return pass()
+		}
+	}
 	// The NG network adapter consumes the upstream Compose endpoint configuration.
-	if info, err := os.Stat("/run/asl-docker/daemon.sock"); err == nil && info.Mode()&os.ModeSocket != 0 {
+	_, localErr := os.Stat("/run/asl-docker/daemon.sock")
+	if localErr == nil && !localWorker() {
 		return pass()
 	}
 	if os.Getenv("DOCKER_CONTEXT") != "" || os.Getenv("COMPOSE_FILE") == "-" {
@@ -199,7 +263,13 @@ func dispatch(args []string) error {
 			return pass()
 		case "--compatibility":
 			continue
-		case "up", "create", "down", "start", "stop", "restart", "ps", "logs", "rm", "kill", "pause", "unpause", "images", "top":
+		case "build", "up", "create", "down", "start", "stop", "restart", "ps", "logs", "rm", "kill", "pause", "unpause", "images", "top":
+			if localErr == nil && v != "build" {
+				return pass()
+			}
+			if localErr != nil && v == "build" {
+				return pass()
+			}
 			cfg, err := run(append(append([]string{}, args[:i]...), "config", "--format", "json"), nil, true)
 			if err != nil {
 				return err
@@ -210,7 +280,11 @@ func dispatch(args []string) error {
 			if err = dec.Decode(&spec); err != nil {
 				return err
 			}
-			if err = translate(spec); err != nil {
+			if localErr == nil {
+				if !composeDefault(spec) {
+					return pass()
+				}
+			} else if err = translate(spec); err != nil {
 				return err
 			}
 			data, err := json.Marshal(spec)
@@ -232,6 +306,9 @@ func dispatch(args []string) error {
 
 func main() {
 	if filepath.Base(os.Args[0]) == "docker" {
+		if len(os.Args) > 1 && os.Args[1] == "build" && localWorker() {
+			os.Args = append([]string{os.Args[0]}, buildArgs(os.Args[1:])...)
+		}
 		if err := syscall.Exec("/usr/local/libexec/ng-upstream/docker", os.Args, os.Environ()); err != nil {
 			fmt.Fprintln(os.Stderr, err)
 			os.Exit(1)

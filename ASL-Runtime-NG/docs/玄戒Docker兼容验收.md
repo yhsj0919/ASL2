@@ -1,4 +1,20 @@
 # 玄戒本机 Docker 兼容验收
+## 当前能力边界与验收口径（2026-12-27）
+
+本表汇总本机已检查的路径。下方保留历次实测，冲突项以此表为准。未执行的组合不能从单个成功案例推定通过。
+
+| 范围 | 已实现与实测 | 边界与待测 |
+|---|---|---|
+| 构建入口 | 本地 Docker 29.9.3、VFS、原版 BuildKit，docker build 和 docker compose build 无需手写网络参数，不使用经典构建器 | 依赖 NG 的 CLI/Compose 入口、监督器、私有 OCI 工作者与网络服务。原版 CLI 直连、buildx 独立构建器、远端、Compose stdin、up --build 和自定义上下文不在本轮保证内 |
+| 默认构建网络 | NG 适配入口在本地默认构建时为 BuildKit 选择 host 传输，私有 OCI 父进程为联网的 RUN 注册 NG 默认网桥成员和独立 DNS、路由视图，生命周期跟随子进程。构建内解析 example.com 并连接 TCP 443 | Android 未创建内核网桥。Compose 的网络默认值在内存中的配置副本补入。显式参数和自定义构建器不应被重写。逐条 RUN 网络选择和外部参数的优先级组合尚未全测，隔离要求严格时不使用本地适配 |
+| 运行目录 | WORKDIR /sample/work，COPY 相对目标，Java 从工作目录读文件。普通容器继承该工作目录，镜像内查找链接 | 仍需绝对 OCI cwd。相对 PATH 目录、深层链接、跨挂载 cwd、复杂 shell 脚本未逐项覆盖 |
+| 构建挂载 | 同一 RUN 同时绑定上下文目录并挂载 cache。javac 读取绑定源，Java 对只读挂载新建文件得到 EROFS。CLI 写缓存、Compose 校验内容完全相同 | 限本地 VFS 目录。每作业最多 16 个卷，目标短于 128 字节，不可重叠，点开头、空白及特殊路径受限。文件级 bind、子目录选择、tmpfs、secret、ssh、缓存共享策略、并发写、元数据与断电恢复未完整覆盖。不要传入敏感凭据 |
+| 网络与数据库 | IPv4-only 网桥为本容器提供 IPv6 回环及通配监听，不向其他成员发布 IPv6 地址。双栈桥另测独立 psql 以数据库 IPv6 地址执行 SQL，family(inet_server_addr())=6 且计数为 2。Java 按 db 服务名连续写入两次 | 非真实网卡。每容器至多 8 张网桥，IPAM 每网最多 8 个池，路由表、FD 和宿主可用端口受限。公网 IPv6 入站、复杂 DNS 记录、真实内核路由和防火墙未验证 |
+| 镜像与执行 | 本轮使用预置 ARM64 Java 21、JDBC 和 PostgreSQL 16，核对实际启动镜像 ID。NG 支持受管的 ARM64 可执行程序，动态加载器按 glibc 处理 | 其他架构、musl、完整 registry 认证和远端拉取、多平台导出、其他存储后端、任意 OCI hooks 与特权作业不在本轮结论内 |
+| 安全和资源 | 免 Root，工作进程使用 NG 身份、路径视图、受管 FD 及 seccomp。SIGURG 激活回滚探针随每次验收执行 | 共享 Android 应用 UID 和内核，不提供完整内核 namespace、cgroup 配额、冻结、全局 CPU/PSI 统计或通用 rootless 隔离。仅运行可信负载。异常断电和所有竞态没有穷尽 |
+
+复验见 [Docker 组件说明](../../ASL-Components/docker/README.md) 和 [独立包脚本](../../ASL-Components/docker/qa-assets/container/net-image.sh)。每次变更按此表关联验证，新增边界同步写回这里。
+
 ## 2026-12-27 BuildKit 执行器与激活回滚
 
 - Ubuntu 26.04 先测 RUN --network=none。绑定 VFS 可写层后，原版 runc 在 cgroup.freeze 被拒。BuildKit 独立查找 runc，不使用普通容器的默认运行时设置。现在只给 dockerd 增加私有运行时目录，NG OCI 识别本地 executor/<步骤 ID>/rootfs，核对 O_PATH 引用指向的 VFS 层，执行同一套身份绑定、权限限制、系统调用过滤及 exec。系统 runc 和 Docker 二进制保持原样。无宿主构建 cgroup，相关统计按缺失处理。
@@ -367,7 +383,7 @@ ASL 的导入入口先调用 Compose config，NG 从标准化配置生成项目�
 4. JVM 从缺少 libjli.so、尝试二次启动，到进入初始化后要求 getcpu。调整镜像库目录，NG 接通查询。SVE 最初产生长度不可用警告，原因是作业过滤器未放行 PR_SVE_GET_VL。按操作码允许查询当前线程，保留其他 prctl 限制。用 -XX:+PrintFlagsFinal 实测上表结果。未强制写入 JVM 参数，也未测 SVE 运算吞吐。
 5. VFS 复制时曾偶发 .dockerenv 或编码库文件已存在。对托管的 Go 服务采用协作调度进行对照，最终三发行版同批验收未复现。该现象与异步抢占是否有直接因果关系仍需压力测试确认。
 
-## 能力边界
+## 早期能力边界（以文首矩阵为准）
 
 | 能力 | 真机证据及后续 |
 | --- | --- |

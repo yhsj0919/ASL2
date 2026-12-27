@@ -54,3 +54,19 @@ func TestReject(t *testing.T) {
 		}
 	}
 }
+
+func TestBuildTransport(t *testing.T) {
+	for _, cmd := range []string{"build --network none .", "build --network=host .", "build --builder custom .", "run test"} {
+		if got := strings.Join(buildArgs(strings.Fields(cmd)), " "); got != cmd {
+			t.Errorf("changed explicit option: %s", got)
+		}
+	}
+	if got := strings.Join(buildArgs([]string{"build", "."}), " "); got != "build --network=host ." {
+		t.Fatal(got)
+	}
+	isolated, normal := obj{"network": "none"}, obj{"context": "."}
+	spec := obj{"services": obj{"offline": obj{"build": isolated}, "web": obj{"build": normal}}}
+	if !composeDefault(spec) || isolated["network"] != "none" || normal["network"] != "host" || composeDefault(spec) {
+		t.Fatal(spec)
+	}
+}

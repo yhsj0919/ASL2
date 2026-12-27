@@ -118,15 +118,17 @@ def verify_image(folder, distro):
     pos = 0
     require("Running in " not in text and "legacy builder" not in text, distro + " unexpected classic builder")
     for marker in ("IMAGE PASS snapshot EROFS unmount", "IMAGE PASS activation SIGURG",
-                   "COPY --chmod=0644 BuildWeb.java", "jdk.compiler/com.sun.tools.javac.Main", "BUILD-DNS-TCP-OK",
+                   "WORKDIR /sample/work", "COPY --chmod=0644 BuildWeb.java", "RUN --mount=type=bind",
+                   "--mount=type=cache", "jdk.compiler/com.sun.tools.javac.Main", "WORKDIR-EROFS-CACHE-cli", "BUILD-DNS-TCP-OK",
                    "naming to localhost/build-", "CLI-CLASS-cli", "COPY --chmod=0644 BuildWeb.java",
-                   "jdk.compiler/com.sun.tools.javac.Main", "BUILD-DNS-TCP-OK", "naming to localhost/build-",
+                   "jdk.compiler/com.sun.tools.javac.Main", "WORKDIR-EROFS-CACHE-compose", "BUILD-DNS-TCP-OK", "naming to localhost/build-",
                    "IMAGE BUILT sha256:", "IMAGE compose-postgres-1", "IMAGE compose-postgres-2",
-                   "IMAGE PASS java-build"):
+                   "IMAGE PG6-OK-2", "IMAGE PASS java-build"):
         index = text.find(marker, pos)
         require(index >= 0, distro + " missing " + marker)
         pos = index + len(marker)
-    print(distro, "BuildKit snapshot, SIGURG, RUN javac, DNS/TCP, CLI, Compose, HTTP and PostgreSQL OK")
+    require("could not bind IPv6" not in text, distro + " IPv6 bind failed")
+    print(distro, "BuildKit, SIGURG, WORKDIR, bind/cache, javac, DNS/TCP, Compose, HTTP and PostgreSQL IPv6 OK")
 
 
 def verify_ports(folder, distro):

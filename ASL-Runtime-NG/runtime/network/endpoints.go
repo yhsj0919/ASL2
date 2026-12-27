@@ -49,6 +49,7 @@ type attachment struct {
 	Aliases                   []string
 }
 type member struct {
+	Build     bool
 	ID, Name  string
 	Backend   uint32
 	Ports     map[uint16]uint16
@@ -231,6 +232,32 @@ func refresh() error {
 						fmt.Fprintf(&buf, "6 %s %d %d %s\n", a.IP6, guest, port, peer.Name)
 					}
 				}
+			}
+		}
+		// An IPv4-only bridge still has an IPv6 loopback interface. Keep
+		// wildcard listeners private to this member without advertising AAAA.
+		has6 := false
+		for _, link := range m.links {
+			if link.IP6 != "" {
+				has6 = true
+				break
+			}
+		}
+		if !has6 {
+			for guest := range m.Ports {
+				any, e := m.backend6("::", guest)
+				if e != nil {
+					return e
+				}
+				local, e := m.backend6("::1", guest)
+				if e != nil {
+					return e
+				}
+				self, e := routePort(flowKey{m.ID, m.ID, "::1", guest, true}, "", active, local, any)
+				if e != nil {
+					return e
+				}
+				fmt.Fprintf(&buf, "L ::1 %d %d %d %d %d\n", guest, local, any, local, self)
 			}
 		}
 		if buf.Len() > 8<<20 {
@@ -501,7 +528,16 @@ func handleLease(c net.Conn) {
 		json.NewEncoder(c).Encode(err.Error())
 		return
 	}
-	defer func() { mu.Lock(); defer mu.Unlock(); delete(members, m.ID); os.Remove(m.view()); refresh() }()
+	defer func() {
+		mu.Lock()
+		defer mu.Unlock()
+		delete(members, m.ID)
+		os.Remove(m.view())
+		if m.Build {
+			os.Remove(filepath.Dir(m.view()))
+		}
+		refresh()
+	}()
 	defer m.watchBinds()()
 	go m.serveDNS()
 	if json.NewEncoder(c).Encode("") == nil {
