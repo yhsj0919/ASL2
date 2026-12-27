@@ -95,6 +95,9 @@ object SpaceEngine {
         run=/run/asl-docker
         data=/var/lib/asl-docker
         for path in /run /var/lib "${'$'}run" "${'$'}data"; do [ ! -L "${'$'}path" ] || exit 1; done
+        if [ -f /run/asl-docker/network-owner.json ] && [ -x /usr/local/bin/ng-network ]; then
+            /usr/local/bin/ng-network --recover
+        fi
         for file in /run/docker.sock /var/run/docker.sock; do
             if [ -e "${'$'}file" ] || [ -L "${'$'}file" ]; then echo ASL-ENGINE-CONFLICT; exit 1; fi
         done

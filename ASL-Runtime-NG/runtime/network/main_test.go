@@ -3,8 +3,11 @@ package main
 import (
 	"encoding/json"
 	"io"
+	"net"
 	"net/http"
 	"net/http/httptest"
+	"os"
+	"path/filepath"
 	"strings"
 	"testing"
 )
@@ -183,5 +186,38 @@ func TestDualPools(t *testing.T) {
 	delete(groups, "dual")
 	if _, e = normalizePools(cfg, true); e == nil {
 		t.Fatal("overlapping pools")
+	}
+}
+
+func TestSocketIdentity(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "socket")
+	if e := os.WriteFile(path, nil, 0600); e != nil {
+		t.Fatal(e)
+	}
+	if _, e := socketID(path); e == nil {
+		t.Fatal("accepted regular file")
+	}
+	if e := os.Remove(path); e != nil {
+		t.Fatal(e)
+	}
+	l, e := net.ListenUnix("unix", &net.UnixAddr{Name: path, Net: "unix"})
+	if e != nil {
+		t.Fatal(e)
+	}
+	l.SetUnlinkOnClose(false)
+	id, e := socketID(path)
+	l.Close()
+	if e != nil {
+		t.Fatal(e)
+	}
+	if after, e := socketID(path); e != nil || id != after {
+		t.Fatal("socket identity changed on close")
+	}
+	alias := path + ".alias"
+	if e := os.Symlink(path, alias); e != nil {
+		t.Fatal(e)
+	}
+	if _, e := socketID(alias); e == nil {
+		t.Fatal("accepted symlink")
 	}
 }

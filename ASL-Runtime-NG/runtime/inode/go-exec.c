@@ -95,7 +95,7 @@ static void ng_go_peer(pid_t tid,struct ng_name_call *call,long result) {
 // Refresh on lookup and connect so a running client observes replacements.
 static void ng_live_peers(struct ng_bridge *b) {
     if(!b || !b->network_count) return;
-    b->n6=b->dns_port=b->nsubnets=b->npeers=0;
+    b->nbind6=b->nprefix6=b->n6=b->dns_port=b->nsubnets=b->npeers=0;
     b->hosts[0]=0;
     size_t len=0;
     for(unsigned group=0; group<b->network_count; group++) {
@@ -115,6 +115,23 @@ static void ng_live_peers(struct ng_bridge *b) {
             buf[n]=0;
             for(char *line=strtok_r(buf,"\n",&save);line && b->npeers<64;line=strtok_r(NULL,"\n",&save)) {
                 unsigned ip,g,h,dest;
+                char addr6[48];
+                unsigned any,local,self;
+                if(sscanf(line,"L %47s %u %u %u %u %u",addr6,&g,&h,&any,&local,&self)==6 &&
+                   any>=1024 && any<=65535 && local>=1024 && local<=65535 && self>=1024 && self<=65535 && g && g<=65535 && h>=1024 && h<=65535 && b->nbind6<128){
+                    unsigned i=b->nbind6;
+                    if(inet_pton(AF_INET6,addr6,b->binds6[i].ip)==1){
+                        b->binds6[i].guest=g;b->binds6[i].host=h;
+                        b->binds6[i].any=any;b->binds6[i].local=local;b->binds6[i].self=self;
+                        b->nbind6++;
+                    }
+                    continue;
+                }
+                if(sscanf(line,"P %47s %u",addr6,&h)==2 && h<=128 && b->nprefix6<64){
+                    if(inet_pton(AF_INET6,addr6,b->prefixes6[b->nprefix6].ip)==1)
+                        b->prefixes6[b->nprefix6++].bits=h;
+                    continue;
+                }
                 if(line[0]=='6') {
                     char address[48],entry[128];
                     unsigned char raw[16];
@@ -163,17 +180,41 @@ static void ng_live_peers(struct ng_bridge *b) {
     }
 }
 // Guest IPv6 destinations terminate on the network adapter's dual-stack relay.
-static int ng_v6_route(pid_t tid,struct user_pt_regs *regs,struct ng_bridge *b,int arg,struct sockaddr_in6 *ip6,int *error){
-    if(b && b->network_count && regs->regs[8]!=SYS_bind){
+static int ng_v6_route(pid_t tid,struct user_pt_regs *regs,struct ng_bridge *b,int arg,struct sockaddr_in6 *ip6,int outbound,int *error){
+    if(b && b->network_count){
         ng_live_peers(b);
-        for(unsigned i=0;i<b->n6;i++){
-            if(memcmp(&ip6->sin6_addr,b->peers6[i].ip,16)||ntohs(ip6->sin6_port)!=b->peers6[i].guest)continue;
+        unsigned port=ntohs(ip6->sin6_port), mapped=0;
+        const unsigned char *raw=ip6->sin6_addr.s6_addr;
+        if(regs->regs[8]==SYS_bind || IN6_IS_ADDR_LOOPBACK(&ip6->sin6_addr)){
+            for(unsigned i=0;i<b->nbind6;i++){
+                if(port!=b->binds6[i].guest)continue;
+                if(IN6_IS_ADDR_UNSPECIFIED(&ip6->sin6_addr))mapped=b->binds6[i].any;
+                else if(IN6_IS_ADDR_LOOPBACK(&ip6->sin6_addr))
+                    mapped=regs->regs[8]==SYS_bind?b->binds6[i].local:b->binds6[i].self;
+                else if(!memcmp(raw,b->binds6[i].ip,16))mapped=b->binds6[i].host;
+                if(mapped)break;
+            }
+        }else{
+            for(unsigned i=0;i<b->n6;i++){
+                if(!memcmp(raw,b->peers6[i].ip,16)&&port==b->peers6[i].guest){mapped=b->peers6[i].host;break;}
+            }
+            if(!mapped && outbound && (raw[0]&0xe0)==0x20){
+                for(unsigned i=0;i<b->nprefix6;i++){
+                    unsigned bits=b->prefixes6[i].bits, n=bits/8, rem=bits%8;
+                    unsigned char *base=b->prefixes6[i].ip;
+                    if(!memcmp(raw,base,n) && (!rem || ((raw[n]^base[n])>>(8-rem))==0))goto denied6;
+                }
+                return 0;
+            }
+        }
+        if(mapped){
             ip6->sin6_addr=in6addr_loopback;
-            ip6->sin6_port=htons(b->peers6[i].host);ip6->sin6_scope_id=0;
+            ip6->sin6_port=htons(mapped);ip6->sin6_scope_id=0;
             uintptr_t at=(regs->sp-256)&~(uintptr_t)15;
             if(regs->sp>256&&ng_guest_copy(tid,ip6,at,sizeof(*ip6),1)==sizeof(*ip6)){regs->regs[arg]=at;return 1;}
         }
     }
+denied6:
     regs->regs[arg]=0;*error=EACCES;return 1;
 }
 static int ng_job_plan(struct ng_guest_mount *view,int fs,const char *root,char *plan) {
@@ -733,7 +774,7 @@ static int ng_go_events(pid_t root,int *status,int *done,int draining) {
                 if(current->job_root && current->mounts.rooted && regs.regs[4] && regs.regs[5]==sizeof(struct sockaddr_in6)){
                     struct sockaddr_in6 ip6;
                     if(ng_guest_copy(tid,&ip6,regs.regs[4],sizeof(ip6),0)==sizeof(ip6)&&ip6.sin6_family==AF_INET6){
-                        changed=ng_v6_route(tid,&regs,current->mounts.bridge,4,&ip6,&current->path_errno);break;
+                        changed=ng_v6_route(tid,&regs,current->mounts.bridge,4,&ip6,current->outbound,&current->path_errno);break;
                     }
                 }
                 if(current->job_root && current->mounts.rooted && regs.regs[4] && regs.regs[5]==sizeof(struct sockaddr_in)){
@@ -791,7 +832,7 @@ static int ng_go_events(pid_t root,int *status,int *done,int draining) {
                     }
                     struct sockaddr_in6 ip6;
                     if(regs.regs[2]==sizeof(ip6) && ng_guest_copy(tid,&ip6,regs.regs[1],sizeof(ip6),0)==sizeof(ip6) && ip6.sin6_family==AF_INET6){
-                        changed=ng_v6_route(tid,&regs,current->mounts.bridge,1,&ip6,&current->path_errno);break;
+                        changed=ng_v6_route(tid,&regs,current->mounts.bridge,1,&ip6,current->outbound,&current->path_errno);break;
                     }
                     struct sockaddr_in dest={0};
                     if(regs.regs[2]==sizeof(dest) &&

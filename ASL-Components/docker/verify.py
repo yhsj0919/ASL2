@@ -110,6 +110,22 @@ def verify_web(folder, distro, local_only):
         print(distro, "outbound HTTP OK")
 
 
+def verify_v6(folder, distro):
+    names = []
+    for phase in ("v6", "resume6"):
+        text = (folder / f"{phase}-{distro}.log").read_text(encoding="utf-8-sig")
+        match = re.search(rf"V6 stage {phase} (six-[0-9a-f-]+)", text)
+        require(match and "TRIAL_ERROR" not in text, distro + " " + phase)
+        names.append(match.group(1))
+        for expected in ("private-ok", "fd42:85::41 sixhost", "native6", "private denied",
+                         "external HTTP/", "PASS " + phase):
+            require("V6 " + expected in text, distro + " " + expected)
+        final = f"END {distro} resume6 code=0" if phase == "resume6" else f"READY_FOR_FORCE_STOP {distro}"
+        require(final in text, distro + " " + final)
+    require(names[0] == names[1], distro + " container name changed")
+    print(distro, "IPv6 listener, loopback scope, outbound HTTP and host recovery OK")
+
+
 def verify_dual(folder, distro):
     text = (folder / f"dual-{distro}.log").read_text(encoding="utf-8-sig")
     require("TRIAL_ERROR" not in text and f"END {distro} dual code=0" in text, distro + " final state")
@@ -213,7 +229,9 @@ if __name__ == "__main__":
     cli.add_argument("--distro", choices=["ubuntu", "debian", "fedora"])
     args = cli.parse_args()
     for distro in ([args.distro] if args.distro else ["ubuntu", "debian", "fedora"]):
-        if args.tag == "dual":
+        if args.tag == "v6":
+            verify_v6(args.logs, distro)
+        elif args.tag == "dual":
             verify_dual(args.logs, distro)
         elif args.tag == "switch":
             verify_switch(args.logs, distro)

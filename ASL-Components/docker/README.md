@@ -1,5 +1,12 @@
 # ASL 的本机 Docker 组件
 
+## IPv6 与异常退出验收
+
+1. 仅在独立验收空间准备同版 ng-network、NG hook 和 ubuntu:24.04。用 ARM64 Ubuntu 24.04 兼容工具链执行 `gcc qa-ipv6.c -o ng6probe`，将结果放到空间的 `/tmp/ng6probe`。
+2. 通过 ContainerTrialActivity 的一次性授权运行 `v6`。使用 172.30.84.0/24、172.30.85.0/24、fd42:84::/64 和 fd42:85::/64，需具备公网 IPv6 出站条件。
+3. 收到 READY_FOR_FORCE_STOP 后在 120 秒内仅强停 dev.asl.ng.acceptance。保留应用数据，在同一空间以新的一次性授权运行 `resume6`，无需重新安装。
+4. 分进程保存 NGDockerQA 日志为 `v6-ubuntu.log`、`resume6-ubuntu.log`，另两组使用 debian 和 fedora 后缀。执行 `python verify.py 日志目录 v6`。验收边界见 [真机记录](../../ASL-Runtime-NG/docs/玄戒Docker兼容验收.md)。
+
 
 ## 原生 PostgreSQL 验收
 

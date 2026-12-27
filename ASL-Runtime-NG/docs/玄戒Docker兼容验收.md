@@ -1,5 +1,19 @@
 # 玄戒本机 Docker 兼容验收
 
+## 2026-12-27 IPv6 服务与宿主强停
+
+| NG 空间 | 强停前后跨容器 TCP | 回环自测与跨容器拒读 | 公网 IPv6 | 恢复对象 |
+| --- | --- | --- | --- | --- |
+| Ubuntu 26.04 | 两次 native6 | 通过 | 两次 HTTP 301 | six-c45f66c6-d |
+| Debian 13 | 两次 native6 | 通过 | 两次 HTTP 301 | six-579df8a7-6 |
+| Fedora 43 | 两次 native6 | 通过 | 两次 HTTP 301 | six-0c6f6683-c |
+
+服务使用 AF_INET6、IPV6_V6ONLY 和监听端口 18181。动态接入第二张网桥后，客户端在 hosts 中核对 sixhost，使用 fd42:85::41 取回 native6。18182 只绑定 ::1，服务自己收发成功，对端未读到私有数据。转发层可能先完成 TCP 握手后关闭，不能据此宣称客户端 connect 一定返回 ECONNREFUSED。公网请求直连 [2606:4700:4700::1111]:80，不依赖 DNS 或 IPv4 回退。
+
+对 dev.asl.ng.acceptance 执行 force-stop，重新打开引擎，按默认重启策略对停止的原容器执行 docker start。没有重建容器或重新 connect。NG 记录四个 Unix 套接字的设备、inode、修改时间。恢复只处理身份一致且明确拒绝连接的旧套接字，遇到活跃服务、链接或身份不符时停止。归属记录写入前发生中断、整机断电和原 TCP 会话续传均未覆盖。
+
+当前仅面向可信容器。已声明端口由 NG 转到宿主回环高端口，分配到应用绑定之间存在竞争窗口。IPv6 客户端优先访问指定地址和通配监听，均拒绝连接后保留旧 IPv4 服务兼容路径。公网出站仅放行具备出站权限且不属于受管前缀的 2000::/3 目的地址。宿主内核 IPv4 forwarding 仍关闭。独立 ARM64 构建环境的九项网络单测通过，Debug、Release 构建通过。
+
 ## 2026-12-27 动态网络重启恢复、断开长连接与多池双栈
 
 独立包用 [net-dual.sh](../../ASL-Components/docker/qa-assets/container/net-dual.sh) 在同一个客户端容器上依次执行六步，三份分进程日志均通过 `verify.py` 校验。

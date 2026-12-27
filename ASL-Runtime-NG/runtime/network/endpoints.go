@@ -53,6 +53,7 @@ type member struct {
 	Groups    map[string][]string
 	Requested map[string]string
 	links     map[string]attachment
+	listen6   map[netip.AddrPort]int
 	udp       *net.UDPConn
 	tcp       net.Listener
 }
@@ -114,15 +115,54 @@ func (m *member) each(fn func(*member, attachment, string)) {
 		}
 	}
 }
+
+// Keep the backend stable across route refreshes and live network changes.
+func (m *member) backend6(addr string, guest uint16) (int, error) {
+	if m.listen6 == nil {
+		m.listen6 = map[netip.AddrPort]int{}
+	}
+	key := netip.AddrPortFrom(netip.MustParseAddr(addr), guest)
+	if port := m.listen6[key]; port != 0 {
+		return port, nil
+	}
+	for i := 0; i < 16; i++ {
+		l, e := net.Listen("tcp6", "[::1]:0")
+		if e != nil {
+			return 0, e
+		}
+		port := l.Addr().(*net.TCPAddr).Port
+		l.Close()
+		used := false
+		for _, peer := range members {
+			for _, p := range peer.listen6 {
+				if p == port {
+					used = true
+				}
+			}
+		}
+		if !used {
+			m.listen6[key] = port
+			return port, nil
+		}
+	}
+	return 0, errors.New("no IPv6 backend port")
+}
 func refresh() error {
 	active := map[flowKey]bool{}
 	for _, m := range members {
 		var buf strings.Builder
 		fmt.Fprintf(&buf, "D %d\n", m.udp.LocalAddr().(*net.UDPAddr).Port)
-		subnets := 0
+		subnets, prefixes6 := 0, 0
 		for _, b := range groups {
 			for _, cfg := range b.IPAM.Config {
 				p, _ := netip.ParsePrefix(cfg.Subnet)
+				if p.IsValid() && p.Addr().Is6() {
+					prefixes6++
+					if prefixes6 > 64 {
+						return errors.New("too many IPv6 pools")
+					}
+					fmt.Fprintf(&buf, "P %s %d\n", p.Masked().Addr(), p.Bits())
+				}
 				if p.IsValid() && p.Addr().Is4() {
 					subnets++
 					if subnets > 64 {
@@ -156,7 +196,26 @@ func refresh() error {
 					fmt.Fprintf(&buf, "R %d 2130706433 %d %d %s\n", ip, guest, port, peer.Name)
 					if a.IP6 != "" {
 						k.six = true
-						port, e = routePort(k, target, active)
+						v6, e := peer.backend6(a.IP6, guest)
+						if e != nil {
+							return e
+						}
+						wildcard, e := peer.backend6("::", guest)
+						if e != nil {
+							return e
+						}
+						if m == peer {
+							local, e := peer.backend6("::1", guest)
+							if e != nil {
+								return e
+							}
+							self, e := routePort(flowKey{m.ID, m.ID, "::1", guest, true}, "", active, local, wildcard)
+							if e != nil {
+								return e
+							}
+							fmt.Fprintf(&buf, "L %s %d %d %d %d %d\n", a.IP6, guest, v6, wildcard, local, self)
+						}
+						port, e = routePort(k, target, active, v6, wildcard)
 						if e != nil {
 							return e
 						}

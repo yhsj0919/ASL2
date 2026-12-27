@@ -8,6 +8,7 @@ import (
 	"crypto/rand"
 	"crypto/sha256"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"net"
@@ -363,7 +364,98 @@ func modify(res *http.Response) error {
 	res.TransferEncoding = nil
 	return nil
 }
+
+const ownerFile = "/run/asl-docker/network-owner.json"
+
+var endpoints = []string{"/run/docker.sock", "/run/asl-docker/net-control.sock", "/run/asl-docker/daemon.sock", "/run/asl-docker/ctr.sock"}
+
+func socketID(path string) (string, error) {
+	f, e := os.Lstat(path)
+	if e != nil {
+		return "", e
+	}
+	if f.Mode()&os.ModeSocket == 0 {
+		return "", fmt.Errorf("unexpected endpoint %s", path)
+	}
+	st := f.Sys().(*syscall.Stat_t)
+	return fmt.Sprintf("%d-%d-%d", st.Dev, st.Ino, f.ModTime().UnixNano()), nil
+}
+func saveOwner() error {
+	ids := map[string]string{}
+	for _, p := range endpoints {
+		id, e := socketID(p)
+		if e != nil {
+			return e
+		}
+		ids[p] = id
+	}
+	data, _ := json.Marshal(ids)
+	f, e := os.CreateTemp(filepath.Dir(ownerFile), ".owner-")
+	if e != nil {
+		return e
+	}
+	defer os.Remove(f.Name())
+	_, e = f.Write(data)
+	if e == nil {
+		e = f.Sync()
+	}
+	closeErr := f.Close()
+	if e != nil {
+		return e
+	}
+	if closeErr != nil {
+		return closeErr
+	}
+	return os.Rename(f.Name(), ownerFile)
+}
+func recoverOwner() error {
+	data, e := os.ReadFile(ownerFile)
+	if os.IsNotExist(e) {
+		return nil
+	}
+	if e != nil {
+		return e
+	}
+	var ids map[string]string
+	if e = json.Unmarshal(data, &ids); e != nil {
+		return e
+	}
+	var stale []string
+	for _, p := range endpoints {
+		id, e := socketID(p)
+		if os.IsNotExist(e) {
+			continue
+		}
+		if e != nil || ids[p] != id {
+			return fmt.Errorf("foreign endpoint %s", p)
+		}
+		c, e := net.DialTimeout("unix", p, time.Second)
+		if e == nil {
+			c.Close()
+			return fmt.Errorf("active endpoint %s", p)
+		}
+		if !errors.Is(e, syscall.ECONNREFUSED) {
+			return e
+		}
+		stale = append(stale, p)
+	}
+	for _, p := range stale {
+		if id, e := socketID(p); e != nil || ids[p] != id {
+			return fmt.Errorf("changed endpoint %s", p)
+		}
+		if e := os.Remove(p); e != nil {
+			return e
+		}
+	}
+	return os.Remove(ownerFile)
+}
 func main() {
+	if len(os.Args) == 2 && os.Args[1] == "--recover" {
+		if e := recoverOwner(); e != nil {
+			panic(e)
+		}
+		return
+	}
 	if err := os.MkdirAll(store, 0700); err != nil {
 		panic(err)
 	}
@@ -414,6 +506,9 @@ func main() {
 		panic(e)
 	}
 	defer l.Close()
+	if e := saveOwner(); e != nil {
+		panic(e)
+	}
 	stop := make(chan os.Signal, 1)
 	signal.Notify(stop, syscall.SIGTERM, syscall.SIGINT)
 	go func() { <-stop; l.Close() }()

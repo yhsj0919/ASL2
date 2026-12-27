@@ -18,14 +18,14 @@ class ContainerTrialActivity : Activity() {
         val test = intent.getStringExtra("test")
         if (packageName != "dev.asl.ng.acceptance" || distribution == null || test == null ||
             distribution !in setOf("ubuntu", "debian", "fedora") ||
-            test !in setOf("dual", "switch", "live", "lan", "noble", "cli", "pg", "native-pg", "bridge", "web", "client", "linux-languages", "rootless", "engine", "native-uid", "setup-uid", "reset-uid", "caps", "repeat",
+            test !in setOf("v6", "resume6", "dual", "switch", "live", "lan", "noble", "cli", "pg", "native-pg", "bridge", "web", "client", "linux-languages", "rootless", "engine", "native-uid", "setup-uid", "reset-uid", "caps", "repeat",
                 "cleanup", "cleanup-engine", "cleanup-uid", "ui-install", "ui-config", "ui-seed", "ui-clean", "ui-check") ||
             !File(cacheDir, "allow-container-$distribution-$test").delete()
         ) {
             finish()
             return
         }
-        if (test in setOf("dual", "switch", "live", "lan", "noble", "web", "bridge", "cli", "pg", "native-pg")) {
+        if (test in setOf("v6", "resume6", "dual", "switch", "live", "lan", "noble", "web", "bridge", "cli", "pg", "native-pg")) {
             try {
                 startForegroundService(android.content.Intent(this, WebTrialService::class.java))
             } catch (e: IllegalStateException) {
@@ -39,12 +39,28 @@ class ContainerTrialActivity : Activity() {
                     else LinuxSpace.distribution(this, distribution)
                 val account = checkNotNull(SpaceAccounts(space).selected())
                 check(account.name() == if (distribution == "ubuntu") "ngfusionqa" else "nguserqa")
-                if (test in setOf("dual", "switch", "live", "lan", "noble", "web", "bridge", "cli", "pg", "native-pg")) {
+                if (test in setOf("v6", "resume6", "dual", "switch", "live", "lan", "noble", "web", "bridge", "cli", "pg", "native-pg")) {
                     kotlinx.coroutines.runBlocking {
                         SpaceEngine.start(space, account.name())
                         try {
                             val api = LocalDocker(space)
-                            if (test == "dual") {
+                            if (test == "v6" || test == "resume6") {
+                                val script = assets.open("container/net-v6.sh").bufferedReader().use { it.readText().replace("\r","") }
+                                val marker = File(cacheDir,"v6-$distribution")
+                                if (test == "v6") marker.writeText(java.util.UUID.randomUUID().toString().take(10))
+                                val id = marker.readText()
+                                check(id.matches(Regex("[a-f0-9-]{10}")))
+                                space.startCommand(listOf("/usr/bin/bash","-c",script,test,account.name(),id),mapOf("LC_ALL" to "C")).use {
+                                    it.input().close()
+                                    it.output().bufferedReader().forEachLine { line -> Log.i(tag,"V6 $line") }
+                                    check(it.await().succeeded())
+                                }
+                                if (test == "v6") {
+                                    Log.i(tag, "V6 READY_FOR_FORCE_STOP $distribution")
+                                    Thread.sleep(120000)
+                                } else marker.delete()
+                                return@runBlocking
+                            } else if (test == "dual") {
                                 val script=assets.open("container/net-dual.sh").bufferedReader().use { it.readText().replace("\r","") }
                                 val id=java.util.UUID.randomUUID().toString().take(10)
                                 for (phase in listOf("start", "finish")) {
@@ -389,7 +405,7 @@ class ContainerTrialActivity : Activity() {
             } catch (e: Exception) {
                 Log.e(tag, "TRIAL_ERROR $distribution $test", e)
             } finally {
-                if (test in setOf("web", "bridge", "cli", "pg", "native-pg")) stopService(android.content.Intent(this, WebTrialService::class.java))
+                if (test in setOf("v6", "resume6", "dual", "switch", "live", "lan", "noble", "web", "bridge", "cli", "pg", "native-pg")) stopService(android.content.Intent(this, WebTrialService::class.java))
                 runOnUiThread { finish() }
             }
         }, "ng-container-qa").start()

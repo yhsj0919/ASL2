@@ -10,6 +10,7 @@ import (
 	"os"
 	"path/filepath"
 	"sync"
+	"syscall"
 	"time"
 )
 
@@ -206,12 +207,13 @@ type flowKey struct {
 	six               bool
 }
 type relay struct {
-	tcp    net.Listener
-	udp    *net.UDPConn
-	lock   sync.Mutex
-	closed bool
-	conns  map[net.Conn]bool
-	target string
+	tcp     net.Listener
+	udp     *net.UDPConn
+	lock    sync.Mutex
+	closed  bool
+	conns   map[net.Conn]bool
+	target  string
+	native6 []string
 }
 
 var flows = map[flowKey]*relay{}
@@ -242,7 +244,23 @@ func (r *relay) stop() {
 }
 func (r *relay) stream(c net.Conn) {
 	defer r.drop(c)
-	b, e := net.DialTimeout("tcp4", r.target, 2*time.Second)
+	var b net.Conn
+	var e error
+	for _, addr := range r.native6 {
+		b, e = net.DialTimeout("tcp6", addr, 2*time.Second)
+		if e == nil {
+			break
+		}
+		if !errors.Is(e, syscall.ECONNREFUSED) {
+			return
+		}
+	}
+	if b == nil {
+		if r.target == "" {
+			return
+		}
+		b, e = net.DialTimeout("tcp4", r.target, 2*time.Second)
+	}
 	if e != nil || !r.track(b) {
 		return
 	}
@@ -288,9 +306,9 @@ func (r *relay) packets() {
 		lock.Unlock()
 	}
 }
-func routePort(k flowKey, target string, active map[flowKey]bool) (int, error) {
+func routePort(k flowKey, target string, active map[flowKey]bool, native ...int) (int, error) {
 	active[k] = true
-	if r := flows[k]; r != nil {
+	if r := flows[k]; r != nil && (len(native) == 0 || r.native6[0] == fmt.Sprintf("[::1]:%d", native[0])) {
 		return r.udp.LocalAddr().(*net.UDPAddr).Port, nil
 	}
 	family, host := "4", "127.0.0.1:0"
@@ -308,6 +326,12 @@ func routePort(k flowKey, target string, active map[flowKey]bool) (int, error) {
 			continue
 		}
 		r := &relay{tcp: l, udp: u.(*net.UDPConn), target: target, conns: map[net.Conn]bool{}}
+		for _, port := range native {
+			r.native6 = append(r.native6, fmt.Sprintf("[::1]:%d", port))
+		}
+		if old := flows[k]; old != nil {
+			old.stop()
+		}
 		flows[k] = r
 		go func() {
 			for {
