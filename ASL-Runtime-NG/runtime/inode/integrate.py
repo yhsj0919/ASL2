@@ -852,6 +852,34 @@ priv.write_text(source.replace(anchor, """    if (g_initialized) {
 #ifdef __NR_openat"""))
 
 exec_file = Path("hook/exec.c")
+exec_root = r"""
+/* A framework can pass an absolute path based on Android's application
+ * directory even after the guest root was canonicalized by realpath.
+ * Only fold the owner-user alias of this exact root, before ELF probing. */
+static const char *ng_exec_path(const char *path, char *buf, size_t size) {
+    const char *p = rewrite_path(path, buf, size);
+    static const char app[] = "/data/user/0/";
+    static const char canonical[] = "/data/data/";
+    const size_t a = sizeof(app)-1, c = sizeof(canonical)-1;
+    if (!p || strncmp(p,app,a) || g_ddnatv_root_len <= c ||
+        strncmp(g_ddnatv_root,canonical,c)) return p;
+    size_t n = g_ddnatv_root_len-c;
+    char alias[PATH_MAX];
+    if (a+n >= sizeof(alias) || strncmp(p+a,g_ddnatv_root+c,n) ||
+        p[a+n] != '/' || strstr(p+a+n,"/..")) return p;
+    memcpy(alias,p,a+n);
+    alias[a+n]=0;
+    struct stat x,y;
+    if (ng_host_call(SYS_newfstatat,AT_FDCWD,alias,&x,0,0) ||
+        ng_host_call(SYS_newfstatat,AT_FDCWD,g_ddnatv_root,&y,0,0) ||
+        !S_ISDIR(x.st_mode) || x.st_dev!=y.st_dev || x.st_ino!=y.st_ino) return p;
+    size_t bytes = strlen(p+a)+1;
+    if (c+bytes > size) return p;
+    memmove(buf+c,p+a,bytes);
+    memcpy(buf,canonical,c);
+    return buf;
+}
+"""
 source = exec_file.read_text().replace("const char *static_elf = NULL;", "const char *static_elf = NULL; int ng_arm64=0;").replace(
     "if (probe.is_elf && !probe.is_dynamic) static_elf = elf_target;",
     "if (probe.is_elf && !probe.is_dynamic) { static_elf = elf_target; ng_arm64=probe.e_machine==EM_AARCH64; }")
@@ -860,7 +888,11 @@ anchor = "    if (static_elf) prepare_static_program(static_elf);"
 # interpreter handling separate and never instrument Linux Go files in place.
 go_exec = "static int ddnatv_execve(const char *filename, char *const argv[], char *const envp[], int depth) {"
 assert source.count(go_exec) == 1
-source = source.replace(go_exec, '#include "../go-guest.c"\n' + go_exec)
+source = source.replace(go_exec, '#include "../go-guest.c"\n' + exec_root + go_exec)
+for arg in ("filename", "path"):
+    target = f"const char *target = rewrite_path({arg}, buf, sizeof(buf));"
+    assert source.count(target) == 1
+    source = source.replace(target, target.replace("rewrite_path", "ng_exec_path"))
 go_prepare = "if (probe.is_dynamic) prepare_static_program_ex(elf_target, 1);"
 assert source.count(go_prepare) == 1
 source = source.replace(go_prepare, "if (probe.is_dynamic && probe.android_interp) prepare_static_program_ex(elf_target, 1);")

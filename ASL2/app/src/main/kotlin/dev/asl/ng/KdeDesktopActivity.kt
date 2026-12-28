@@ -31,6 +31,8 @@ class KdeDesktopActivity : FusionActivity() {
             export LANG=zh_CN.UTF-8 LANGUAGE=zh_CN:zh LC_MESSAGES=zh_CN.UTF-8
             export XDG_SESSION_TYPE=wayland XDG_CURRENT_DESKTOP=KDE XDG_MENU_PREFIX=plasma-
             export KDE_FULL_SESSION=true KDE_SESSION_VERSION=6 QT_QPA_PLATFORM=wayland
+            # KIO thumbnail workers use Qt offscreen. The nested X server has no GLX.
+            export QT_QPA_OFFSCREEN_NO_GLX=1
             export KWIN_COMPOSE=O2 KWIN_RENDER_NODES=/dev/mali0 QT_QUICK_BACKEND=software
             export ICEAUTHORITY="${'$'}XDG_RUNTIME_DIR/kde-ice"
             case "${'$'}{VK_DRIVER_FILES:-}" in
