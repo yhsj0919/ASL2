@@ -13,6 +13,23 @@
 #include "guest_namespaces.h"
 #include "guest_tree.h"
 
+/* In the host PID namespace kill(-1, sig) reaches Android and sibling
+ * sessions before the kernel can return a permission error. pid_t is
+ * 32-bit even when the caller passes a zero-extended register. */
+static int guard_host_broadcast(void) {
+    struct sock_filter code[] = {
+        BPF_STMT(BPF_LD | BPF_W | BPF_ABS, offsetof(struct seccomp_data, nr)),
+        BPF_JUMP(BPF_JMP | BPF_JEQ | BPF_K, SYS_kill, 0, 3),
+        BPF_STMT(BPF_LD | BPF_W | BPF_ABS, offsetof(struct seccomp_data, args[0])),
+        BPF_JUMP(BPF_JMP | BPF_JEQ | BPF_K, UINT32_MAX, 0, 1),
+        BPF_STMT(BPF_RET | BPF_K, SECCOMP_RET_ERRNO | EPERM),
+        BPF_STMT(BPF_RET | BPF_K, SECCOMP_RET_ALLOW),
+    };
+    struct sock_fprog prog = { .len = sizeof(code) / sizeof(code[0]), .filter = code };
+    if (prctl(PR_SET_NO_NEW_PRIVS, 1, 0, 0, 0) < 0) return -1;
+    return prctl(PR_SET_SECCOMP, SECCOMP_MODE_FILTER, &prog, 0, 0);
+}
+
 static int guard_namespace_init(int lifetime) {
     /* The parent is outside the PID namespace, so getppid cannot
      * detect its death here. EOF covers death before prctl. */
@@ -168,7 +185,8 @@ int main(int argc, char **argv) {
         if (private_namespaces) close(lifetime[1]);
         signal(SIGINT, SIG_DFL);
         signal(SIGQUIT, SIG_DFL);
-        if ((!supervised || await_tree(ports[1]) == 0) &&
+        if ((private_namespaces || guard_host_broadcast() == 0) &&
+            (!supervised || await_tree(ports[1]) == 0) &&
             (!private_namespaces || guard_namespace_init(lifetime[0]) == 0) &&
             sigprocmask(SIG_SETMASK, &previous, NULL) == 0 &&
             (!restricted || restrict_command(private_namespaces ? &state : NULL, command[0],
