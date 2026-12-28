@@ -12,7 +12,11 @@ internal object SpaceInitialization {
     val driverPolicy = ComponentVersions.DriverPolicy.FOLLOW_BUNDLED
 
     private const val STATE = "/var/lib/asl-space"
-    private const val MARKER = "baseline-v6"
+    private const val MARKER = "baseline-v7"
+
+    fun needsMimeUpgrade(space: LinuxSpace) =
+        !Files.isRegularFile(space.guestPath("$STATE/$MARKER").toPath(), LinkOption.NOFOLLOW_LINKS) &&
+            !space.guestPath("/usr/share/mime/globs2").isFile
     private val fonts = listOf("fontconfig", "fonts-wqy-microhei", "fonts-dejavu-mono")
     private val gtkLanguage = "language-pack-gnome-zh-hans"
     private val gtkCatalogs = Regex("(mousepad|libgtksourceview-[0-9.]+-common|libxfce4(ui|util)-common)(?::arm64)?")
@@ -49,7 +53,7 @@ internal object SpaceInitialization {
                 return@transact
             progress.accept("正在准备中文语言包、字体和时区")
             val missing = missingChineseCatalogs(gtkCatalogs)
-            val firstInstall = (1..5).none { Files.isRegularFile(state.resolve("baseline-v$it"), LinkOption.NOFOLLOW_LINKS) }
+            val firstInstall = (1..6).none { Files.isRegularFile(state.resolve("baseline-v$it"), LinkOption.NOFOLLOW_LINKS) }
             val required = if (firstInstall) packages else buildList {
                 if (!space.guestPath("/var/lib/dpkg/info/language-pack-gnome-zh-hans-base.list").isFile) add(gtkLanguage)
                 if (!space.guestPath("/usr/share/fonts/truetype/wqy/wqy-microhei.ttc").isFile ||
@@ -118,10 +122,12 @@ internal object SpaceInitialization {
                 /usr/bin/fc-cache -f
                 /usr/bin/fc-list :lang=zh-cn | grep -q .
                 (cd /usr/share && /usr/bin/update-mime-database mime)
+                test -s /usr/share/mime/mime.cache
+                grep -Fq 'application/x-compressed-tar:*.tar.gz' /usr/share/mime/globs2
             """.trimIndent()
             run(listOf("/usr/bin/bash", "-c", shell, "asl-initialize", ZoneId.systemDefault().id))
             space.seedMimeCache()
-            space.publishSpaceFile("$STATE/$MARKER") { it.write("ubuntu-26.04 baseline 6\n".toByteArray()) }
+            space.publishSpaceFile("$STATE/$MARKER") { it.write("ubuntu-26.04 baseline 7\n".toByteArray()) }
         }
     }
 }

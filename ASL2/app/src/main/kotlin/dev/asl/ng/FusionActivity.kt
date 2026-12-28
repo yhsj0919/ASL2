@@ -107,6 +107,8 @@ open class FusionActivity : WaylandActivity() {
         if (this is KdeDesktopActivity && intent.getStringArrayExtra("args") == null &&
             request.getIntExtra("space", -1) > 0 && request.getStringArrayExtra("args") != null) {
             setIntent(request)
+            // Android may restore the desktop task before delivering its launch arguments.
+            claimWindow()
             if (running) compositorSession?.let(::connected)
             return
         }
@@ -380,7 +382,7 @@ open class FusionActivity : WaylandActivity() {
         }, "ng-graphics-audio-qa").start()
     }
 
-    override fun installView(view: SurfaceView) {
+    private fun claimWindow() {
         val slot = if (this is KdeDesktopActivity) FusionWindowRegistry.DESKTOP_SLOT
             else FusionWindowRegistry.slots.indexOf(javaClass)
         val args = intent.getStringArrayExtra("args")
@@ -393,6 +395,10 @@ open class FusionActivity : WaylandActivity() {
                 Log.w("NGFusion", "Could not register fusion window", error)
             }
         }
+    }
+
+    override fun installView(view: SurfaceView) {
+        claimWindow()
         onBackPressedDispatcher.addCallback(this) { handleSessionBack() }
         try {
             if (acceptance && File(filesDir, "qa-resize-hold").isFile) Os.unsetenv("NG_FUSION_RESIZE_DIRECT")

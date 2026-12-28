@@ -661,6 +661,16 @@ class MainActivity : ComponentActivity() {
             }
             val ready = KdeInstallation.ready(space)
             if (ready) {
+                if (slot !in occupied && SpaceInitialization.needsMimeUpgrade(space)) {
+                    begin("正在更新桌面文件类型索引…") {
+                        SpaceInitialization.apply(this, space) { line -> runOnUiThread { status.text = line } }
+                        runOnUiThread {
+                            preparing = false
+                            if (!isFinishing && !isDestroyed) KdeDesktopActivity.open(this, number, status)
+                        }
+                    }
+                    return
+                }
                 KdeDesktopActivity.open(this, number, status)
                 return
             }

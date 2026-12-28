@@ -1,20 +1,40 @@
 package dev.asl.ng
 
 import android.app.Activity
+import android.content.BroadcastReceiver
+import android.content.Context
 import android.content.Intent
+import android.content.IntentFilter
+import android.os.SystemClock
 import android.widget.TextView
+import android.widget.Toast
 import dev.asl.ng.runtime.LinuxSpace
 import java.io.IOException
 import java.nio.file.Files
 import java.nio.file.attribute.PosixFilePermissions
 
 class KdeDesktopActivity : FusionActivity() {
+    private var disconnectUntil = 0L
+    private var backHint: Toast? = null
+    private val stopDesktop = object : BroadcastReceiver() {
+        override fun onReceive(context: Context, request: Intent) {
+            val space = request.getIntExtra("space", -1)
+            if (space > 0 && space == intent.getIntExtra("space", -1)) finish()
+        }
+    }
+
     override fun onCreate(savedInstanceState: android.os.Bundle?) {
         super.onCreate(savedInstanceState)
+        registerReceiver(stopDesktop, IntentFilter(STOP_DESKTOP), Context.RECEIVER_NOT_EXPORTED)
         volumeControlStream = android.media.AudioManager.STREAM_MUSIC
     }
 
     companion object {
+        private const val STOP_DESKTOP = "dev.asl.ng.STOP_DESKTOP"
+
+        fun stop(context: Context, space: Int) {
+            context.sendBroadcast(Intent(STOP_DESKTOP).setPackage(context.packageName).putExtra("space", space))
+        }
         private val programs = listOf("startplasma-wayland", "kwin_wayland", "plasmashell", "systemsettings",
             "kwriteconfig6", "dbus-run-session", "pipewire", "wireplumber")
 
@@ -140,17 +160,26 @@ class KdeDesktopActivity : FusionActivity() {
 
     override fun handleSessionBack() {
         if (isFinishing) return
-        val options = SpaceDialog("KDE 桌面", actions = listOf(
-            HomeAction("断开桌面显示", Runnable { returnToSpaces(false) }),
-            HomeAction("结束桌面会话", Runnable { returnToSpaces(true) }),
-            HomeAction("麦克风与输入设备", Runnable { showMicrophoneControls() }),
-        ))
-        WindowMenu.show(this, options)
-    }
-
-    private fun returnToSpaces(stop: Boolean) {
+        val now = SystemClock.elapsedRealtime()
+        if (now >= disconnectUntil) {
+            disconnectUntil = now + 2000L
+            backHint = Toast.makeText(this, "再按一次返回断开桌面显示", Toast.LENGTH_SHORT).also { it.show() }
+            return
+        }
+        disconnectUntil = 0L
         startActivity(Intent(this, MainActivity::class.java)
             .addFlags(Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_ACTIVITY_SINGLE_TOP))
-        if (stop) finish()
+    }
+
+    override fun onPause() {
+        disconnectUntil = 0L
+        backHint?.cancel()
+        backHint = null
+        super.onPause()
+    }
+
+    override fun onDestroy() {
+        unregisterReceiver(stopDesktop)
+        super.onDestroy()
     }
 }

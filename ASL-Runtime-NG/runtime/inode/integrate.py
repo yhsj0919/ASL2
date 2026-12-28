@@ -883,6 +883,12 @@ static const char *ng_exec_path(const char *path, char *buf, size_t size) {
 source = exec_file.read_text().replace("const char *static_elf = NULL;", "const char *static_elf = NULL; int ng_arm64=0;").replace(
     "if (probe.is_elf && !probe.is_dynamic) static_elf = elf_target;",
     "if (probe.is_elf && !probe.is_dynamic) { static_elf = elf_target; ng_arm64=probe.e_machine==EM_AARCH64; }")
+# The archived launcher treated this package trigger as a successful no-op.
+# Qt needs the distribution's generated globs and MIME inheritance data.
+for name in ("f_base", "prog_name"):
+    skipped = f'        strcmp({name}, "update-mime-database") == 0 ||\n'
+    assert source.count(skipped) == 1
+    source = source.replace(skipped, "")
 anchor = "    if (static_elf) prepare_static_program(static_elf);"
 # Use a private listener for Linux Go ELFs. Keep the upstream Android
 # interpreter handling separate and never instrument Linux Go files in place.

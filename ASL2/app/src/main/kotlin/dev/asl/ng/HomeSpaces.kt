@@ -133,8 +133,22 @@ internal fun SpaceDashboard(
     LaunchedEffect(current.key) { grid.scrollToItem(0) }
     val context = androidx.compose.ui.platform.LocalContext.current
     val focused = androidx.compose.ui.platform.LocalWindowInfo.current.isWindowFocused
-    val windows by produceState(current.windows, current, focused) {
+    var stopping by remember { mutableStateOf<Int?>(null) }
+    val windows by produceState(current.windows, current, focused, stopping) {
         if (!focused) return@produceState
+        val target = stopping
+        if (target != null) {
+            for (attempt in 1..20) {
+                kotlinx.coroutines.delay(200)
+                value = withContext(Dispatchers.IO) { FusionWindowRegistry.active(context, withDesktop = true) }
+                if (FusionWindowRegistry.DESKTOP_SLOT !in value) break
+            }
+            if (value[FusionWindowRegistry.DESKTOP_SLOT]?.space == target) {
+                android.widget.Toast.makeText(context, "桌面尚未结束，请重试", android.widget.Toast.LENGTH_SHORT).show()
+            }
+            stopping = null
+            return@produceState
+        }
         // The desktop lives in a different process. Its slot can be released
         // just after Android has already returned focus to the dashboard.
         repeat(2) { attempt ->
@@ -160,13 +174,16 @@ internal fun SpaceDashboard(
             }
         }
         items(spaces, key = HomeSpace::key) { item ->
-            SpaceCard(item.copy(windows = windows), item.id == current.id, enabled)
+            SpaceCard(item.copy(windows = windows), item.id == current.id, enabled, stopping == item.id.number()) {
+                stopping = item.id.number()
+                KdeDesktopActivity.stop(context, item.id.number())
+            }
         }
     }
 }
 
 @Composable
-private fun SpaceCard(item: HomeSpace, active: Boolean, enabled: Boolean) {
+private fun SpaceCard(item: HomeSpace, active: Boolean, enabled: Boolean, stopping: Boolean, stopDesktop: () -> Unit) {
     val colors = MiuixTheme.colorScheme
     val shape = RoundedCornerShape(20.dp)
     val login by produceState<String?>(null, item.space, item.setupPending) {
@@ -211,14 +228,19 @@ private fun SpaceCard(item: HomeSpace, active: Boolean, enabled: Boolean) {
                 Text(running.ifBlank { if (item.setupPending) "初始化未完成" else "就绪" },
                     Modifier.weight(1f).padding(start = 8.dp),
                     style = MiuixTheme.textStyles.body2, color = colors.onSurface.copy(alpha = .7f))
-                if (active) Text("当前空间", style = MiuixTheme.textStyles.body2, color = colors.primary)
+                if (item.desktopActive) {
+                    Text(if (stopping) "正在结束…" else "结束桌面会话",
+                        Modifier.clip(CircleShape).clickable(enabled = enabled && !stopping,
+                            role = Role.Button, onClick = stopDesktop).padding(horizontal = 8.dp, vertical = 6.dp),
+                        style = MiuixTheme.textStyles.body2, color = colors.primary)
+                } else if (active) Text("当前空间", style = MiuixTheme.textStyles.body2, color = colors.primary)
             }
             Spacer(Modifier.fillMaxWidth().height(1.dp).background(colors.onSurface.copy(alpha = .08f)))
             Row(Modifier.fillMaxWidth().padding(top = 4.dp)) {
                 CardAction(MainDestination.TERMINAL.icon, item.terminal, enabled, Modifier.weight(1f))
                 item.desktop?.let {
                     val action = if (item.desktopActive) it.copy(title = "重连桌面") else it
-                    CardAction(MainDestination.APPLICATIONS.icon, action, enabled, Modifier.weight(1f))
+                    CardAction(MainDestination.APPLICATIONS.icon, action, enabled && !stopping, Modifier.weight(1f))
                 }
             }
         }

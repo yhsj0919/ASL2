@@ -229,7 +229,7 @@ internal object HomeScreen {
                                         FusionDisplay.WindowSettings(activity, current?.id?.distribution() == "ubuntu") {
                                             section = "右上角按钮"
                                         }
-                                        Text("更改缩放或分辨率后，融合应用需退出后重新打开。KDE 桌面需选择「结束桌面会话」后重新打开，仅断开显示不会生效。",
+                                        Text("更改缩放或分辨率后，融合应用需退出后重新打开。请在看板点击「结束桌面会话」后重新打开 KDE，连续返回两次仅断开显示。",
                                             modifier = Modifier.padding(horizontal = 16.dp),
                                             color = MiuixTheme.colorScheme.onSurface.copy(alpha = 0.65f),
                                             style = MiuixTheme.textStyles.body2)
