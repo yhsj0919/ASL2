@@ -49,6 +49,7 @@ internal class PerformanceOverlay(
     private var details = ""
     private var anchorX = 0f
     private var anchorY = 0.10f
+    private var dragging = false
     private val slop = ViewConfiguration.get(host.context).scaledTouchSlop
     private val layout = android.view.View.OnLayoutChangeListener { _, _, _, _, _, _, _, _, _ -> position() }
 
@@ -68,8 +69,17 @@ internal class PerformanceOverlay(
     private fun position() {
         val max = host.width - host.paddingLeft - host.paddingRight - dp(16)
         if (max > 0 && info.maxWidth != max) info.maxWidth = max
-        info.x = host.paddingLeft + dp(8) + roomX() * anchorX
-        info.y = host.paddingTop + dp(8) + roomY() * anchorY
+        // SurfaceView 会把宿主窗口的透明区域交给系统合成。仅修改 translation
+        // 会留下旧的可见区域，拖出原位置时面板被裁掉。同步布局和透明区域。
+        val params = info.layoutParams as FrameLayout.LayoutParams
+        val x = dp(8) + (roomX() * anchorX).roundToInt()
+        val y = dp(8) + (roomY() * anchorY).roundToInt()
+        if (params.leftMargin != x || params.topMargin != y) {
+            params.leftMargin = x
+            params.topMargin = y
+            info.layoutParams = params
+            host.requestTransparentRegion(info)
+        }
     }
 
     @SuppressLint("ClickableViewAccessibility")
@@ -78,7 +88,6 @@ internal class PerformanceOverlay(
         var downY = 0f
         var startX = 0f
         var startY = 0f
-        var dragging = false
         info.setOnTouchListener { _, event ->
             when (event.actionMasked) {
                 MotionEvent.ACTION_DOWN -> {
@@ -91,20 +100,31 @@ internal class PerformanceOverlay(
                 MotionEvent.ACTION_MOVE -> {
                     val dx = event.rawX - downX
                     val dy = event.rawY - downY
-                    if (dx * dx + dy * dy > slop * slop) dragging = true
+                    if (!dragging && dx * dx + dy * dy > slop * slop) {
+                        dragging = true
+                        // 拖动时只平移整块面板，避免采样刷新改变文字宽度和阴影边界。
+                        info.setLayerType(android.view.View.LAYER_TYPE_HARDWARE, null)
+                    }
                     if (dragging) {
                         anchorX = ((startX + dx) / roomX().coerceAtLeast(1)).coerceIn(0f, 1f)
                         anchorY = ((startY + dy) / roomY().coerceAtLeast(1)).coerceIn(0f, 1f)
                         position()
                     }
                 }
-                MotionEvent.ACTION_UP -> if (!dragging) info.performClick()
+                MotionEvent.ACTION_UP, MotionEvent.ACTION_CANCEL -> {
+                    if (dragging) {
+                        dragging = false
+                        info.setLayerType(android.view.View.LAYER_TYPE_NONE, null)
+                        render()
+                    } else if (event.actionMasked == MotionEvent.ACTION_UP) info.performClick()
+                }
             }
             true
         }
     }
 
     private fun render() {
+        if (dragging) return
         val text = if (compact) firstLine else firstLine + details
         if (text != info.text) info.text = text
         val description = text + if (compact) "，点按展开" else "，点按收起"
