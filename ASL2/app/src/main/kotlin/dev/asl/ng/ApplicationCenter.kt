@@ -20,6 +20,7 @@ import androidx.compose.ui.graphics.asImageBitmap
 import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
+import com.caverock.androidsvg.PreserveAspectRatio
 import com.caverock.androidsvg.SVG
 import dev.asl.ng.runtime.Fusion
 import dev.asl.ng.runtime.LinuxSpace
@@ -96,7 +97,7 @@ internal fun ApplicationCenter(
                     Modifier.size(58.dp).clip(RoundedCornerShape(17.dp)).background(colors.primaryContainer),
                     contentAlignment = Alignment.Center,
                 ) {
-                    ApplicationIcon(space, app.icon())
+                    key(space, app.icon(), refresh) { ApplicationIcon(space, app.icon()) }
                 }
                 Text(app.title(), style = MiuixTheme.textStyles.body2, textAlign = TextAlign.Center,
                     maxLines = 2, overflow = TextOverflow.Ellipsis)
@@ -109,7 +110,7 @@ internal fun ApplicationCenter(
 private fun ApplicationIcon(space: LinuxSpace, icon: String?) {
     val image by produceState<androidx.compose.ui.graphics.ImageBitmap?>(null, space, icon) {
         value = withContext(Dispatchers.IO) {
-            findIcon(space, icon)?.let { file -> runCatching { decodeIcon(file)?.asImageBitmap() }.getOrNull() }
+            loadIcon(space, icon)?.asImageBitmap()
         }
     }
     val bitmap = image
@@ -118,7 +119,7 @@ private fun ApplicationIcon(space: LinuxSpace, icon: String?) {
         tint = MiuixTheme.colorScheme.primary)
 }
 
-private fun findIcon(space: LinuxSpace, icon: String?): File? {
+private fun loadIcon(space: LinuxSpace, icon: String?): Bitmap? {
     if (icon.isNullOrBlank()) return null
     val candidates = if (icon.startsWith("/")) sequenceOf(icon) else {
         if (!icon.matches(Regex("[A-Za-z0-9_.+-]{1,160}"))) return null
@@ -130,10 +131,26 @@ private fun findIcon(space: LinuxSpace, icon: String?): File? {
             yield("/usr/share/pixmaps/$icon")
             yield("/usr/share/pixmaps/$icon.png")
             yield("/usr/share/pixmaps/$icon.svg")
+            // 一些桌面应用只在系统主题中提供通用图标。优先使用应用自带的资源，
+            // 缺失时按主题的目录布局查找，避免递归扫描整个图标库。
+            for (group in listOf("apps", "preferences")) {
+                for (size in listOf(48, 64, 32)) {
+                    yield("/usr/share/icons/breeze/$group/$size/$icon.svg")
+                }
+            }
+            for (group in listOf("apps", "categories")) {
+                yield("/usr/share/icons/Adwaita/scalable/$group/$icon.svg")
+                yield("/usr/share/icons/Adwaita/48x48/$group/$icon.png")
+            }
         }
     }
-    return candidates.mapNotNull { path -> runCatching { space.guestPath(path) }.getOrNull() }
-        .firstOrNull { it.isFile && it.length() in 1..1_048_576 }
+    return candidates.firstNotNullOfOrNull { path ->
+        // 主题可能通过相对软链接提供别名。每次都由空间解析路径，损坏的候选不挡住后续图标。
+        runCatching {
+            val file = space.guestPath(path)
+            if (file.isFile && file.length() in 1..1_048_576) decodeIcon(file) else null
+        }.getOrNull()
+    }
 }
 
 private fun decodeIcon(file: File): Bitmap? {
@@ -142,7 +159,12 @@ private fun decodeIcon(file: File): Bitmap? {
         val svg = file.inputStream().use(SVG::getFromInputStream)
         val width = svg.documentWidth
         val height = svg.documentHeight
+        // AndroidSVG 会按根元素的固定宽高绘制，单独放大 Picture 会让 48px 图标缩在左上角。
+        // 先保留原始坐标系，再让视口占满画布，非方形图标等比居中。
         if (svg.documentViewBox == null && width > 0 && height > 0) svg.setDocumentViewBox(0f, 0f, width, height)
+        svg.setDocumentWidth(size.toFloat())
+        svg.setDocumentHeight(size.toFloat())
+        svg.setDocumentPreserveAspectRatio(PreserveAspectRatio.LETTERBOX)
         val picture = svg.renderToPicture(size, size)
         return Bitmap.createBitmap(size, size, Bitmap.Config.ARGB_8888).also { Canvas(it).drawPicture(picture) }
     }
