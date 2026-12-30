@@ -12,6 +12,12 @@ function patch(file, before, after) {
     fs.writeFileSync(target, source.replace(before, () => after));
 }
 
+// 直出时新缓冲到达就能提交，两次提交可能落在同一预测刷新时间。
+// HUD 按成功提交的新内容计数，用单调时钟记录场景间隔，避免重复的
+// 预测值被 hud_frame_shown 丢弃。显示反馈、实际显屏计时和栅栏不变。
+patch('compositor.c', '            hud_frame_shown(t);',
+      '            hud_frame_shown(t_scene);');
+
 patch('compositor.c', `    if (!asl2_desktop_direct || dl->n != 2 || !black_fill_below(dl, 1)) return -1;
     const struct vkp_draw *base = &dl->d[0], *top = &dl->d[1];
     if (base->dx || base->dy || base->dw != w || base->dh != h ||

@@ -729,8 +729,9 @@ static int ng_search(int dir, const char *path, int mutate) {
     if (slash) *slash = 0;
     else strcpy(parent, ".");
 #ifdef NG_SCOPED_ABI
+    const struct ng_dir_info *verified = NULL;
     if (!mutate) {
-        int decision = ng_view_search(parent);
+        int decision = ng_view_search(parent, &verified);
         if (decision != -2) return decision;
     }
 #endif
@@ -753,6 +754,12 @@ static int ng_search(int dir, const char *path, int mutate) {
             if (mutate) { errno = EACCES; return ng_finish(fd, -1); }
             return ng_finish(fd, 0);
         }
+#ifdef NG_SCOPED_ABI
+        // 2026-12：GTK 启动时一千多次图标查询反复打开相同祖先目录。
+        // 仅在本次只读查询沿物理父链回到同一目录时复用已核对的前缀。
+        // 跨树软链接、改名、目录属性变化或写操作继续执行原有逐级检查。
+        if (verified && ng_same_dir(verified, &st)) return ng_finish(fd, 0);
+#endif
         if (ng_dir_meta(fd,&st)) return ng_finish(fd, -1);
         if (ng_dir_permit(fd,&st, X_OK | (mutate ? W_OK : 0))) return ng_finish(fd, -1);
         if (mutate && st.st_uid!=geteuid() && (st.st_mode & S_ISVTX)) {
@@ -929,11 +936,12 @@ char *bindtextdomain(const char *domain, const char *dir) {
 }
 #endif
 
-#ifndef NG_SCOPED_ABI
 // 匿名 inode 没有可供 names 索引登记的客体路径。普通用户若先创建宿主
 // O_TMPFILE 再 linkat，发布的瞬间就变成了 root 文件。不能按 FD 号缓存
 // 身份，也不能先公开再补属主。只在本空间目录报告不支持匿名创建，让
 // 调用方采用同目录的命名临时文件和原子 rename。绑定目录保留原后端语义。
+// 受监督的图形子进程同样需要该检查。Qt 保存 0600 的配置与应用索引时，
+// 漏过此入口会让写入看似成功，普通用户下次却读不回自己发布的文件。
 static int ng_tmpfile_check(int dir, const char *path, int flags) {
     if (!geteuid() || (flags & O_PATH)) return 0;
     if ((flags & O_CREAT) || ((flags & O_ACCMODE) != O_RDWR && (flags & O_ACCMODE) != O_WRONLY)) {
@@ -959,8 +967,6 @@ static int ng_tmpfile_check(int dir, const char *path, int flags) {
     errno = EOPNOTSUPP;
     return ng_finish(fd, -1);
 }
-#endif
-
 static int ng_temp_entry(char *pattern, int suffix, int flags, int directory) {
     size_t len = strlen(pattern);
     if (suffix < 0 || (size_t)suffix + 6 > len) { errno = EINVAL; return -1; }

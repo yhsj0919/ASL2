@@ -11,7 +11,8 @@ import java.util.concurrent.ConcurrentHashMap
 // Keep Plasma on its own D-Bus and give the browser its scoped NG process tree.
 internal class KdeBrowser(private val dir: File, private val runtime: Fusion, private val dpi: Int,
                          private val uid: Long, private val pulse: String?,
-                         private val video: Map<String, String>, private val token: String) : AutoCloseable {
+                         private val video: Map<String, String>, private val token: String,
+                         private val trace: Boolean) : AutoCloseable {
     companion object {
         fun prepare(space: LinuxSpace, dir: File): String? {
             // 旧空间副本可能留下指向原空间的绝对链接。可选的浏览器启动器不能
@@ -41,10 +42,15 @@ internal class KdeBrowser(private val dir: File, private val runtime: Fusion, pr
     @Volatile private var closed = false
     fun consume(line: String): Boolean {
         if (!line.startsWith("ASL_KDE_BROWSER_$token:")) return false
+        // 仅计时，启动消息可带网址，不能把原文写入日志。
+        val received = android.os.SystemClock.elapsedRealtimeNanos()
         if (!closed && line.length < 4096) executor.execute {
             try {
+                val entered = android.os.SystemClock.elapsedRealtimeNanos()
                 val bytes = android.util.Base64.decode(line.substringAfter(':'), android.util.Base64.DEFAULT)
                 launch(bytes.toString(Charsets.UTF_8).lines())
+                if (trace) Log.i("NGStartTiming", "KDE receivedMs=${received / 1000000} " +
+                    "queueUs=${(entered - received) / 1000} launchUs=${(android.os.SystemClock.elapsedRealtimeNanos() - entered) / 1000}")
             } catch (e: Exception) { Log.e("NGKde", "Browser launch failed", e) }
         }
         return true
@@ -57,9 +63,10 @@ internal class KdeBrowser(private val dir: File, private val runtime: Fusion, pr
         val args = listOf("/usr/bin/google-chrome-stable") + lines.drop(1).filter {
             it == "--incognito" || it.startsWith("https://") || it.startsWith("http://") || it.startsWith("file://")
         }
-        val child = runtime.start(args, dir, false, false, null, dpi, uid) {
+        val child = runtime.start(args, dir, trace, false, null, dpi, uid) {
             buildMap {
                 put("WAYLAND_DISPLAY", display)
+                put("NG_SESSION_BIN", "1")
                 put("XDG_CURRENT_DESKTOP", "KDE")
                 put("KDE_FULL_SESSION", "true")
                 put("KDE_SESSION_VERSION", "6")

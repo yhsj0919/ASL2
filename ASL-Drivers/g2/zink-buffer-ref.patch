@@ -1,0 +1,17 @@
+--- a/src/gallium/drivers/zink/zink_resource.c
++++ b/src/gallium/drivers/zink/zink_resource.c
+@@ -2539,7 +2539,12 @@
+    }
+    bool needs_bda = !!res->obj->bda;
+-   /* this ref must be transferred before rebind or else BOOM */
+-   zink_batch_reference_resource_move(ctx, res);
++   /* A first insertion transfers the resource's reference to the batch.
++    * A duplicate leaves that reference with us. Drop only the duplicate
++    * before replacing the backing object, or streaming buffer orphaning
++    * leaks a reference on every discard. The batch keeps its own reference
++    * until completion in either case. */
++   if (zink_batch_reference_resource_move(ctx, res))
++      zink_resource_object_reference(screen, &res->obj, NULL);
+    res->obj = new_obj;
+    res->queue = VK_QUEUE_FAMILY_IGNORED;
+    if (needs_bda)

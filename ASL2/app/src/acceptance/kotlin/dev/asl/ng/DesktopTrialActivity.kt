@@ -117,13 +117,20 @@ class DesktopTrialActivity : Activity() {
             }
             // 复用正在运行的外层合成器目录，内层客户端仍只连接上面核实过的 KWin。
             check(current.size == 1)
+            // 融合窗口刚关闭时其 socket 仍可能接受连接。只按桌面进程的
+            // 内核对端身份选取，不能碰巧选中另一个空间或按修改时间猜测。
+            val desktopPid = getSystemService(android.app.ActivityManager::class.java)
+                .runningAppProcesses.orEmpty().single {
+                    it.uid == android.os.Process.myUid() && it.processName == "$packageName:kde_desktop"
+                }.pid
             val session = cacheDir.listFiles().orEmpty().single {
                 it.name.startsWith("wl-") && Files.isDirectory(it.toPath(), LinkOption.NOFOLLOW_LINKS) &&
-                    it.resolve("droiddeck-display-buffers").exists() && liveDisplay(it.toPath().resolve("wayland-0"))
+                    it.resolve("droiddeck-display-buffers").exists() &&
+                    liveDisplay(it.toPath().resolve("wayland-0"), desktopPid)
             }
             Fusion(space).start(listOf(executable, "https://www.testufo.com/"), session,
                 false, false, null, 240, uid) {
-                mapOf("WAYLAND_DISPLAY" to "/tmp/${display.name}/wayland-0",
+                mapOf("WAYLAND_DISPLAY" to "/tmp/${display.name}/wayland-0", "NG_SESSION_BIN" to "1",
                     "XDG_CURRENT_DESKTOP" to "KDE", "KDE_FULL_SESSION" to "true",
                     "KDE_SESSION_VERSION" to "6", "XDG_CONFIG_DIRS" to "/opt/asl-kde/defaults:/etc/xdg")
             }.use { child ->
@@ -203,11 +210,15 @@ class DesktopTrialActivity : Activity() {
         Log.i(TAG, "DONE $test ${space.id()}")
     }
 
-    private fun liveDisplay(socket: java.nio.file.Path): Boolean {
+    private fun liveDisplay(socket: java.nio.file.Path, owner: Int? = null): Boolean {
         if (!Files.exists(socket, LinkOption.NOFOLLOW_LINKS) || Files.isSymbolicLink(socket)) return false
         return try {
-            LocalSocket().use { it.connect(LocalSocketAddress(socket.toString(), LocalSocketAddress.Namespace.FILESYSTEM)) }
-            true
+            LocalSocket().use {
+                it.connect(LocalSocketAddress(socket.toString(), LocalSocketAddress.Namespace.FILESYSTEM))
+                owner == null || it.peerCredentials?.let { peer ->
+                    peer.pid == owner && peer.uid == android.os.Process.myUid()
+                } == true
+            }
         } catch (_: IOException) {
             false
         }

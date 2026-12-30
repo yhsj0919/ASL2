@@ -736,7 +736,8 @@ public final class Fusion {
             pb.command().set(pb.command().indexOf("--library-path") + 1, libs);
         }
         if (x11) {
-            // 共享 Xwayland 依赖 remainderf@GLIBC_2.43，旧版发行版加载时会失败。
+            // 早期共享组件曾依赖 remainderf@GLIBC_2.43。构建时已限制符号版本，
+            // 仍需兼容旧组件和发行版之间其他依赖差异。
             // 整桌面不需要多窗口重定向，优先使用客体自带的 Xwayland 及其配套库。
             // 融合窗口仍需共享组件的 rootless 协议，不能改用原版服务器。
             String server = null;
@@ -757,6 +758,14 @@ public final class Fusion {
         String guestLibraryPath = (gtk != null ? GUEST_PIXBUF + ":" : "") + GUEST_GRAPHICS + "/lib"
                 + ":/usr/lib/aarch64-linux-gnu:/usr/lib64:/usr/lib" + privateLibraries.guestSuffix();
         for (var entry : client.entrySet()) {
+            // 嵌套桌面客户端由宿主重新启动。只允许调用方选用本次会话的固定工具目录，
+            // 保留普通用户原 PATH，不接受任意宿主路径，不向管理进程注入工具。
+            if ("NG_SESSION_BIN".equals(entry.getKey())) {
+                if (uid > 0 && "1".equals(entry.getValue()) &&
+                        Files.isDirectory(session.toPath().resolve("bin"), java.nio.file.LinkOption.NOFOLLOW_LINKS))
+                    env.put("PATH", GUEST_DISPLAY + "/bin:" + env.get("PATH"));
+                continue;
+            }
             if ("NG_NESTED_OUTPUT".equals(entry.getKey())) continue;
             String value = entry.getValue();
             if ("WAYLAND_DISPLAY".equals(entry.getKey()) && value.matches("/tmp/asl-kde\\.[a-zA-Z0-9]{8}/wayland-[0-9]+")) {

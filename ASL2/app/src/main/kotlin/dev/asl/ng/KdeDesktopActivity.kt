@@ -10,6 +10,7 @@ import android.widget.TextView
 import android.widget.Toast
 import dev.asl.ng.runtime.GuestSessionBus
 import dev.asl.ng.runtime.LinuxSpace
+import java.io.File
 import java.io.IOException
 import java.nio.file.Files
 import java.nio.file.attribute.PosixFilePermissions
@@ -32,6 +33,21 @@ class KdeDesktopActivity : FusionActivity() {
     }
 
     companion object {
+        // 仅当前 Plasma 会话的工具目录。原版 xdg-utils、浏览器和空间文件保持不变。
+        internal fun prepareSessionTools(activity: Activity, space: LinuxSpace, dir: File) {
+            try {
+                if (!space.hasExecutable("/usr/bin/xdg-settings") || !space.hasExecutable("/usr/bin/kbuildsycoca6")) return
+                // 最后发布入口。可选工具不可用时，Plasma 仍可使用原命令登录。
+                for ((folder, tool) in listOf("refresh" to "kbuildsycoca6", "bin" to "xdg-settings")) {
+                    val target = Files.createDirectories(dir.resolve(folder).toPath()).resolve(tool)
+                    activity.assets.open("kde/$tool").use { Files.copy(it, target) }
+                    Files.setPosixFilePermissions(target, PosixFilePermissions.fromString("rwxr-xr-x"))
+                }
+            } catch (error: IOException) {
+                android.util.Log.w("NGKde", "Cannot prepare optional session tools", error)
+            }
+        }
+
         private const val STOP_DESKTOP = "dev.asl.ng.STOP_DESKTOP"
 
         fun stop(context: Context, id: LinuxSpace.Id) {
@@ -64,6 +80,9 @@ class KdeDesktopActivity : FusionActivity() {
             export LANG=zh_CN.UTF-8 LANGUAGE=zh_CN:zh LC_MESSAGES=zh_CN.UTF-8
             export XDG_SESSION_TYPE=wayland XDG_CURRENT_DESKTOP=KDE XDG_MENU_PREFIX=plasma-
             export KDE_FULL_SESSION=true KDE_SESSION_VERSION=6 QT_QPA_PLATFORM=wayland
+            if [ "$(id -u)" != 0 ] && [ -x /run/ng-display/bin/xdg-settings ]; then
+                export PATH="/run/ng-display/bin:${'$'}PATH"
+            fi
             # KIO thumbnail workers use Qt offscreen. The nested X server has no GLX.
             export QT_QPA_OFFSCREEN_NO_GLX=1
             export ICEAUTHORITY="${'$'}XDG_RUNTIME_DIR/kde-ice"

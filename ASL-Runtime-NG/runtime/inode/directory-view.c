@@ -136,6 +136,8 @@ __attribute__((constructor(105))) static void ng_prepare_dir_view(void) {
             ng_view_seed(fd, "/usr/local/share/fonts", &budget);
             ng_view_seed(fd, "/etc/fonts", &budget);
             ng_view_seed(fd, "/var/cache/fontconfig", &budget);
+            // GTK 会反复查找图标。只收录共享入口，不枚举各主题、尺寸和图标文件。
+            ng_view_seed(fd, "/usr/share/icons", NULL);
         }
         if (data && *data == '/') ng_view_user_fonts(fd, data, "fonts", &budget);
         else ng_view_user_fonts(fd, home, ".local/share/fonts", &budget);
@@ -149,7 +151,7 @@ __attribute__((constructor(105))) static void ng_prepare_dir_view(void) {
  * component. The actual open/stat/access follows the normal Linux path.
  * Any unrecognized identity falls back to the full live permission walk.
  * Never substitute a cached success for a broker refusal. */
-static int ng_view_search(char *parent) {
+static int ng_view_search(char *parent, const struct ng_dir_info **verified) {
     if (!ng_view_count || !is_path_prefix(parent, g_ddnatv_root, g_ddnatv_root_len) ||
         parent[g_ddnatv_root_len] != '/') return -2;
     int saved = errno;
@@ -167,6 +169,9 @@ static int ng_view_search(char *parent) {
         const struct ng_dir_info *info = ng_view_match(&st);
         if (!info) return -2;
         if (ng_acl_permit(&st, X_OK, info->acl, info->acl_size)) return -1;
+        // 每个前缀均已用当前身份检过搜索权限。只交给这一次调用，不能跨路径
+        // 或跨凭据缓存许可。下一段未命中时由实际父目录 FD 核对是否走回此处。
+        *verified = info;
         if (!sep) break;
         s += len + 1;
     }

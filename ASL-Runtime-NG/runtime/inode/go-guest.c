@@ -472,6 +472,7 @@ static int ng_exec_dynamic_pin(orig_execve_f_type execute, const char *loader,
         free(preload);return ng_finish(fd,-1);
     }
     char **args=build_ldso_argv(loader,modules,with_names?with_names:libraries,pin,name,argv);
+    args=ng_qt_argv(args,target,libraries,envp,st->st_mode);
     if(!args){
         ng_names_clear(&aliases);free(with_names);free(preload);return ng_finish(fd,-1);
     }

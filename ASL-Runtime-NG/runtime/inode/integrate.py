@@ -691,11 +691,10 @@ inject("files", "openat2", """#ifdef NG_SCOPED_ABI
         if (how->mode || how->flags > INT_MAX) { errno = EINVAL; return -1; }
         return ng_ns_open(ns, (int)how->flags);
     }
-#else
+#endif
     if (how && usize >= sizeof(*how) && (how->flags & O_TMPFILE) == O_TMPFILE &&
         (ng_search(dirfd, pathname, 0) || ng_tmpfile_check(dirfd, pathname, (int)how->flags)))
         return -1;
-#endif
 """)
 for name in ["open", "openat"]:
     directory = "dirfd" if name == "openat" else "AT_FDCWD"
@@ -707,8 +706,8 @@ for name in ["open", "openat"]:
         "if (proc != -2) return proc;\n    " + f"if (ng_search({directory}, pathname, 0)) return -1;\n" +
         "#ifndef NG_SCOPED_ABI\n" +
         f"    if (flags & O_PATH) {{ int socket_fd=ng_socket_pathfd({directory},pathname,flags); if(socket_fd!=-2)return socket_fd; }}\n" +
-        f"    if ((flags & O_TMPFILE) == O_TMPFILE && ng_tmpfile_check({directory}, pathname, flags)) return -1;\n" +
         "#endif\n    " +
+        f"if ((flags & O_TMPFILE) == O_TMPFILE && ng_tmpfile_check({directory}, pathname, flags)) return -1;\n    " +
         "char guest[32]; if ((flags & O_NOFOLLOW ? ng_reference : ng_follow)(" + directory + """, pathname, guest)) pathname = guest;
     if (ng_path(pathname)) {
         mode_t mode = 0;
@@ -1643,7 +1642,10 @@ source = source.replace(spawn_mode, """        char ng_spawn_object[PATH_MAX];
         if (ng_object_fd < 0) ensure_exec_bit(elf_target, probe.mode);
         if (ng_object_fd < 0) prepare_static_program_ex(elf_target, 1);""")
 source = source.replace(spawn_args, spawn_args.replace("elf_target",
-    "ng_object_fd >= 0 ? ng_spawn_object : elf_target") + ";\n        if (ng_object_fd >= 0) ng_finish(ng_object_fd, 0)")
+    "ng_object_fd >= 0 ? ng_spawn_object : elf_target") + """;
+        if (!probe.android_interp && probe.e_machine == EM_AARCH64)
+            new_argv = ng_qt_argv(new_argv, elf_target, ld_lib_path, orig_ep, probe.mode);
+        if (ng_object_fd >= 0) ng_finish(ng_object_fd, 0)""")
 direct_loader = "                prepare_static_program(static_elf); // ld.so is a static program itself"
 spawn_static = "        if (in_root && probe.is_elf && !probe.is_dynamic) prepare_static_program(elf_target);"
 retry_chmod = "EACCES && chmod(ld_so, 0755) == 0"
@@ -1669,7 +1671,7 @@ anchor = "    if (static_elf) prepare_static_program(static_elf);"
 # interpreter handling separate and never instrument Linux Go files in place.
 go_exec = "static int ddnatv_execve(const char *filename, char *const argv[], char *const envp[], int depth) {"
 assert source.count(go_exec) == 1
-source = source.replace(go_exec, '#include "../go-guest.c"\n' + exec_root + go_exec)
+source = source.replace(go_exec, '#include "../private-qt.c"\n#include "../go-guest.c"\n' + exec_root + go_exec)
 for call, guard in (
     ("char **new_env = ensure_hook_in_envp(envp, elf_target, ld_lib_path);", "new_env"),
     ("                              : clean_env_for_system(orig_ep);", "new_envp")
@@ -1746,7 +1748,9 @@ source=source.replace(go_launch, """
                                                probe.runpath[0]!=0,probe.jemalloc);
                 if (ng_go)
                     return ng_go_exec(orig_execve, ld_so, elf_target, ld_lib_path, argv, envp);
-""" + go_launch)
+""" + go_launch + """
+                if (ng_linux)
+                    new_argv = ng_qt_argv(new_argv, elf_target, ld_lib_path, envp, probe.mode);""")
 source = source.replace("        prepare_static_program_ex(elf_target, 1); // a Go program",
                         "        if (probe.android_interp) prepare_static_program_ex(elf_target, 1); // a Go program")
 index = source.index("    return pid;", source.index("pid_t pid = orig_fork();"))

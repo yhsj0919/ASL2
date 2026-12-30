@@ -1,0 +1,203 @@
+--- a/hw/xwayland/xwayland-window.h
++++ b/hw/xwayland/xwayland-window.h
+@@ -63,6 +63,10 @@
+     struct xdg_surface *xdg_surface;
+     struct xdg_toplevel *xdg_toplevel;
+     struct xdg_popup *xdg_popup;
++    Bool asl_has_parent;
++    Bool asl_maximized;
++    Atom asl_maximized_state;
++    OsTimerPtr asl_maximized_timer;
+ 
+     /* Top-level window for the Wayland surface:
+      * - With rootful, the root window itself
+@@ -115,6 +119,7 @@
+ 
+ Bool is_surface_from_xwl_window(struct wl_surface *surface);
+ 
++void xwl_window_schedule_maximize(struct xwl_window *xwl_window);
+ void xwl_window_update_property(struct xwl_window *xwl_window,
+                                 PropertyStateRec *propstate);
+ Bool xwl_window_is_toplevel(WindowPtr window);
+--- a/hw/xwayland/xwayland-window.c
++++ b/hw/xwayland/xwayland-window.c
+@@ -1314,6 +1314,137 @@
+     xwl_window_surface_leave
+ };
+ 
++/* Fusion has no X11 window manager. A ConfigureNotify by itself leaves
++ * client-side decorations in the restored state even when every pixel
++ * belongs to the window. Never manage popups, transients or dialogs. */
++static Bool
++asl_main_toplevel(struct xwl_window *xwl_window)
++{
++    WindowPtr window = xwl_window->toplevel;
++    PropertyPtr transient = NULL;
++    if (!window || window->overrideRedirect || !xwl_window->xdg_toplevel ||
++        xwl_window->asl_has_parent || asl_startup_dialog(xwl_window))
++        return FALSE;
++    return dixLookupProperty(&transient, window, XA_WM_TRANSIENT_FOR,
++                             serverClient, DixReadAccess) == BadMatch;
++}
++
++static void
++asl_publish_maximized(struct xwl_window *xwl_window, Atom state, Bool maximized)
++{
++    WindowPtr window = xwl_window->toplevel;
++    Atom horz = MakeAtom("_NET_WM_STATE_MAXIMIZED_HORZ",
++                         strlen("_NET_WM_STATE_MAXIMIZED_HORZ"), TRUE);
++    Atom vert = MakeAtom("_NET_WM_STATE_MAXIMIZED_VERT",
++                         strlen("_NET_WM_STATE_MAXIMIZED_VERT"), TRUE);
++    if (!state || !horz || !vert)
++        return;
++
++    PropertyPtr prop = NULL;
++    int rc = dixLookupProperty(&prop, window, state, serverClient, DixReadAccess);
++    if (rc != BadMatch && (rc != Success || !prop ||
++                           prop->type != XA_ATOM || prop->format != 32))
++        return;
++
++    /* X11 format 32 is CARD32 even on LP64. Retain unrelated client
++     * hints (MODAL, ABOVE, SKIP_TASKBAR, ...) and their relative order. */
++    size_t count = prop ? prop->size : 0;
++    const CARD32 *current = prop ? prop->data : NULL;
++    unsigned nx = 0, ny = 0;
++    for (size_t i = 0; i < count; i++) {
++        nx += current[i] == horz;
++        ny += current[i] == vert;
++    }
++    if (nx == (unsigned) maximized && ny == (unsigned) maximized) {
++        xwl_window->asl_maximized = maximized;
++        return; /* No redundant PropertyNotify on resize or focus. */
++    }
++    if (count > INT32_MAX / sizeof(CARD32) - 2)
++        return;
++    CARD32 *next = calloc(count + 2, sizeof(*next));
++    if (!next)
++        return;
++    size_t n = 0;
++    for (size_t i = 0; i < count; i++) {
++        if (current[i] != horz && current[i] != vert)
++            next[n++] = current[i];
++    }
++    if (maximized) {
++        next[n++] = horz;
++        next[n++] = vert;
++    }
++    rc = dixChangeWindowProperty(serverClient, window, state, XA_ATOM, 32,
++                                 PropModeReplace, n, next, TRUE);
++    free(next);
++    if (rc == Success)
++        xwl_window->asl_maximized = maximized;
++}
++
++/* PropertyDelete can arrive while GetProperty is still reading the old
++ * value. Re-read after dispatch instead of mutating it inside the callback.
++ * Fold bursts into one check per window and suppress our own PropertyNotify. */
++static CARD32
++asl_recheck_maximized(OsTimerPtr timer, CARD32 now, void *data)
++{
++    struct xwl_window *xwl_window = data;
++    Atom state = xwl_window->asl_maximized_state;
++    TimerFree(timer);
++    xwl_window->asl_maximized_timer = NULL;
++    if (state && asl_main_toplevel(xwl_window)) {
++        xwl_window->asl_maximized_state = None;
++        asl_publish_maximized(xwl_window, state, TRUE);
++        xwl_window->asl_maximized_state = state;
++    }
++    return 0;
++}
++
++void
++xwl_window_schedule_maximize(struct xwl_window *xwl_window)
++{
++    if (!xwl_window->asl_maximized_timer)
++        xwl_window->asl_maximized_timer =
++            TimerSet(NULL, 0, 16, asl_recheck_maximized, xwl_window);
++}
++
++static void
++asl_cancel_maximize_check(struct xwl_window *xwl_window)
++{
++    xwl_window->asl_maximized_state = None;
++    if (xwl_window->asl_maximized_timer) {
++        TimerFree(xwl_window->asl_maximized_timer);
++        xwl_window->asl_maximized_timer = NULL;
++    }
++}
++
++static void
++asl_sync_maximized(struct xwl_window *xwl_window, struct wl_array *states)
++{
++    uint32_t *p;
++    Bool maximized = FALSE;
++    wl_array_for_each(p, states) {
++        if (*p == XDG_TOPLEVEL_STATE_FULLSCREEN) {
++            maximized = FALSE;
++            break;
++        }
++        if (*p == XDG_TOPLEVEL_STATE_MAXIMIZED)
++            maximized = TRUE;
++    }
++
++    /* Host intent is separate from the last successful X11 write. Explicit
++     * restore/fullscreen must cancel pending repairs even if clearing fails. */
++    asl_cancel_maximize_check(xwl_window);
++    if ((!maximized && !xwl_window->asl_maximized) ||
++        !asl_main_toplevel(xwl_window))
++        return;
++
++    Atom state = MakeAtom("_NET_WM_STATE", strlen("_NET_WM_STATE"), TRUE);
++    if (!state)
++        return;
++    asl_publish_maximized(xwl_window, state, maximized);
++    if (maximized)
++        xwl_window->asl_maximized_state = state;
++}
++
+ static void
+ xdg_toplevel_handle_configure(void *data,
+                               struct xdg_toplevel *xdg_toplevel,
+@@ -1337,6 +1468,12 @@
+             asl_fixed_auxiliary(window, &fixed_width, &fixed_height)) {
+             width = fixed_width;
+             height = fixed_height;
++        } else if (getenv("ASL_XWAYLAND_ROOTLESS_XDG") &&
++                   getenv("ASL_XWAYLAND_KEEP_HOST_SIZE") &&
++                   (xwl_window->asl_maximized || xwl_window->asl_maximized_state ||
++                    (width > 0 && width <= UINT16_MAX &&
++                     height > 0 && height <= UINT16_MAX))) {
++            asl_sync_maximized(xwl_window, states);
+         }
+ 
+         XID size[] = {
+@@ -1660,6 +1797,7 @@
+                 goto err_surf;
+             if (owner && owner->xdg_toplevel) {
+                 int width, height;
++                xwl_window->asl_has_parent = TRUE;
+                 xdg_toplevel_set_parent(xwl_window->xdg_toplevel, owner->xdg_toplevel);
+                 if (asl_fixed_auxiliary(window, &width, &height)) {
+                     xdg_toplevel_set_min_size(xwl_window->xdg_toplevel, width, height);
+@@ -2055,6 +2193,7 @@
+     WindowPtr window = xwl_window->toplevel;
+     ScreenPtr screen = xwl_screen->screen;
+ 
++    asl_cancel_maximize_check(xwl_window);
+     compUnredirectWindow(serverClient, window, CompositeRedirectManual);
+ 
+     xorg_list_for_each_entry(xwl_seat, &xwl_screen->seat_list, link) {
+--- a/hw/xwayland/xwayland-screen.c
++++ b/hw/xwayland/xwayland-screen.c
+@@ -178,6 +178,10 @@
+ 
+     if (rec->prop->propertyName == xwl_screen->allow_commits_prop)
+         xwl_window_update_property(xwl_window, rec);
++    else if (xwl_window->asl_maximized_state &&
++             rec->prop->propertyName == xwl_window->asl_maximized_state &&
++             rec->win == xwl_window->toplevel)
++        xwl_window_schedule_maximize(xwl_window);
+ }
+ 
+ #ifdef XACE

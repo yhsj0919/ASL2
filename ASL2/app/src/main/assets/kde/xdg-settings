@@ -1,0 +1,47 @@
+#!/bin/sh
+# Plasma 6 的 xdg-settings 为一次默认浏览器变更依次注册 HTTP、HTTPS、HTML。
+# 保留原程序的写入、回读、失败回滚和退出码。只在这一次事务里合并缓存通知。
+# 只去掉自身，保留应用自行调整的 PATH 顺序，防止透传时再次进入本脚本。
+case "$PATH" in /run/ng-display/bin:*) first=yes ;; *) first=no ;; esac
+search=:$PATH:
+while [ "${search#*:/run/ng-display/bin:}" != "$search" ]; do
+    search=${search%%:/run/ng-display/bin:*}:${search#*:/run/ng-display/bin:}
+done
+PATH=${search#:}
+PATH=${PATH%:}
+PATH=${PATH:-/usr/bin}
+export PATH
+if [ "$first" != yes ] || [ "$#" != 3 ] || [ "$1" != set ] || [ "$2" != default-web-browser ] ||
+   [ "${KDE_SESSION_VERSION:-}" != 6 ] || [ "${XDG_CURRENT_DESKTOP:-}" != KDE ]; then
+    exec xdg-settings "$@"
+fi
+case "$(command -v xdg-settings)" in
+    /usr/bin/xdg-settings|/usr/sbin/xdg-settings) ;;
+    *) exec xdg-settings "$@" ;;
+esac
+case "$(command -v kbuildsycoca6)" in
+    /usr/bin/kbuildsycoca6|/usr/sbin/kbuildsycoca6) ;;
+    *) exec xdg-settings "$@" ;;
+esac
+# 有些旧版查询通过 KService 读取缓存，每次写后必须马上刷新。
+if command -v ktraderclient6 >/dev/null || command -v ktraderclient >/dev/null ||
+   [ ! -d "${XDG_RUNTIME_DIR:-}" ]; then
+    exec xdg-settings "$@"
+fi
+batch=$(mktemp -d "$XDG_RUNTIME_DIR/xdg-refresh.XXXXXXXX") || exec xdg-settings "$@"
+finish_batch() {
+    trap - 0 HUP INT TERM
+    if [ -f "$batch/dirty" ]; then
+        # 原工具已完成写入和回读。关掉继承的管道，避免 GUI 等到索引结束。
+        # 同一普通用户、同一进程树内调用发行版工具，不借用宿主或桌面服务权限。
+        kbuildsycoca6 </dev/null >/dev/null 2>&1 &
+        rm -f "$batch/dirty"
+    fi
+    rmdir "$batch"
+}
+trap finish_batch 0
+trap 'exit 129' HUP
+trap 'exit 130' INT
+trap 'exit 143' TERM
+NG_XDG_BATCH="$batch" PATH="/run/ng-display/refresh:$PATH" xdg-settings "$@"
+exit $?

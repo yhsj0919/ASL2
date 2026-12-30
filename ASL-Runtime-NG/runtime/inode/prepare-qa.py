@@ -22,7 +22,7 @@ INPUTS = (
     "adapter.c", "dynamic-unix.c", "static-ng.c", "acl.c", "transaction.c", "identity-ng.c", "root.c",
     "store.c", "integrate.py", "glibc-start.c", "glibc-arm64.map", "directory-view.c", "dladdr-view.c", "namespace-fd.c", "namespace-ng.c",
     "scoped-root.c", "session-device.c", "guest-namespace-test.c", "go-exec.c",
-    "go-guest.c", "go-sockets.c", "guest-netlink.c", "guest-netview.c", "guest-mount.c",
+    "go-guest.c", "private-qt.c", "go-sockets.c", "guest-netlink.c", "guest-netview.c", "guest-mount.c",
     "../android/tree_client.h", "../android/tree_protocol.h",
 )
 

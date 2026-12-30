@@ -45,13 +45,15 @@ for path, digest in {
     if hashlib.sha256(path.read_bytes()).hexdigest() != digest:
         raise ValueError(f"Unexpected X11 input digest for {path.name}")
 
-# 旧 deb 不传递模态和装饰两个独立标记，不能静默混入新版窗口组件。
+# 旧 deb 不传递模态、装饰和最大化状态，不能静默混入新版窗口组件。
 if not server.is_file():
     raise FileNotFoundError("请先在 ARM64 Ubuntu 执行 runtime/x11/build-xwayland.sh，设置 ASL_XWAYLAND_BIN 指向生成的 Xwayland")
 binary = server.read_bytes()
 if (binary[:6] != b"\x7fELF\x02\x01" or binary[18:20] != b"\xb7\x00" or
-        b"org.asl.Xwayland.dialog.server-frame\0" not in binary or b"_NET_WM_STATE_MODAL\0" not in binary):
-    raise ValueError("需要支持独立对话框装饰的 ARM64 Xwayland")
+        any(marker not in binary for marker in (
+            b"org.asl.Xwayland.dialog.server-frame\0", b"_NET_WM_STATE_MODAL\0",
+            b"_NET_WM_STATE_MAXIMIZED_HORZ\0", b"_NET_WM_STATE_MAXIMIZED_VERT\0"))):
+    raise ValueError("请重建支持独立对话框装饰与最大化状态同步的 ARM64 Xwayland")
 # 固定压缩头时间，避免相同文件每次构建都触发版本替换。
 with gzip.GzipFile(filename=output / "xwayland-24.1.15.bundle", mode="wb", mtime=0) as stream:
     with tarfile.open(fileobj=stream, mode="w") as component:

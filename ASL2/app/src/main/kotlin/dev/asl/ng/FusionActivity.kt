@@ -1127,7 +1127,10 @@ open class FusionActivity : WaylandActivity() {
                     val runtime = if (acceptance && intent.getBooleanExtra("qaUseSpaceDriver", false))
                         Fusion(space, dev.asl.ng.runtime.ComponentVersions.DriverPolicy.SPACE_SELECTION)
                     else Fusion(space, SpaceInitialization.driverPolicy, selectedGraphics(space))
-                    val token = if (this is KdeDesktopActivity && intent.getBooleanExtra("plasma", true)) KdeBrowser.prepare(space, dir) else null
+                    val token = if (this is KdeDesktopActivity && intent.getBooleanExtra("plasma", true)) {
+                        KdeDesktopActivity.prepareSessionTools(this, space, dir)
+                        KdeBrowser.prepare(space, dir)
+                    } else null
                     runtime.start(command, dir, acceptance, x11 || desktopX11, inputSocket, sessionDpi(),
                         intent.getLongExtra("accountUid", -1)) {
                         sessionEnvironment(space, dir, it)
@@ -1136,7 +1139,8 @@ open class FusionActivity : WaylandActivity() {
                         process = child
                         if (stopped) child.stop()
                         val browser = if (token != null)
-                            KdeBrowser(dir, runtime, sessionDpi(), intent.getLongExtra("accountUid", -1), pulseServer, videoBridge?.environment.orEmpty(), token)
+                            KdeBrowser(dir, runtime, sessionDpi(), intent.getLongExtra("accountUid", -1),
+                                pulseServer, videoBridge?.environment.orEmpty(), token, acceptance)
                         else null
                         browser.use { readGuestOutput(child, it) }
                         val outcome = child.await()

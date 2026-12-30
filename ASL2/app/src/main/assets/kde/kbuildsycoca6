@@ -1,0 +1,14 @@
+#!/bin/sh
+# 仅 xdg-settings 的子进程临时可见。手动重建、有参数、无法排队一律同步执行。
+if [ "$#" = 0 ]; then
+    case "${NG_XDG_BATCH:-}" in
+        "$XDG_RUNTIME_DIR"/xdg-refresh.????????)
+            if touch "$NG_XDG_BATCH/dirty"; then exit 0; fi ;;
+    esac
+fi
+case "$PATH" in
+    /run/ng-display/refresh:*) PATH=${PATH#*:} ;;
+    *) exec /usr/bin/kbuildsycoca6 "$@" ;;
+esac
+export PATH
+exec kbuildsycoca6 "$@"
