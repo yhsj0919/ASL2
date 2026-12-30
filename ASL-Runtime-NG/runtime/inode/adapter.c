@@ -33,6 +33,21 @@ static int ng_remove_count(int fd, const char *key) {
 #define NG_REMOVE_COUNT ng_remove_count
 #define NG_STORE_FSTAT(fd,st) call_orig_syscall(SYS_fstat, fd, (unsigned long)(st), 0, 0, 0, 0)
 #define NG_STORE_READLINK(dir,name,buf,n) call_orig_syscall(SYS_readlinkat, dir, (unsigned long)(name), (unsigned long)(buf), n, 0, 0)
+#ifdef NG_SCOPED_ABI
+// 只用于锁内已经解析出一个名字的操作。不能用它判断文件存在、授权，
+// 也不能用于已脱离目录的打开 FD。旧监督器或受限子域保留原计数流程。
+static int ng_session_single(int names, const char *id) {
+    if (!ng_display_session || ng_status_origin) return 0;
+    int saved = errno;
+    struct stat st;
+    int single = !NG_STORE_FSTAT(names, &st) &&
+        call_orig_syscall(SYS_prctl, NG_FS_CONTROL, NG_FS_SINGLE_NAME,
+                          st.st_dev, st.st_ino, strtoull(id, NULL, 16), 0) == 1;
+    errno = saved;
+    return single;
+}
+#define NG_STORE_SINGLE ng_session_single
+#endif
 #define openat ng_store_open
 #define unlinkat(dir, name, flags) call_orig_syscall(SYS_unlinkat, dir, (unsigned long)(name), flags, 0, 0, 0)
 #include "store.c"
@@ -41,6 +56,7 @@ static int ng_remove_count(int fd, const char *key) {
 #undef NG_REMOVE_COUNT
 #undef NG_STORE_FSTAT
 #undef NG_STORE_READLINK
+#undef NG_STORE_SINGLE
 
 // QA mount. Keep internal objects separate from the guest-visible names.
 static int ng_path(const char *path) {
@@ -110,7 +126,12 @@ static int ng_stat_count(int names, int fd, const char *pin, const char *id) {
     ssize_t n = ng_attr_read(fd, pin, count_key, &count, sizeof(count));
     if (n == sizeof(count) && count > 0) return count;
     if (n < 0 && errno != ENODATA && errno != ENOTSUP) return -1;
-    count = ng_count(names, id);
+    int single = 0;
+#ifdef NG_SCOPED_ABI
+    // 只有路径查询持有已解析名字和 O_PATH pin，fstat 的 pin 为 NULL。
+    single = pin && ng_session_single(names, id);
+#endif
+    count = single ? 1 : ng_count(names, id);
     if (count > 0) {
         int saved = errno;
         ng_attr_write(fd, pin, count_key, &count, sizeof(count), 0);

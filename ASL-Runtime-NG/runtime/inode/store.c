@@ -31,7 +31,7 @@ static const char count_key[] = "user.ng.nlink.v1";
 // Invalidate under the names lock before publishing another name for an
 // existing object. A crash here can only force a fresh scan. New objects
 // have fresh, unique IDs and cannot add a reference to an existing object.
-static const char alias_key[] = "user.ng.alias.v1";
+#include "alias-index.h"
 
 static int valid_name(const char *name) {
     if (!*name || strchr(name, '/') || !strcmp(name, ".") || !strcmp(name, "..")) {
@@ -295,16 +295,7 @@ static int ng_link(struct ng_store *store, const char *from, const char *to) {
 //   ng_link 是唯一新增已有 ID 别名的入口，发布前必须先移除 alias_key。
 // 因此同一代内，即使对象由其他进程新建，没有命中多名集合也可安全删除。
 // 命中、缓存不可用或代际变化仍完整计数，绝不依据客体可写的 count_key。
-// 受监督路径继续使用独立的逐 token 缓存。
-enum { NG_ID_COLUMNS = 4, NG_ID_BYTES = 32768 };
-typedef unsigned char ng_id_bits[NG_ID_COLUMNS][NG_ID_BYTES];
-struct ng_removals {
-    dev_t device;
-    ino_t directory;
-    int ready;
-    uint64_t generation[2];
-    ng_id_bits seen, aliases;
-};
+// 受监督图形会话可以查询本会话只读索引，无可靠结论仍使用逐 token 缓存。
 #ifndef NG_SCOPED_ABI
 static struct ng_removals ng_batch;
 static unsigned char ng_batch_busy;
@@ -347,24 +338,6 @@ static void ng_removals_release(struct ng_removals *batch, int success) {
     if (!batch) return;
     batch->ready = success;
     __atomic_clear(&ng_batch_busy, __ATOMIC_RELEASE);
-}
-
-// 保持原来的 256 KiB 总预算。随机 ID 每隔 16 位取 18 位索引到一列。
-// seen 全部命中才加入 aliases，第二次遇到同一 ID 时一定命中。
-// 两级位图都只置位，碰撞至多使本可直接删除的对象回退到完整扫描。
-static int ng_id_present(ng_id_bits bits, uint64_t key, int insert) {
-    int present = 1;
-    for (unsigned i = 0; i < NG_ID_COLUMNS; ++i) {
-        unsigned char *byte = &bits[i][(key >> 3) & (NG_ID_BYTES - 1)];
-        unsigned mask = 1u << (key & 7);
-        if (!(*byte & mask)) {
-            if (!insert) return 0;
-            *byte |= mask;
-            present = 0;
-        }
-        key = (key >> 16) | (key << 48);
-    }
-    return present;
 }
 
 static void ng_record_name(struct ng_removals *batch, const char *id) {
@@ -427,6 +400,10 @@ static int ng_count_locked(int names, const char *id, const char *removing,
                            struct ng_removals *populate) {
 #ifdef NG_SCOPED_ABI
     (void)populate;
+#ifdef NG_STORE_SINGLE
+    // removing 只由持排他锁且刚完成 ng_resolve 的 ng_unlink 提供。
+    if (removing && NG_STORE_SINGLE(names, id)) return 1;
+#endif
 #endif
     int fd = openat(names, ".", O_RDONLY | O_DIRECTORY | O_CLOEXEC);
     if (fd < 0) return -1;

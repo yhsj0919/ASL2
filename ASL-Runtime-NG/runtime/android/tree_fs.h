@@ -151,6 +151,10 @@ static long fs_request(struct ng_tree *tree, struct ng_task *task, const struct 
     const uint64_t op = i->seccomp.args[1];
     switch (op) {
     case NG_FS_DISPLAY: return tree->fs_display;
+    case NG_FS_SINGLE_NAME:
+        if (!tree->fs_display || task->user || fs_locked(task)) return -EACCES;
+        return ng_alias_unique(tree->aliases, i->seccomp.args[2],
+                               i->seccomp.args[3], i->seccomp.args[4]);
     case NG_FS_STACK_TOP:
     case NG_FS_STACK_LIMIT: {
         /* libc reads self/maps to find the initial thread's grow-down VMA.

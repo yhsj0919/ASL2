@@ -1,6 +1,7 @@
 #pragma once
 
 #include "tree_protocol.h"
+#include "tree_alias.h"
 #include <android/log.h>
 #include <poll.h>
 #include <sys/ptrace.h>
@@ -81,6 +82,7 @@ struct ng_tree {
     unsigned ns_created, ns_released, ns_exports, ns_deferred;
     unsigned fs_created, fs_released, fs_denied;
     int fs_listener, fs_display;
+    struct ng_alias_snapshot *aliases;
     struct stat proc_anchor;
     int ns_enabled, ns_dirty, ns_wait;
     uint64_t sequence;
@@ -1152,6 +1154,7 @@ static int watch_tree(pid_t root, int port, int identity, const sigset_t *watche
                    PTRACE_O_TRACESECCOMP | PTRACE_O_TRACESYSGOOD;
     if (ptrace(PTRACE_SEIZE, root, NULL, (void *)options) < 0) goto fail;
     attached = 1;
+    if (tree.fs_display) tree.aliases = ng_alias_snapshot_open(getenv("DDNATV_ROOT"));
     char ready = 1;
     if (send(port, &ready, 1, MSG_NOSIGNAL) != 1) goto fail;
     struct pollfd events[] = {{signals, POLLIN, 0}, {control ? port : -1, POLLIN, 0},
@@ -1194,6 +1197,7 @@ static int watch_tree(pid_t root, int port, int identity, const sigset_t *watche
         if (events[1].revents & (POLLHUP | POLLERR)) events[1].fd = -1;
     }
     close(signals);
+    ng_alias_snapshot_close(tree.aliases);
     if (tree.fs_listener >= 0) close(tree.fs_listener);
     close(port);
     ns_finish(&tree);
@@ -1205,6 +1209,7 @@ static int watch_tree(pid_t root, int port, int identity, const sigset_t *watche
     return 0;
 fail: {
         int saved = errno;
+        ng_alias_snapshot_close(tree.aliases);
         TREE_LOG("error root=%d attached=%d errno=%d", root, attached, saved);
         close(port);
         if (!attached) {

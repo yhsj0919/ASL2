@@ -76,7 +76,7 @@ def approved = [
  '../.stage/assets/asl-components/g2-mesa.bundle': '7b6c0870d934240d93a8b5102d4c63b0203dfd04e40a0def65e8ac30edca7a2a',
  '../../ASL-Runtime-NG/runtime/inode/jniLibs/arm64-v8a/libng-hook.so': 'ada83268756bf960cea4968f162aaaaf424e739c1edad69ced8db782fa40bf15',
  '../../ASL-Runtime-NG/runtime/inode/jniLibs/arm64-v8a/libng-sysv.so': 'e0df5e2b59173593dbe13ee75c28c57995dacb8716b72ce2316d0a57092a8ff6',
- '../../ASL-Runtime-NG/runtime/inode/jniLibs/arm64-v8a/libng-scoped.so': '4eb1910402f18c96144896be9f700354f4a38b1a8b83eac2e0e698093423af56',
+ '../../ASL-Runtime-NG/runtime/inode/jniLibs/arm64-v8a/libng-scoped.so': '969697c587990a42475d18c2d5c8358a1fe70dc10853bed43ebff5210c6bb6cd',
  // MUSL-04: 进程内模块与同批 NG hook 一起验收，缺失或替换时阻止发布。
  '../../ASL-Runtime-NG/runtime/inode/jniLibs/arm64-v8a/libng-musl.so': 'dc21909a9b273c519d72abc085164af8f19054c482af1d570499d69d23dfe84e',
 ].collectEntries { path, digest -> [(file(path)):digest] }
