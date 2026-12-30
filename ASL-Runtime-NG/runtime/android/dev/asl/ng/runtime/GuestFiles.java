@@ -16,7 +16,7 @@ import java.util.Arrays;
 import java.util.List;
 import java.util.regex.Pattern;
 
-/** Read-only catalog view. The launcher uses the guest path, never the private inode path. */
+/** 客体文件查询及安装目录的元数据处理，路径逐级固定，不借助客体中的符号链接写入。 */
 final class GuestFiles {
     private GuestFiles() {}
     private static final String REF = ".ng-ref-";
@@ -30,6 +30,10 @@ final class GuestFiles {
 
         byte[] readPrefix(int limit) throws IOException {
             return read(limit, false);
+        }
+
+        byte[] readFully(int limit) throws IOException {
+            return read(limit, true);
         }
 
         List<String> readLines(int limit) throws IOException {
@@ -61,14 +65,83 @@ final class GuestFiles {
         return visit(space, absolute, followLinks, (regular, fd, size) -> regular);
     }
 
-    private interface Reader<T> {
+    // 只在固定目录描述符上枚举，防止客体把中间目录调换成宿主链接。
+    // 仅返回名称，读取内容仍需逐个调用 readPublic 复核类型和权限。
+    static List<String> publicDirectories(LinuxSpace space, String... components) throws IOException {
+        var pinnedDirs = new ArrayList<ParcelFileDescriptor>();
+        try {
+            var dir = open(space.guestRoot().getPath(), true);
+            pinnedDirs.add(dir);
+            for (String name : components) {
+                if (!name.matches("[A-Za-z0-9_-]+")) throw new IOException("无效的目录名");
+                dir = open(pinned(dir) + "/" + name, true);
+                pinnedDirs.add(dir);
+            }
+            var names = new ArrayList<String>();
+            try (var entries = java.nio.file.Files.newDirectoryStream(java.nio.file.Path.of(pinned(dir)))) {
+                int count = 0;
+                for (var entry : entries) {
+                    if (++count > 4096) throw new IOException("客体目录过大");
+                    if (java.nio.file.Files.isDirectory(entry, java.nio.file.LinkOption.NOFOLLOW_LINKS))
+                        names.add(entry.getFileName().toString());
+                }
+            }
+            names.sort(String::compareTo);
+            return names;
+        } catch (ErrnoException e) {
+            if (e.errno == OsConstants.ENOENT) return List.of();
+            throw new IOException("客体目录不可读", e);
+        } finally {
+            for (var fd : pinnedDirs) fd.close();
+        }
+    }
+
+    interface Reader<T> {
         T read(Regular current, ParcelFileDescriptor fd, long size) throws IOException, ErrnoException;
+    }
+
+    // 归档可能远大于目录扫描允许的一次读取量。固定已经校验过的普通文件，
+    // 允许按偏移分段读，不能把某个账号私有的文件发布到全空间语言缓存。
+    static <T> T readPublic(LinuxSpace space, String path, Reader<T> reader) throws IOException {
+        return visit(space, path, true, (file, fd, size) ->
+                (file.mode() & 0004) != 0 && (file.access() & 4) != 0
+                        ? reader.read(file, fd, size) : null);
     }
 
     // Android's public Os API does not expose openat. Pin the parent for every
     // single-component operation and never let the kernel follow a guest link.
     private static String pinned(ParcelFileDescriptor fd) {
         return "/proc/self/fd/" + fd.getFd();
+    }
+
+    // 离线组件只带文件，不带它们隐含的父目录。Android 创建的私有目录
+    // 留在宿主的 0700 模式，另记客体公共目录的 0755。否则 apt 后装的
+    // 头文件即使是 0644，普通用户也无法穿过此前创建的父目录。
+    static void publicLayerDirectory(java.nio.file.Path root, java.nio.file.Path relative) throws IOException {
+        if (relative.isAbsolute() || relative.toString().isEmpty()) throw new IOException("无效的组件目录");
+        var handles = new ArrayList<ParcelFileDescriptor>();
+        try {
+            var dir = open(root.toString(), true);
+            handles.add(dir);
+            for (var part : relative) {
+                String name = part.toString();
+                if (name.equals(".") || name.equals("..")) throw new IOException("无效的组件目录");
+                dir = open(pinned(dir) + "/" + name, true);
+                handles.add(dir);
+            }
+            String path = pinned(dir);
+            if ((Os.stat(path).st_mode & 07777) != 0700) return;
+            // 旧组件用 Files.createDirectory，没有写入客体属性。任何已有
+            // 属主、权限或 ACL 都优先，XATTR_CREATE 也防止覆盖并发 chmod。
+            for (String key : Os.listxattr(path))
+                if (key.startsWith("user.ng.") || key.startsWith("system.posix_acl_")) return;
+            Os.setxattr(path, "user.ng.mode.v1",
+                    ByteBuffer.allocate(4).order(ByteOrder.LITTLE_ENDIAN).putInt(0755).array(), 1);
+        } catch (ErrnoException e) {
+            if (e.errno != OsConstants.EEXIST) throw new IOException("组件目录权限初始化失败", e);
+        } finally {
+            for (var fd : handles) fd.close();
+        }
     }
 
     private static ParcelFileDescriptor open(String path, boolean directory) throws ErrnoException, IOException {

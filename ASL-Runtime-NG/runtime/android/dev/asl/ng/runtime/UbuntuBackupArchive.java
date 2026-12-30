@@ -176,12 +176,20 @@ final class UbuntuBackupArchive {
     }
 
     static void extract(InputStream input, Path root, boolean imageLayer, String distro) throws IOException {
+        extract(input, root, imageLayer, distro, null);
+    }
+
+    static void extract(InputStream input, Path root, boolean imageLayer, String distro,
+                        java.util.function.IntConsumer progress) throws IOException {
         var links = new LinkedHashMap<Path, Path>();
         var hardLinks = new LinkedHashMap<Path, Path>();
         var metadata = new ArrayList<Metadata>();
         var seen = new HashSet<Path>();
         long available = imageLayer ? Long.MAX_VALUE : new android.os.StatFs(root.toString()).getAvailableBytes();
-        try (var gzip = new GZIPInputStream(input);
+        var buffered = new java.io.BufferedInputStream(input);
+        try (InputStream gzip = imageLayer && isXz(buffered)
+                ? new org.tukaani.xz.XZInputStream(buffered, 131072)
+                : new GZIPInputStream(buffered);
              var tar = new TarArchiveInputStream(gzip)) {
             for (var entry = tar.getNextEntry(); entry != null; entry = tar.getNextEntry()) {
                 LinuxSpace.snapshotCheckpoint();
@@ -193,6 +201,7 @@ final class UbuntuBackupArchive {
                     continue;
                 }
                 if (!seen.add(path)) throw new IOException("Duplicate backup entry: " + entry.getName());
+                if (progress instanceof GuestImages.Progress ui) ui.entries(seen.size());
                 metadata.add(new Metadata(path, entry.getMode(), entry.getLongUserId(),
                         entry.getLongGroupId(), entry.getLastModifiedTime(), entry.getLastAccessTime(),
                         entry.isSymbolicLink()));
@@ -229,6 +238,16 @@ final class UbuntuBackupArchive {
             gzip.transferTo(java.io.OutputStream.nullOutputStream());
         }
         if (imageLayer) {
+            // ROOTFS-02: 无盘系统常将 /var 链到易清空的 /tmp，NG 的 inode 库必须持久化。
+            // 只对新镜像的这个精确布局建立独立 /var，不跟随任意链接，不改变备份恢复。
+            Path varDir = root.resolve("var");
+            Path target = links.get(varDir);
+            if (target != null && root.resolve(target).normalize().equals(root.resolve("tmp"))
+                    && !Files.exists(varDir, LinkOption.NOFOLLOW_LINKS)) {
+                links.remove(varDir);
+                metadata.removeIf(item -> item.path().equals(varDir));
+                Files.createDirectory(varDir);
+            }
             importObjects(root, metadata, hardLinks, links);
             return;
         }
@@ -282,7 +301,7 @@ final class UbuntuBackupArchive {
             Path path = item.path();
             if (item.symbolic() || hardLinks.containsKey(path)) continue;
             boolean object = Files.isRegularFile(path, LinkOption.NOFOLLOW_LINKS)
-                    && (targets.contains(path) || (item.mode() & 0400) == 0 || item.uid() != 0 || item.gid() != 0);
+                    && (targets.contains(path) || (item.mode() & 06000) != 0 || (item.mode() & 0400) == 0 || item.uid() != 0 || item.gid() != 0);
             if (object) {
                 String number = id();
                 ids.put(path, number);
@@ -295,8 +314,9 @@ final class UbuntuBackupArchive {
                     var bytes = java.nio.ByteBuffer.allocate(8).order(java.nio.ByteOrder.LITTLE_ENDIAN);
                     bytes.putInt((int)item.uid()).putInt((int)item.gid());
                     Os.setxattr(path.toString(), "user.ng.owner.v1", bytes.array(), 0);
+                    // Verified image layers retain file privilege bits in NG metadata only.
                     Os.setxattr(path.toString(), "user.ng.mode.v1", java.nio.ByteBuffer.allocate(4)
-                            .order(java.nio.ByteOrder.LITTLE_ENDIAN).putInt(item.mode() & 01777).array(), 0);
+                            .order(java.nio.ByteOrder.LITTLE_ENDIAN).putInt(item.mode() & (object ? 07777 : 01777)).array(), 0);
                 } catch (ErrnoException e) { throw new IOException(e); }
             }
             restoreMetadata(new Metadata(path, object ? 0600 : ownedDir ? 0700 : item.mode() & 01777, 0, 0,
@@ -364,6 +384,13 @@ final class UbuntuBackupArchive {
         } catch (InvalidPathException e) {
             throw new IOException("Invalid backup path", e);
         }
+    }
+
+    private static boolean isXz(java.io.BufferedInputStream input) throws IOException {
+        input.mark(6);
+        var magic = input.readNBytes(6);
+        input.reset();
+        return java.util.Arrays.equals(magic, org.tukaani.xz.XZ.HEADER_MAGIC);
     }
 
     private UbuntuBackupArchive() {}

@@ -402,7 +402,8 @@ public final class IsolationProbe {
         var pids = new ArrayList<String>();
         for (int depth = 0; depth < 3; depth++) {
             String line = reader.readLine();
-            if (line == null || !line.matches("node " + depth + " [1-9][0-9]* " + ids + " no/no/no"))
+            if (line == null) throw new IOException("进程树输出提前结束 depth=" + depth + " " + command.await());
+            if (!line.matches("node " + depth + " [1-9][0-9]* " + ids + " no/no/no"))
                 throw new IOException("进程树身份或访问控制异常 depth=" + depth + " output=" + line);
             String pid = line.split(" ")[2];
             List<String> status = Files.readAllLines(Path.of("/proc", pid, "status"));

@@ -13,7 +13,7 @@ internal object SoftwareTpm {
 
     fun configure(context: Context, space: LinuxSpace, enabled: Boolean) {
         if (enabled) {
-            if (!space.guestPath("/usr/bin/swtpm").canExecute() ||
+            if (!space.hasExecutable("/usr/bin/swtpm") ||
                 !space.guestPath("/usr/lib/aarch64-linux-gnu/libtss2-tcti-swtpm.so.0").isFile) {
                 if (space.id().distribution() != "ubuntu")
                     throw IOException("请先在此发行版安装 swtpm 和 tss2 的 swtpm 模块")

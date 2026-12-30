@@ -23,8 +23,19 @@ import top.yukonga.miuix.kmp.theme.MiuixTheme
 @Composable
 internal fun AptSourceSettings(space: LinuxSpace, modifier: Modifier = Modifier) {
     if (space.id().distribution() != "ubuntu") {
-        val tool = if (space.id().distribution() == "debian") "APT" else "DNF"
-        Text("此空间使用 $tool，请在终端管理软件源。Ubuntu 镜像仅对 Ubuntu 空间生效。", modifier)
+        val tool = when (space.id().distribution()) {
+            "ubuntu24", "debian", "debian12", "kali" -> "APT"
+            "fedora", "rockylinux", "almalinux" -> "DNF"
+            "arch" -> "Pacman"
+            "void" -> "XBPS"
+            "suse" -> "Zypper"
+            "alpine", "chimera" -> "apk"
+            "gentoo" -> "Portage"
+            "openwrt" -> "opkg"
+            else -> null
+        }
+        val guidance = tool?.let { "请在终端使用 $it 管理软件源。" } ?: "请在终端管理软件源。"
+        Text("${guidance}图形化换源仅适用于 Ubuntu 26.04。", modifier)
         return
     }
     val context = LocalContext.current.applicationContext

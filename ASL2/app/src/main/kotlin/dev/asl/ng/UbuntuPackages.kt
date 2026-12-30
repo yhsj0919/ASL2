@@ -1,94 +1,46 @@
 package dev.asl.ng
 
 import android.content.Context
-import dev.asl.ng.runtime.GuestExecution
+import dev.asl.ng.runtime.GuestPackages
 import dev.asl.ng.runtime.LinuxSpace
 import java.io.IOException
-import java.io.OutputStream
-import java.nio.channels.FileChannel
-import java.nio.channels.OverlappingFileLockException
 import java.nio.file.Files
-import java.nio.file.LinkOption
-import java.nio.file.StandardCopyOption
-import java.nio.file.StandardOpenOption
 import java.util.function.Consumer
 
-// Only for ASL-owned, plain files. Resolve the guest parent, never the leaf.
-// A symlink may be an NG inode reference, which only the guest can replace.
-internal fun LinuxSpace.publishSpaceFile(path: String, write: (OutputStream) -> Unit) {
-    val parent = guestPath(path.substringBeforeLast('/')).toPath()
-    val name = path.substringAfterLast('/')
-    require(name.isNotEmpty() && name != "." && name != "..")
-    val target = parent.resolve(name)
-    Files.createDirectories(parent)
-    if (Files.isSymbolicLink(target)) throw IOException("拒绝写入符号链接：$name")
-    val pending = Files.createTempFile(parent, ".asl-", ".tmp")
-    try {
-        Files.newOutputStream(pending, StandardOpenOption.WRITE, LinkOption.NOFOLLOW_LINKS).use(write)
-        Files.move(pending, target, StandardCopyOption.ATOMIC_MOVE, StandardCopyOption.REPLACE_EXISTING)
-    } finally {
-        Files.deleteIfExists(pending)
-    }
-}
-
-/** Serializes APT operations in one guest across ASL processes. */
-internal class UbuntuPackages private constructor(private val space: LinuxSpace, private val progress: Consumer<String>) {
+/** Ubuntu 专用的软件源、维护脚本和本地 deb 安装策略。 */
+internal class UbuntuPackages private constructor(
+    private val space: LinuxSpace,
+    private val progress: Consumer<String>,
+    private val transaction: PackageTransaction,
+) {
     companion object {
         private const val CACHE = "/var/cache/asl-packages"
         private const val SOURCES = "$CACHE/ubuntu-arm64.sources"
+        // 第三方 deb 的维护脚本有时默认完整桌面环境已提供这些工具，但不会声明 Depends。
+        // 使用发行版软件源的原包，避免修改调用方脚本或从宿主拷贝不匹配的二进制。
+        val maintainerTools = mapOf(
+            "hexdump" to "bsdextrautils",
+            "readelf" to "binutils",
+            "update-desktop-database" to "desktop-file-utils",
+        )
 
         fun <T> transact(context: Context, space: LinuxSpace, progress: Consumer<String>,
                          work: UbuntuPackages.() -> T): T {
-            space.prepare()
-            val id = space.id()
-            require(id.distribution() == "ubuntu") { "这一软件包入口适用于 Ubuntu" }
-            val lock = context.filesDir.toPath().resolve(".asl-package-${id.distribution()}-${id.number()}.lock")
-            FileChannel.open(lock, StandardOpenOption.CREATE, StandardOpenOption.WRITE).use { channel ->
-                var waiting = false
-                while (true) {
-                    val guard = try { channel.tryLock() } catch (_: OverlappingFileLockException) { null }
-                    if (guard != null) return guard.use { UbuntuPackages(space, progress).work() }
-                    if (!waiting) progress.accept("正在等待该空间的软件包事务")
-                    waiting = true
-                    Thread.sleep(150)
-                }
+            require(space.id().distribution() == "ubuntu") { "这一软件包入口适用于 Ubuntu" }
+            return PackageTransaction.transact(context, space, progress) {
+                UbuntuPackages(space, progress, this).work()
             }
         }
     }
 
     fun refresh() {
         Files.createDirectories(space.guestPath("$CACHE/archives/partial").toPath())
-        // The image libc and its companion tools belong to the NG loader ABI.
-        // Package installation must not upgrade them as an incidental dependency.
-        run(listOf("/usr/bin/bash", "-c", """
-            set -eu
-            pending=$(mktemp "$CACHE/.preferences-XXXXXXXX")
-            trap 'rm -f -- "${'$'}pending"' EXIT
-            for package in libc6 libc-bin libc-gconv-modules-extra; do
-                version=${'$'}(dpkg-query -W -f='${'$'}{Version}' "${'$'}package" 2>/dev/null) || continue
-                printf 'Package: %s\nPin: version %s\nPin-Priority: 1001\n\n' "${'$'}package" "${'$'}version"
-            done > "${'$'}pending"
-            mv -fT -- "${'$'}pending" "$CACHE/runtime.preferences"
-        """.trimIndent()))
-        val system = listOf("/apex/com.android.conscrypt/cacerts", "/system/etc/security/cacerts")
-            .map { java.io.File(it) }
-            .firstNotNullOfOrNull { directory -> directory.listFiles()?.filter { it.isFile }?.takeIf { it.isNotEmpty() } }
-            ?: throw IOException("无法读取 Android 系统 CA")
-        space.publishSpaceFile("$CACHE/android-system-ca.pem") { output ->
-            var written = false
-            for (file in system.sortedBy { it.name }) {
-                val pem = file.readText(Charsets.US_ASCII).substringBefore("-----END CERTIFICATE-----")
-                if (pem.startsWith("-----BEGIN CERTIFICATE-----")) {
-                    output.write((pem + "-----END CERTIFICATE-----\n").toByteArray(Charsets.US_ASCII))
-                    written = true
-                }
-            }
-            if (!written) throw IOException("Android 系统 CA 为空")
-        }
+        GuestPackages.publish(space, "$CACHE/android-system-ca.pem", GuestPackages::writeSystemCa)
+        run(GuestPackages.downloaderAccess(CACHE))
         val config = readSources()
         val custom = config.custom.map(AptConfig::validate)
-        space.publishSpaceFile(SOURCES) { it.write(config.primary().toByteArray()) }
-        space.publishSpaceFile("$CACHE/parts/asl-custom.list") {
+        GuestPackages.publish(space, SOURCES) { it.write(config.primary().toByteArray()) }
+        GuestPackages.publish(space, "$CACHE/parts/asl-custom.list") {
             it.write(custom.joinToString("\n", postfix = "\n").toByteArray())
         }
         try {
@@ -144,43 +96,52 @@ internal class UbuntuPackages private constructor(private val space: LinuxSpace,
         repairDconfPaths()
     }
 
-    // A private Android umask used to leave the two package directories
-    // unsearchable for ordinary users. Never descend into local profiles.
-    fun repairDconfPaths() {
-        if (!space.guestPath("/etc/dconf").isDirectory) return
-        run(listOf("/bin/sh", "-ec", """
-            [ ! -L /etc/dconf ] || exit 0
-            for dir in /etc/dconf /etc/dconf/profile; do
-                [ -d "${'$'}dir" ] && [ ! -L "${'$'}dir" ] || continue
-                [ "$(stat -c '%u:%a' "${'$'}dir")" = 0:700 ] || continue
-                grep -Fqx "${'$'}dir" /var/lib/dpkg/info/ibus.list /var/lib/dpkg/info/libdconf1:arm64.list 2>/dev/null || continue
-                if dpkg-statoverride --list "${'$'}dir" >/dev/null; then continue; else
-                    [ "$?" -eq 1 ] || continue
-                fi
-                chmod 0755 "${'$'}dir"
+    // 用客体视图检查有效文件和执行位。宿主 File.isFile 无法解析 NG 的托管
+    // inode 和客体绝对链接。只接受内置清单，绝不把脚本输出直接当成包名。
+    private fun missingTools(): List<String> {
+        val probe = """
+            for tool do
+                path=/usr/bin/${'$'}tool
+                if [ ! -f "${'$'}path" ] || [ ! -x "${'$'}path" ]; then printf '%s\n' "${'$'}tool"; fi
             done
-        """.trimIndent()))
+        """.trimIndent()
+        val args = listOf("/bin/sh", "-ec", probe, "asl-check-tools") + maintainerTools.keys
+        space.startCommand(args, emptyMap()).use { cmd ->
+            cmd.input().close()
+            val names = cmd.output().bufferedReader().readLines()
+            if (!cmd.await().succeeded() || names.any { it !in maintainerTools })
+                throw IOException("无法检查软件包安装工具")
+            return names.distinct()
+        }
     }
 
-    private fun ensureServiceAccount(name: String, home: String, description: String) {
-        run(listOf("/usr/bin/bash", "-c", """
-            set -eu
-            /usr/sbin/groupadd --system --force "$1"
-            if ! getent passwd "$1" >/dev/null; then
-                /usr/sbin/useradd --system --no-create-home --home-dir "$2" --gid "$1" --shell /usr/sbin/nologin --comment "$3" "$1"
-            fi
-        """.trimIndent(), "asl-service-account", name, home, description))
+    fun verifyTools() {
+        val missing = missingTools()
+        if (missing.isNotEmpty()) throw IOException("软件包安装工具不可用 · " + missing.joinToString())
     }
 
-    // Older dpkg installs inherited Android's private directory mask. Repair
-    // only root-owned package resource directories that have exactly that mask.
-    fun repairPythonResources() = run(listOf("/bin/sh", "-ec", """
-        for d in /usr/lib/python3 /usr/lib/aarch64-linux-gnu/girepository-1.0; do
-            if [ -d "${'$'}d" ] && [ ! -L "${'$'}d" ]; then
-                find "${'$'}d" -type d -uid 0 -perm 0700 -exec chmod 0755 {} +
-            fi
-        done
-    """.trimIndent()))
+    fun installLocal(file: String) {
+        // 旧空间可能缺工具。先单独配置好工具，再让 dpkg 运行本地包的 preinst/postinst。
+        // 和本地包一同交给 APT 时，未声明的依赖没有安装次序保证。
+        val missing = missingTools()
+        if (missing.isNotEmpty()) {
+            progress.accept("正在准备安装工具 · " + missing.joinToString())
+            install(listOf("--reinstall") + missing.map(maintainerTools::getValue).distinct())
+            verifyTools()
+        }
+        // 用户明确选中本地包时，即使版本相同也要实际重新解包并配置。
+        install(listOf("--reinstall", file))
+    }
+
+    fun repairDconfPaths() {
+        if (space.guestPath("/etc/dconf").isDirectory)
+            run(GuestPackages.legacyDirectories(GuestPackages.Resources.DCONF))
+    }
+
+    fun ensureServiceAccount(name: String, home: String, description: String) =
+        run(GuestPackages.serviceAccount(name, home, description))
+
+    fun repairPythonResources() = run(GuestPackages.legacyDirectories(GuestPackages.Resources.PYTHON))
 
     // Only reinstall packages which actually shipped a Chinese catalog.
     fun missingChineseCatalogs(owner: Regex): List<String> {
@@ -202,56 +163,12 @@ internal class UbuntuPackages private constructor(private val space: LinuxSpace,
 
     private fun apt(vararg arguments: String) = run(listOf(
         "/usr/bin/apt-get", "-o", "Dir::Etc::sourcelist=$SOURCES", "-o", "Dir::Etc::sourceparts=$CACHE/parts",
-        "-o", "Dir::Cache::archives=$CACHE/archives", "-o", "APT::Sandbox::User=root",
-        "-o", "Dir::Etc::preferences=$CACHE/runtime.preferences",
+        "-o", "Dir::Cache::archives=$CACHE/archives",
         "-o", "DPkg::Lock::Timeout=120", "-o", "Acquire::Retries=2",
         "-o", "Acquire::http::Timeout=15", "-o", "Acquire::https::Timeout=15",
         "-o", "Acquire::https::CAInfo=$CACHE/android-system-ca.pem",
         "-o", "DPkg::Path=/usr/local/sbin:/usr/sbin:/sbin:/usr/local/bin:/usr/bin:/bin",
     ) + arguments)
 
-    fun run(command: List<String>) {
-        val tail = ArrayDeque<String>()
-        val errors = mutableListOf<String>()
-        val setup = listOf("/usr/bin/bash", "-c", "umask 022; exec \"$@\"", "asl-packages") + command
-        val environment = mapOf("DEBIAN_FRONTEND" to "noninteractive", "LC_ALL" to "C",
-            "SYSTEMD_OFFLINE" to "1", "NG_NATIVE_PACKAGE_LINKS" to "1")
-        space.startCommand(setup, environment).use { process ->
-            process.input().close()
-            val reader = Thread({
-                try {
-                    process.output().bufferedReader().useLines { lines -> lines.forEach { line ->
-                        synchronized(tail) {
-                            val message = line.trim()
-                            if (errors.size < 3 && (message.startsWith("Exception:") ||
-                                    message.startsWith("dpkg: error") || message.startsWith("E:") ||
-                                    message.startsWith("error running "))) errors += message
-                            if (tail.size == 20) tail.removeFirst()
-                            tail.addLast(line)
-                        }
-                        android.util.Log.i("ASLPackages", line)
-                        progress.accept(line)
-                    } }
-                } catch (_: IOException) {
-                    // Cancellation can close the supervised process pipe.
-                }
-            }, "asl-package-output")
-            reader.start()
-            val outcome: GuestExecution.Outcome
-            try {
-                outcome = process.await()
-                reader.join()
-            } catch (interrupted: InterruptedException) {
-                process.stop()
-                try { process.await() } catch (_: InterruptedException) { Thread.currentThread().interrupt() }
-                throw interrupted
-            }
-            if (!outcome.succeeded()) {
-                val details = synchronized(tail) {
-                    (errors + tail).distinct().joinToString("\n").replace(space.guestPath("/").absolutePath + "/", "/")
-                }
-                throw IOException("软件包事务失败 · $outcome\n$details")
-            }
-        }
-    }
+    fun run(command: List<String>) = transaction.run(command)
 }

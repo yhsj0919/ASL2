@@ -44,19 +44,18 @@ static int ng_begin(struct ng_transaction *tx) {
 
 // Collect references before changing the index. Never follow guest symlinks.
 struct ng_tokens { uint64_t *items; size_t size, capacity; };
-typedef struct dirent *(*ng_raw_readdir)(DIR *);
-static int ng_collect(int fd, struct ng_tokens *tokens, int depth, const struct stat *storage,
-                      ng_raw_readdir next) {
+static int ng_collect(int fd, struct ng_tokens *tokens, int depth, const struct stat *storage) {
     if (depth > 160) { errno = ELOOP; return -1; }
     int copy = ng_store_open(fd, ".", O_DIRECTORY | O_CLOEXEC);
     if (copy < 0) return -1;
-    DIR *dir = fdopendir(copy);
-    if (!dir) return ng_finish(copy, -1);
+    // 递归深度可达 160 层，不把各层的目录缓冲放到客体线程栈上。
+    struct ng_raw_cursor *cursor = calloc(1, sizeof(*cursor));
+    if (!cursor) return ng_finish(copy, -1);
     int result = -1;
     for (;;) {
-        errno = 0;
-        struct dirent *entry = next(dir);
-        if (!entry) { result = errno ? -1 : 0; break; }
+        struct dirent item, *entry = &item;
+        int next = ng_raw_entry(copy, cursor, entry);
+        if (next <= 0) { result = next; break; }
         const char *name = entry->d_name;
         if (!strcmp(name, ".") || !strcmp(name, "..")) continue;
         // Only directories and symlinks can contain managed references.
@@ -68,7 +67,7 @@ static int ng_collect(int fd, struct ng_tokens *tokens, int depth, const struct 
             if (st.st_dev == storage->st_dev && st.st_ino == storage->st_ino) continue;
             int child = ng_store_open(fd, name, O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC);
             if (child < 0) break;
-            int rc = ng_collect(child, tokens, depth + 1, storage, next);
+            int rc = ng_collect(child, tokens, depth + 1, storage);
             ng_finish(child, rc);
             if (rc) break;
         } else if (S_ISLNK(st.st_mode)) {
@@ -89,9 +88,9 @@ static int ng_collect(int fd, struct ng_tokens *tokens, int depth, const struct 
         }
     }
     int saved = errno;
-    closedir(dir);
+    free(cursor);
     errno = saved;
-    return result;
+    return ng_finish(copy, result);
 }
 
 static int ng_compare(const void *a, const void *b) {
@@ -100,16 +99,14 @@ static int ng_compare(const void *a, const void *b) {
 }
 
 static int ng_reconcile(int root) {
-    // Both scans need the raw entries. The guest readdir translates links
-    // via ng_guest_stat, which would try to lock names again.
-    ng_raw_readdir next = dlsym(RTLD_NEXT, "readdir");
-    if (!next) { errno = ENOSYS; return -1; }
+    // INODE-SCAN: 已持有根事务锁。恢复扫描同样不得解析 readdir 符号，
+    // 也不能让客体 readdir 通过 ng_guest_stat 再次获取 names 锁。
     struct ng_tokens tokens = {0};
     int guest = ng_store_open(AT_FDCWD, g_ddnatv_root, O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC);
     if (guest < 0) return -1;
     struct stat storage;
     int rc = ng_host_call(SYS_fstat, root, &storage, 0, 0, 0);
-    if (!rc) rc = ng_collect(guest, &tokens, 0, &storage, next);
+    if (!rc) rc = ng_collect(guest, &tokens, 0, &storage);
     ng_finish(guest, rc);
     struct ng_store store;
     if (rc || ng_init(&store, root)) { free(tokens.items); return -1; }
@@ -119,13 +116,12 @@ static int ng_reconcile(int root) {
     int lock = ng_lock(&store, LOCK_EX);
     if (lock < 0) { ng_release(&store); free(tokens.items); return -1; }
     int scan = ng_store_open(store.names, ".", O_DIRECTORY | O_CLOEXEC);
-    DIR *dir = scan < 0 ? NULL : fdopendir(scan);
-    if (!dir && scan >= 0) close(scan);
+    struct ng_raw_cursor cursor = {0};
     rc = -1;
-    while (dir) {
-        errno = 0;
-        struct dirent *entry = next(dir);
-        if (!entry) { rc = errno ? -1 : 0; break; }
+    while (scan >= 0) {
+        struct dirent item, *entry = &item;
+        int next = ng_raw_entry(scan, &cursor, entry);
+        if (next <= 0) { rc = next; break; }
         const char *name = entry->d_name;
         if (strlen(name) != 16 || strspn(name, "0123456789abcdef") != 16) continue;
         uint64_t value = strtoull(name, NULL, 16);
@@ -144,7 +140,7 @@ static int ng_reconcile(int root) {
         if (ng_host_call(SYS_renameat2, store.names, name, root, retired, RENAME_NOREPLACE)) break;
     }
     int saved = errno;
-    if (dir) closedir(dir);
+    if (scan >= 0) close(scan);
     close(lock);
     ng_release(&store);
     free(tokens.items);

@@ -10,6 +10,9 @@
 static __thread struct ng_tree_reply ng_current;
 static __thread pid_t ng_current_owner;
 static __thread int ng_in_lookup;
+/* Only a negative capability snapshot is reusable. A new user domain
+ * invalidates it and a fork cannot match the native PID. */
+static __thread pid_t ng_empty_caps_owner;
 
 /* Only the leader publishes a complete mapping. The supervisor disallows
  * identity changes in a multithreaded process. Worker threads can read
@@ -18,6 +21,7 @@ static struct ng_tree_reply ng_process_view;
 static pid_t ng_process_owner;
 
 static void ng_forget_view(void) {
+    ng_empty_caps_owner = 0;
     ng_current_owner = 0;
     __atomic_store_n(&ng_process_owner, 0, __ATOMIC_RELEASE);
 }
@@ -76,6 +80,8 @@ __attribute__((constructor(104))) static void ng_acquire_identity(void) {
      * something unrelated, so never pass the old number to glibc. */
     int display = ng_fs_op(NG_FS_DISPLAY, 0, 0) == 1;
     ng_display_session = display;
+    /* PTRACE_EVENT_EXEC in guest_tree.h clears the executing task's sets. */
+    ng_empty_caps_owner = ng_native_pid();
     ng_capture_exec_stack();
     /* An application that presents in its launcher may delegate texture
      * verification to a helper with no GPU. Keep the primary driver choice
@@ -98,8 +104,9 @@ __attribute__((constructor(104))) static void ng_acquire_identity(void) {
     }
     if (!self->user_scope && !display) ng_set_locale_path();
     else {
-        const char *locale_path = getenv("LOCPATH");
-        if (locale_path && !strncmp(locale_path, "/proc/self/fd/", 14)) unsetenv("LOCPATH");
+        /* exec closes NG's locale and conversion directory fds together. */
+        if (ng_libc_directory_ref(getenv("LOCPATH"))) unsetenv("LOCPATH");
+        if (ng_libc_directory_ref(getenv("GCONV_PATH"))) unsetenv("GCONV_PATH");
     }
     if (!self->user_scope && display && ng_start_audit()) {
         dprintf(2, "NG directory audit unavailable: errno=%d\n", errno);

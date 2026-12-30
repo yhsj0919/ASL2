@@ -58,18 +58,71 @@ internal class FusionInput(private val activity: FusionActivity) : AutoCloseable
         if (!canType()) keyboard.hideSoftInputFromWindow(editor.windowToken, 0)
     }
 
-    fun showKeyboard() {
+    private var autoShown = false
+    private var keyboardRequested = false
+
+    fun showKeyboard(automatic: Boolean = false) {
+        if (!automatic) {
+            keyboardRequested = true
+            resumeKeyboardRequest()
+            return
+        }
         if (!active() || !canType()) return
+        autoShown = true
         editor.requestFocus()
         keyboard.showSoftInput(editor, InputMethodManager.SHOW_IMPLICIT)
     }
 
-    fun toggleClipboard() {
-        syncEnabled = !syncEnabled
-        setClipboardEnabled(activity, syncEnabled)
+    // 可聚焦的弹出菜单会暂时拿走窗口焦点。手动请求只在焦点交还且
+    // 输入代理完成挂接后消费一次，不让普通点按或后台恢复触发补弹。
+    fun resumeKeyboardRequest() {
+        if (!keyboardRequested || !open) return
+        editor.post {
+            if (!keyboardRequested || !active()) return@post
+            keyboardRequested = false
+            if (!canType()) {
+                Toast.makeText(activity, "请先点按应用中的输入框", Toast.LENGTH_SHORT).show()
+                return@post
+            }
+            autoShown = false
+            if (!editor.requestFocus() || !keyboard.showSoftInput(editor, 0))
+                Toast.makeText(activity, "无法打开键盘，请重新点按输入框", Toast.LENGTH_SHORT).show()
+        }
+    }
+
+    fun cancelKeyboardRequest() { keyboardRequested = false }
+
+    fun hideAutomaticKeyboard() {
+        if (!autoShown || !active()) return
+        autoShown = false
+        keyboard.hideSoftInputFromWindow(editor.windowToken, 0)
+    }
+
+    // 设置页和不同融合窗口分属不同进程。在菜单收起或切回前台时同步实际开关。
+    fun refreshClipboard() {
+        if (regressionDistro == null) {
+            val enabled = clipboardEnabled(activity)
+            if (syncEnabled != enabled) lastClipboard = null
+            syncEnabled = enabled
+        }
+        syncClipboard()
+    }
+
+    fun setClipboardSync(enabled: Boolean) {
+        try {
+            setClipboardEnabled(activity, enabled)
+        } catch (_: java.io.IOException) {
+            Toast.makeText(activity, "无法保存剪贴板设置", Toast.LENGTH_SHORT).show()
+            return
+        }
         lastClipboard = null
-        if (syncEnabled) syncClipboard()
-        Toast.makeText(activity, if (syncEnabled) "已开启双向剪贴板" else "已关闭双向剪贴板", Toast.LENGTH_SHORT).show()
+        refreshClipboard()
+        val text = when {
+            syncEnabled != enabled -> "无法保存剪贴板设置"
+            enabled -> "已开启双向剪贴板"
+            else -> "已关闭双向剪贴板"
+        }
+        Toast.makeText(activity, text, Toast.LENGTH_SHORT).show()
     }
 
     private fun androidText(): String? {

@@ -19,7 +19,7 @@ import java.util.UUID;
 final class GuestRuntimeDirectory implements Closeable {
     private final LinuxSpace space;
     private final LinuxSpace.Identity owner;
-    private final StructStat created;
+    final StructStat created;
     final String path;
 
     private GuestRuntimeDirectory(LinuxSpace space, LinuxSpace.Identity owner, StructStat created, String name) {
@@ -39,9 +39,18 @@ final class GuestRuntimeDirectory implements Closeable {
     }
 
     static GuestRuntimeDirectory create(LinuxSpace space, long uid, long gid) throws IOException {
+        return create(space, uid, gid, "ngw.");
+    }
+
+    static GuestRuntimeDirectory createIpc(LinuxSpace space, int uid, int gid) throws IOException {
+        return create(space, uid, gid, "ngi.");
+    }
+
+    private static GuestRuntimeDirectory create(LinuxSpace space, long uid, long gid, String prefix)
+            throws IOException {
         // Keep socket paths short. Pin both directories before assigning guest
         // metadata so a concurrent symlink replacement cannot redirect a write.
-        String name = "ngw." + UUID.randomUUID().toString().substring(0, 13);
+        String name = prefix + UUID.randomUUID().toString().substring(0, 13);
         try (var tmp = pin(new java.io.File(space.guestRoot(), "tmp").getPath())) {
             String target = "/proc/self/fd/" + tmp.getFd() + "/" + name;
             Os.mkdir(target, 0700);

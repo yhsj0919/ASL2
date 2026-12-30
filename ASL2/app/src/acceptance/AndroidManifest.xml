@@ -6,6 +6,23 @@
         <package android:name="com.google.android.aicore" />
     </queries>
     <application>
+        <activity android:name=".CameraTrialActivity" android:exported="true"
+            android:permission="android.permission.DUMP" />
+        <activity android:name=".DesktopTrialActivity" android:exported="true"
+            android:permission="android.permission.DUMP" />
+        <activity android:name=".PackageRecoveryTrialActivity" android:exported="true"
+            android:permission="android.permission.DUMP" />
+        <activity android:name=".DockerInstallTrialActivity" android:exported="true"
+            android:permission="android.permission.DUMP" />
+        <activity android:name=".CameraMatrixActivity" android:exported="true"
+            android:configChanges="orientation|screenSize|smallestScreenSize|keyboardHidden"
+            android:permission="android.permission.DUMP" />
+        <activity android:name=".TunTrialActivity" android:exported="true"
+            android:permission="android.permission.DUMP" />
+        <activity android:name=".ProductivityTrialActivity" android:exported="true"
+            android:permission="android.permission.DUMP" />
+        <activity android:name=".GlibcTrialActivity" android:exported="true"
+            android:permission="android.permission.DUMP" />
         <service android:name=".WebTrialService" android:process=":container_qa"
             android:exported="false" android:foregroundServiceType="shortService" />
         <uses-native-library android:name="libxnn_runtime.so" android:required="false" />

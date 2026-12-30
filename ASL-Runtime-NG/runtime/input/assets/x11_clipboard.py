@@ -2,8 +2,63 @@
 
 from Xlib import X, Xatom, display, error, protocol
 from Xlib.ext import xfixes
+from Xlib.protocol import rq
 
 MAX_BYTES = 65536
+
+
+class _CursorImageAndName(rq.ReplyRequest):
+    # XFixes 2.0, GetCursorImageAndName. The name follows the ARGB image.
+    _request = rq.Struct(rq.Card8("opcode"), rq.Opcode(25), rq.RequestLength())
+    _reply = rq.Struct(
+        rq.ReplyCode(), rq.Pad(1), rq.Card16("sequence_number"), rq.ReplyLength(),
+        rq.Int16("x"), rq.Int16("y"), rq.Card16("width"), rq.Card16("height"),
+        rq.Card16("hot_x"), rq.Card16("hot_y"), rq.Pad(8),
+        rq.Card16("name_bytes"), rq.Pad(2), rq.Binary("payload"),
+    )
+
+
+def _unnamed_cursor_hit(reply):
+    # X11 核心字体光标和自绘控件可能没有名字。只检查 XFixes 给出的
+    # 光标透明度轮廓，不读取窗口图像。I 形插入光标的热点在中间，且
+    # 竖干比两端窄。箭头、手形和窗口缩放指针不能仅靠位置触发键盘。
+    w, h = reply.width, reply.height
+    if not (3 <= w <= 192 and 8 <= h <= 192 and len(reply.payload) >= 4 * w * h):
+        return "unknown"
+    mask = reply.payload[3:4*w*h:4]  # ARM64 little-endian ARGB
+    rows = []
+    for y in range(h):
+        xs = [x for x, alpha in enumerate(mask[y*w:(y+1)*w]) if alpha >= 128]
+        if xs:
+            rows.append((y, xs[0], xs[-1]))
+    if len(rows) < 8 or rows[-1][0] - rows[0][0] + 1 != len(rows):
+        return "unknown"
+    widths = [r - l + 1 for _, l, r in rows]
+    k = max(2, len(rows) // 4)
+    stem = rows[k:-k]
+    if (abs(2*reply.hot_y - rows[0][0] - rows[-1][0]) <= max(4, len(rows)//3)
+            and max(widths) < len(rows)
+            and min(max(widths[:k]), max(widths[-k:])) >= max(widths[k:-k]) + 2
+            and all(l <= reply.hot_x + 1 and r >= reply.hot_x - 1 and
+                    r - l + 1 <= max(4, len(rows)//3) for _, l, r in stem)):
+        return "yes"
+    return "unknown"
+
+
+def _cursor_hit(reply):
+    offset = 4 * reply.width * reply.height
+    end = offset + reply.name_bytes
+    if end > len(reply.payload):
+        return "unknown"
+    if not reply.name_bytes:
+        return _unnamed_cursor_hit(reply)
+    name = reply.payload[offset:end].lower().replace(b"-", b"_")
+    if name in (b"text", b"vertical_text", b"xterm", b"ibeam", b"i_beam"):
+        return "yes"
+    if name in (b"default", b"arrow", b"left_ptr", b"right_ptr", b"pointer",
+                b"hand", b"hand1", b"hand2", b"pointing_hand", b"grab", b"grabbing"):
+        return "no"
+    return _unnamed_cursor_hit(reply)
 
 
 class X11Clipboard:
@@ -20,11 +75,26 @@ class X11Clipboard:
         self.incr = self.display.intern_atom("INCR")
         self.owned = None
         self.chunks = None
-        self.display.xfixes_query_version()
+        version = self.display.xfixes_query_version()
+        self.cursor_names = version.major_version >= 2
         self.display.xfixes_select_selection_input(
             self.window, self.clipboard, xfixes.XFixesSetSelectionOwnerNotifyMask
         )
         self.display.flush()
+
+    def cursor_hit(self):
+        if not self.cursor_names:
+            return "unknown"
+        connection = self.display.display
+        try:
+            reply = _CursorImageAndName(
+                display=connection, opcode=connection.get_extension_major(xfixes.extname)
+            )
+            # Reading the reply may also have drained selection events from the fd.
+            self._dispatch_events()
+            return _cursor_hit(reply)
+        except (error.XError, error.ConnectionClosedError, OSError):
+            return "unknown"
 
     def set_text(self, value):
         if len(value) > MAX_BYTES:

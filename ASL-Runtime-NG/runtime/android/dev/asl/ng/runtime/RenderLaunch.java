@@ -25,7 +25,7 @@ record RenderLaunch(boolean scoped, boolean chromium) {
     }
 
     void configure(List<String> args, int start, Map<String,String> env,
-                   ComponentVersions.DriverProfile profile, boolean video) {
+                   ComponentVersions.DriverProfile profile, boolean video, boolean softwareGl) {
         if (!scoped) return;
         env.put("NG_RENDER_PROVIDER", "1");
         if (!chromium) {
@@ -36,11 +36,13 @@ record RenderLaunch(boolean scoped, boolean chromium) {
             return;
         }
         // The initial GPU driver probe must return to a single thread.
-        env.put("ZINK_SYNC_CACHE", "true");
-        env.put("ZINK_DEBUG", "flushsync,nobgc,nopc");
-        env.put("GALLIUM_THREAD", "0");
-        env.put("mesa_glthread", "false");
-        env.put("MESA_SHADER_CACHE_DISABLE", "true");
+        if (!softwareGl) {
+            env.putIfAbsent("ZINK_SYNC_CACHE", "true");
+            env.putIfAbsent("ZINK_DEBUG", "flushsync,nobgc,nopc");
+            env.putIfAbsent("GALLIUM_THREAD", "0");
+            env.putIfAbsent("mesa_glthread", "false");
+            env.putIfAbsent("MESA_SHADER_CACHE_DISABLE", "true");
+        }
         List<String> options = new ArrayList<>();
         if (!has(args, "--ozone-platform")) options.add("--ozone-platform=wayland");
         if (!has(args, "--disable-wayland-ime")) {
@@ -49,7 +51,7 @@ record RenderLaunch(boolean scoped, boolean chromium) {
         }
         if (!has(args, "--gpu-sandbox-failures-fatal")) options.add("--gpu-sandbox-failures-fatal");
         if (!has(args, "--render-node-override")) {
-            options.add("--render-node-override=" + profile.getRenderDevice());
+            if (!softwareGl) options.add("--render-node-override=" + profile.getRenderDevice());
             if (video && !has(args, "--hardware-video-device-path"))
                 options.add("--hardware-video-device-path=" + profile.getRenderDevice());
         }

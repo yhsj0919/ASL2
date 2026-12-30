@@ -208,9 +208,28 @@ static int ng_guest_access(const char *path, int mode) {
 }
 
 static int ng_guest_open(const char *path, int flags, mode_t mode) {
+    // O_PATH 忽略创建、截断和访问模式，不能让探测触发下方的创建分支。
+    // 对普通 open 在剥掉 O_CREAT 之前检查互斥的目录创建组合。
+    if (flags & O_PATH) flags &= O_PATH | O_CLOEXEC | O_DIRECTORY | O_NOFOLLOW;
+    else if ((flags & (O_DIRECTORY | O_CREAT)) == (O_DIRECTORY | O_CREAT)) {
+        errno = EINVAL;
+        return -1;
+    }
     struct ng_store store;
     if (ng_mount(&store)) return -1;
-    int fd = ng_open(&store, path + 4, flags & ~(O_CREAT | O_EXCL | O_TRUNC));
+    int fd;
+    if ((flags & (O_CREAT | O_EXCL | O_DIRECTORY)) == (O_CREAT | O_EXCL)) {
+        // 排他创建只查名字。临时打开再关闭已存在的数据 inode 会撤销本进程
+        // 通过其他 FD 持有的 POSIX 记录锁，即使本次 open 最终返回 EEXIST。
+        // 名字不存在时仍由 ng_create 排他发布，竞争者不能覆盖已有条目。
+        int lock = ng_lock(&store, LOCK_SH);
+        if (lock < 0) { ng_release(&store); return -1; }
+        char id[17];
+        if (!ng_resolve(store.names, path + 4, id)) errno = EEXIST;
+        fd = ng_finish(lock, -1);
+    } else {
+        fd = ng_open(&store, path + 4, flags & ~(O_CREAT | O_EXCL | O_TRUNC));
+    }
     if (fd < 0 && errno == ENOENT && (flags & O_CREAT)) {
         fd = ng_create(&store, path + 4, (struct ng_owner){geteuid(), getegid()},
                        mode & 0777, flags & ~(O_CREAT | O_EXCL | O_TRUNC));
@@ -219,10 +238,7 @@ static int ng_guest_open(const char *path, int flags, mode_t mode) {
         int access_mode = (flags & O_ACCMODE) == O_RDONLY ? R_OK :
                 (flags & O_ACCMODE) == O_RDWR ? R_OK | W_OK : W_OK;
         if (flags & O_TRUNC) access_mode |= W_OK;
-        if ((flags & O_EXCL) && (flags & O_CREAT)) {
-            errno = EEXIST;
-            fd = ng_finish(fd, -1);
-        } else if (!(flags & O_PATH) && (ng_metadata(fd, NULL, &st) || ng_fd_permit(fd,NULL,&st,access_mode)
+        if (!(flags & O_PATH) && (ng_metadata(fd, NULL, &st) || ng_fd_permit(fd,NULL,&st,access_mode)
                 || ((flags & O_TRUNC) && ftruncate(fd, 0)))) fd = ng_finish(fd, -1);
     }
     ng_release(&store);
@@ -378,8 +394,62 @@ static size_t ng_proc_maps(char *data, size_t length) {
     return written;
 }
 
+static int ng_search(int dir, const char *path, int mutate);
+
+/* MOUNT-VIEW: 在没有实体 procfs 的空间，/etc/mtab 通常是指向
+ * ../proc/self/mounts 的链接。包管理器用它确认根目录可写。保留镜像里的
+ * 链接，按需给读取者生成原有的最小根挂载视图。普通文件、自定义链接、
+ * 已挂载的文件系统、受限域及要求不跟随链接的打开都保留原路径行为。 */
+#ifndef NG_SCOPED_ABI
+static int ng_read_mtab(const char *path, int flags, struct ng_tree_status *status) {
+    if (strcmp(path, "/etc/mtab") || (flags & O_NOFOLLOW)) return -2;
+    if (ng_search(AT_FDCWD, path, 0)) return -1;
+    char buf[PATH_MAX], link[32];
+    const char *file = rewrite_path(path, buf, sizeof(buf));
+    if (!file || file == path || !strcmp(file, path)) return -2;
+    int saved = errno;
+    long length = ng_host_call(SYS_readlinkat, AT_FDCWD, file, link, sizeof(link) - 1, 0);
+    struct stat st;
+    if (length > 0 && length < (long)sizeof(link) - 1) {
+        link[length] = 0;
+        if ((!strcmp(link, "../proc/self/mounts") || !strcmp(link, "../proc/mounts")) &&
+            ng_host_call(SYS_newfstatat, AT_FDCWD, file, &st, 0, 0) < 0 && errno == ENOENT) {
+            static const char root[] = "ng-root / auto rw 0 0\n";
+            memcpy(status->text, root, sizeof(root));
+            status->length = sizeof(root) - 1;
+            errno = saved;
+            return 0;
+        }
+    }
+    errno = saved;
+    return -2;
+}
+#endif
+
 /* -2 means the original open should handle this path. */
 static int ng_open_proc_view_as(int dir, const char *path, int flags, pid_t supervised) {
+#ifndef NG_SCOPED_ABI
+    /* A proc dirfd followed by openat("self/fd/") or "self/task/" must see
+     * the same live directory as the corresponding absolute guest path.
+     * Unlike space inodes, procfs objects have no guest owner xattr. Walking
+     * their ancestors would assign them to virtual root and reject the
+     * caller's own directory. Restrict this to a verified proc mount and
+     * exact read-only directory names; let Linux enforce the original openat.
+     * A supervisor must never resolve "self" on a child's behalf. */
+    if (!supervised && !ng_status_origin && dir >= 0 && path && (flags & O_DIRECTORY)
+            && !(flags & ~(O_DIRECTORY | O_CLOEXEC | O_NONBLOCK | O_LARGEFILE | O_NOFOLLOW))
+            && (!strcmp(path, "self/fd/") || !strcmp(path, "self/fd")
+                || !strcmp(path, "self/task/") || !strcmp(path, "self/task"))) {
+        char buffer[PATH_MAX];
+        const char *mount = rewrite_path("/proc", buffer, sizeof(buffer));
+        struct stat expected, actual;
+        if (mount && !strcmp(mount, "/proc")
+                && !ng_host_call(SYS_newfstatat, AT_FDCWD, mount, &expected, 0, 0)
+                && !ng_host_call(SYS_fstat, dir, &actual, 0, 0, 0)
+                && expected.st_dev == actual.st_dev && expected.st_ino == actual.st_ino)
+            return ng_store_open(dir, path, flags);
+    }
+#endif
 #ifdef NG_SCOPED_ABI
     char relative_proc[128];
     if (!supervised && !ng_status_origin && path) {
@@ -420,6 +490,8 @@ static int ng_open_proc_view_as(int dir, const char *path, int flags, pid_t supe
     /* openat inside a static broker must not re-enter this path with the
      * broker's own authority on behalf of its more restricted child. */
     if (!supervised && !ng_status_origin) snapshot = ng_scoped_proc(path, &status);
+#else
+    if (!supervised && !ng_status_origin) snapshot = ng_read_mtab(path, flags, &status);
 #endif
     if (snapshot == -2 && !strcmp(path, "/proc/self/status") && getenv("NG_TREE_FD"))
         snapshot = ng_status_read(supervised, &status);
@@ -558,6 +630,20 @@ static int ng_find_inode_name(int dir, struct ng_store *store, const char *objec
 }
 
 static ssize_t ng_display_inode_name(char *buf, ssize_t length, size_t cap) {
+    // LOCPATH 只给程序目录 FD。应用用 readlink 反查这些描述符时，
+    // 归档的只读视图也属于客体语言目录，不能泄漏 Android 缓存路径。
+    if (ng_archive_dir && length > 0) {
+        size_t n = strlen(ng_archive_dir);
+        static const char guest[] = "/usr/lib/locale";
+        if ((size_t)length >= n && !memcmp(buf, ng_archive_dir, n) &&
+            ((size_t)length == n || buf[n] == '/')) {
+            size_t suffix = (size_t)length - n;
+            if (suffix + sizeof(guest) - 1 > cap) { errno = ERANGE; return -1; }
+            memmove(buf + sizeof(guest) - 1, buf + n, suffix);
+            memcpy(buf, guest, sizeof(guest) - 1);
+            return (ssize_t)(sizeof(guest) - 1 + suffix);
+        }
+    }
     static const char prefix[] = "/var/lib/ng-inode/objects/";
     if (length != sizeof(prefix) - 1 + 16 || memcmp(buf, prefix, sizeof(prefix) - 1)) return length;
     int saved = errno;
@@ -598,7 +684,6 @@ static ssize_t ng_display_inode_name(char *buf, ssize_t length, size_t cap) {
     return length;
 }
 
-static int ng_search(int dir, const char *path, int mutate);
 #include "dynamic-unix.c"
 
 static int ng_stat_target(int dirfd, const char *path, int flags, struct stat *st) {
@@ -774,6 +859,20 @@ static int ng_acl_path(const char *path,int def,int op,void *value,size_t size,i
 }
 
 static int ng_mkdir_inherit(int dir,const char *path,mode_t mode) {
+    // mkdir[at] 允许目录名以一个或多个斜杠结尾（例如 Go 编译工作目录）。
+    // 先去掉末尾分隔符，否则权限和默认 ACL 检查会把尚不存在的目标当作父目录。
+    // 只处理创建目录，不改变 open 等操作对尾部斜杠的目录类型要求。
+    char trimmed[PATH_MAX];
+    if (!path) { errno=EFAULT; return -1; }
+    size_t length=strnlen(path,sizeof(trimmed));
+    if (length==sizeof(trimmed)) { errno=ENAMETOOLONG; return -1; }
+    if (length && path[length-1]=='/') {
+        while (length && path[length-1]=='/') --length;
+        if (!length) { errno=EEXIST; return -1; } // "/" 和 "///" 都是空间根目录。
+        memcpy(trimmed,path,length);
+        trimmed[length]=0;
+        path=trimmed;
+    }
     if (ng_search(dir,path,0) || ng_parent_write(dir,path)) return -1;
     char buf[PATH_MAX];
     const char *host=ng_host(dir,path,buf);
@@ -813,6 +912,11 @@ static void ng_open_catalogs(void) {
 }
 
 char *bindtextdomain(const char *domain, const char *dir) {
+#if defined(__aarch64__) && defined(__GLIBC__)
+    /* 语言域可能在依赖库构造期间首次注册。路径解析与翻译表分配可能
+     * 间接创建工作线程，先完成线程 ABI 准备。与普通构造器共用一次初始化。 */
+    install_sigsys_handler();
+#endif
     char *(*next)(const char *, const char *) = dlsym(RTLD_NEXT, "bindtextdomain");
     if (!next) { errno = ENOSYS; return NULL; }
     if (dir && (!strcmp(dir, "/usr/share/locale") || !strcmp(dir, "/usr/share/locale/"))) {
@@ -822,6 +926,38 @@ char *bindtextdomain(const char *domain, const char *dir) {
     char *value = next(domain, dir);
     return value && *ng_catalog_dir && !strcmp(value, ng_catalog_dir)
         ? (char *)"/usr/share/locale" : value;
+}
+#endif
+
+#ifndef NG_SCOPED_ABI
+// 匿名 inode 没有可供 names 索引登记的客体路径。普通用户若先创建宿主
+// O_TMPFILE 再 linkat，发布的瞬间就变成了 root 文件。不能按 FD 号缓存
+// 身份，也不能先公开再补属主。只在本空间目录报告不支持匿名创建，让
+// 调用方采用同目录的命名临时文件和原子 rename。绑定目录保留原后端语义。
+static int ng_tmpfile_check(int dir, const char *path, int flags) {
+    if (!geteuid() || (flags & O_PATH)) return 0;
+    if ((flags & O_CREAT) || ((flags & O_ACCMODE) != O_RDWR && (flags & O_ACCMODE) != O_WRONLY)) {
+        errno = EINVAL;
+        return -1;
+    }
+    char buf[PATH_MAX];
+    const char *host = ng_host(dir, path, buf);
+    if (!host) return 0;
+    int fd = ng_store_open(dir, host, O_DIRECTORY | O_CLOEXEC | (flags & O_NOFOLLOW));
+    if (fd < 0) return -1;
+    char proc[64], full[PATH_MAX];
+    snprintf(proc, sizeof(proc), "/proc/self/fd/%d", fd);
+    long n = ng_host_call(SYS_readlinkat, AT_FDCWD, proc, full, sizeof(full), 0);
+    if (n < 0) return ng_finish(fd, -1);
+    if (n == sizeof(full)) { errno = ENAMETOOLONG; return ng_finish(fd, -1); }
+    full[n] = 0;
+    if (!g_ddnatv_root_len || !is_path_prefix(full, g_ddnatv_root, g_ddnatv_root_len))
+        return ng_finish(fd, 0);
+    struct stat st;
+    if (ng_host_call(SYS_fstat, fd, &st, 0, 0, 0) || ng_dir_meta(fd, &st) ||
+            ng_dir_permit(fd, &st, W_OK | X_OK)) return ng_finish(fd, -1);
+    errno = EOPNOTSUPP;
+    return ng_finish(fd, -1);
 }
 #endif
 
@@ -845,4 +981,21 @@ static int ng_temp_entry(char *pattern, int suffix, int flags, int directory) {
     }
     errno = EEXIST;
     return -1;
+}
+
+// libc's internal fopen in setmntent does not pass through the guest path
+// resolver. Use the same stream implementation as other guest file reads.
+#include <mntent.h>
+FILE *setmntent(const char *path, const char *mode) {
+    FILE *stream = fopen(path, mode);
+    if (stream) {
+        int fd = fileno(stream);
+        if (fcntl(fd, F_SETFD, FD_CLOEXEC) < 0) {
+            int saved = errno;
+            fclose(stream);
+            errno = saved;
+            return NULL;
+        }
+    }
+    return stream;
 }

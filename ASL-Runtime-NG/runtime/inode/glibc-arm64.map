@@ -1,0 +1,17 @@
+/* AArch64 glibc: a guest interposer may delegate file access using
+ * dlvsym(RTLD_NEXT, name, version). An unversioned definition is invisible
+ * to that lookup. Export only implemented ABI matches. Leave the guest's
+ * policy checks first in load order and keep musl on its native ABI. */
+GLIBC_2.17 {
+    global:
+        __open_2; __open64_2; __openat_2; __openat64_2;
+        open; open64; openat; openat64; creat; creat64; fopen; fopen64; opendir;
+        access; faccessat; chmod; fchmod; fchmodat; chown; fchown; lchown; fchownat;
+        execv; execve; execvp; execvpe; fork; getcwd; link; linkat; mkdir; mkdirat;
+        mkfifo; mkfifoat; mkdtemp; mkstemp; mkstemp64; mkostemp; mkostemp64; mkstemps; mkstemps64;
+        mkostemps; mkostemps64; popen; remove; rename; renameat; rmdir; symlink; symlinkat;
+        system; truncate; truncate64; unlink; unlinkat; utime; utimes; lutimes; futimesat;
+        utimensat; setxattr; lsetxattr; removexattr; lremovexattr;
+};
+GLIBC_2.28 { global: renameat2; } GLIBC_2.17;
+GLIBC_2.33 { global: mknod; mknodat; } GLIBC_2.28;

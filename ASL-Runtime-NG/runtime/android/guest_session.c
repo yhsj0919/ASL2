@@ -1,5 +1,9 @@
 #define _GNU_SOURCE
 #include <dirent.h>
+#include <arpa/inet.h>
+#include <poll.h>
+#include <sys/signalfd.h>
+#include <time.h>
 #include <errno.h>
 #include <fcntl.h>
 #include <signal.h>
@@ -57,10 +61,10 @@ static int result(int fd, const char *kind, int code, int exit_code) {
     return exit_code;
 }
 
-static int terminate_listed_children(FILE *children) {
+static int terminate_listed_children(FILE *children, int sig) {
     int pid;
     while (fscanf(children, "%d", &pid) == 1) {
-        if (pid > 1 && kill(pid, SIGKILL) < 0 && errno != ESRCH) {
+        if (pid > 1 && kill(pid, sig) < 0 && errno != ESRCH) {
             int saved = errno;
             fclose(children);
             errno = saved;
@@ -85,9 +89,9 @@ static int direct_child(int pid, int self) {
     return fields && sscanf(fields + 1, " %*c %d", &parent) == 1 && parent == self;
 }
 
-static int terminate_children(void) {
+static int terminate_children(int sig) {
     FILE *children = fopen("/proc/thread-self/children", "re");
-    if (children) return terminate_listed_children(children);
+    if (children) return terminate_listed_children(children, sig);
     if (errno != ENOENT) return -1;
 
     // Some Android kernels omit the children file. Recheck PPid under our UID.
@@ -99,7 +103,7 @@ static int terminate_children(void) {
         char *end;
         long pid = strtol(entry->d_name, &end, 10);
         if (*end || pid <= 1 || pid > INT32_MAX || !direct_child((int)pid, self)) continue;
-        if (kill((int)pid, SIGKILL) < 0 && errno != ESRCH) {
+        if (kill((int)pid, sig) < 0 && errno != ESRCH) {
             int saved = errno;
             closedir(proc);
             errno = saved;
@@ -124,6 +128,27 @@ static int restore_guest_environment(void) {
     unsetenv("NG_SESSION_CODEC");
     unsetenv("NG_SESSION_PIXBUF");
     return 0;
+}
+
+// 仅用于由 NG 启动的前台服务。保留监听队列，客户端到达才创建客体。
+static int listen_local(const char *port) {
+    char *end;
+    long n = strtol(port, &end, 10);
+    if (*end || n < 1024 || n > 65535) { errno = EINVAL; return -1; }
+    int fd = socket(AF_INET, SOCK_STREAM | SOCK_CLOEXEC, 0);
+    if (fd < 0) return -1;
+    int one = 1;
+    setsockopt(fd, SOL_SOCKET, SO_REUSEADDR, &one, sizeof(one));
+    struct sockaddr_in addr = {.sin_family=AF_INET, .sin_port=htons(n),
+                               .sin_addr.s_addr=htonl(INADDR_LOOPBACK)};
+    if (bind(fd, (struct sockaddr *)&addr, sizeof(addr)) || listen(fd, 128)) return -1;
+    return fd;
+}
+
+static long long clock_ms(void) {
+    struct timespec t;
+    clock_gettime(CLOCK_MONOTONIC, &t);
+    return t.tv_sec * 1000LL + t.tv_nsec / 1000000;
 }
 
 int main(int argc, char **argv) {
@@ -153,6 +178,48 @@ int main(int argc, char **argv) {
     signal(SIGINT, SIG_IGN);
     signal(SIGQUIT, SIG_IGN);
 
+    int service = !supervised && !restricted && getenv("NG_SESSION_SERVICE") != NULL;
+    int listener = -1, events = -1;
+    if (service) {
+        unsetenv("NG_SESSION_SERVICE");
+        sigaddset(&watched, SIGUSR1);
+        sigaddset(&watched, SIGUSR2);
+        // Android 创建线程的信号掩码不能泄漏给服务。覆盖继承的忽略设置。
+        if (sigprocmask(SIG_BLOCK, &watched, NULL) < 0)
+            return result(report,"START_FAILED",errno,125);
+        const int forwarded[] = { SIGUSR1, SIGUSR2, SIGHUP, SIGTERM, SIGCHLD };
+        for (unsigned i=0; i<sizeof(forwarded)/sizeof(forwarded[0]); i++) {
+            signal(forwarded[i], SIG_DFL);
+            sigdelset(&previous, forwarded[i]);
+        }
+        const char *port = getenv("NG_SESSION_LISTEN");
+        if (port) {
+            listener = listen_local(port);
+            events = signalfd(-1, &watched, SFD_CLOEXEC);
+            if (listener < 0 || events < 0) return result(report,"START_FAILED",errno,125);
+            unsetenv("NG_SESSION_LISTEN");
+        }
+    }
+    int rapid = 0;
+    long long last = 0;
+again:
+    if (listener >= 0) {
+        struct pollfd fds[] = {{listener,POLLIN,0},{events,POLLIN,0}};
+        int n;
+        do { n = poll(fds, 2, -1); } while (n < 0 && errno == EINTR);
+        if (n < 0) return result(report,"START_FAILED",errno,125);
+        if (fds[1].revents) {
+            struct signalfd_siginfo si;
+            if (read(events,&si,sizeof(si)) != sizeof(si)) return result(report,"START_FAILED",errno,125);
+            if (si.ssi_signo == SIGTERM || si.ssi_signo == SIGHUP) return result(report,"STOPPED",si.ssi_signo,0);
+            goto again;
+        }
+        if (!(fds[0].revents & POLLIN)) return result(report,"START_FAILED",EIO,125);
+        long long now = clock_ms();
+        rapid = now-last < 200 ? rapid+1 : 0;
+        last = now;
+        if (rapid > 10) return result(report,"START_FAILED",EAGAIN,125);
+    }
     struct namespace_state state;
     struct start_error failure = {0};
     if (private_namespaces && prepare_namespaces(&state, &failure.unavailable) < 0)
@@ -181,6 +248,13 @@ int main(int argc, char **argv) {
         if (identity >= 0) close(identity);
         close(exec_status[0]);
         close(report);
+        if (service && setpgid(0,0) < 0) _exit(125);
+        if (listener >= 0) {
+            char pid[32];
+            snprintf(pid,sizeof(pid),"%d",getpid());
+            if (dup2(listener,3) < 0 || fcntl(3,F_SETFD,0) < 0 ||
+                setenv("LISTEN_PID",pid,1) || setenv("LISTEN_FDS","1",1)) _exit(125);
+        }
         if (supervised) close(ports[0]);
         if (private_namespaces) close(lifetime[1]);
         signal(SIGINT, SIG_DFL);
@@ -220,6 +294,7 @@ int main(int argc, char **argv) {
     while (received < 0 && errno == EINTR);
     close(exec_status[0]);
 
+    long long deadline = 0;
     while (!supervised) {
         int status;
         pid_t finished;
@@ -232,7 +307,13 @@ int main(int argc, char **argv) {
         if (finished < 0 && errno == ECHILD) break;
         if (finished < 0 && errno == EINTR) continue;
         if (finished < 0) return result(report, "REAP_FAILED", errno, 125);
-        if ((guest_done || stopped) && terminate_children() < 0)
+        // 先向独立服务进程组转发 TERM。主进程退出后由 subreaper 收养脱组后代。
+        if (service && !deadline && (guest_done || stopped)) {
+            deadline = clock_ms() + 2000;
+            if (!guest_done && kill(-guest, SIGTERM) < 0 && errno == ESRCH) kill(guest, SIGTERM);
+            if (guest_done && terminate_children(SIGTERM) < 0) return result(report,"REAP_FAILED",errno,125);
+        }
+        if ((guest_done || stopped) && (!service || clock_ms() >= deadline) && terminate_children(SIGKILL) < 0)
             return result(report, "REAP_FAILED", errno, 125);
 
         // A killed child can leave a new generation adopted by this subreaper.
@@ -240,7 +321,9 @@ int main(int argc, char **argv) {
         const struct timespec recheck = {.tv_sec = 0, .tv_nsec = 20000000};
         int event = (guest_done || stopped)
                 ? sigtimedwait(&watched, NULL, &recheck) : sigwaitinfo(&watched, NULL);
-        if (event == SIGTERM || event == SIGHUP) {
+        if (service && (event == SIGUSR1 || event == SIGUSR2 || (event == SIGHUP && getppid() != 1))) {
+            if (!guest_done && !stopped) kill(guest, event);
+        } else if (event == SIGTERM || event == SIGHUP) {
             if (!stopped) stopped = event;
         } else if (event < 0 && errno != EINTR && errno != EAGAIN) {
             return result(report, "REAP_FAILED", errno, 125);
@@ -252,6 +335,7 @@ int main(int argc, char **argv) {
     if (received != 0) return result(report, "START_FAILED", EIO, 126);
     if (stopped) return result(report, stopped == SIGTERM ? "STOPPED" : "INTERRUPTED",
                                stopped, 128 + stopped);
+    if (listener >= 0 && !stopped && guest_done && WIFEXITED(guest_status) && !WEXITSTATUS(guest_status)) goto again;
     if (guest_done && WIFSIGNALED(guest_status))
         return result(report, "SIGNALED", WTERMSIG(guest_status), 128 + WTERMSIG(guest_status));
     if (guest_done && WIFEXITED(guest_status))

@@ -33,6 +33,7 @@ class LocalDocker(private val space: LinuxSpace) {
         val user: String, val client: String?, val compose: String?, val buildx: String?,
         val engine: String?, val socket: String?, val storage: String?, val containers: List<Container>,
         val failure: String?, val installed: Boolean, val images: List<String>,
+        val componentErrors: List<String> = emptyList(),
     )
 
     suspend fun inspect(): Snapshot {
@@ -47,7 +48,8 @@ class LocalDocker(private val space: LinuxSpace) {
         return Snapshot(field("user") ?: throw IOException("未读取到当前空间用户"),
             field("client"), field("compose"), field("buildx"), field("engine"), field("socket"),
             field("storage"), rows, field("failure"), field("service") == "installed",
-            lines.filter { it.startsWith("image=") }.map { it.substringAfter('=') }.distinct())
+            lines.filter { it.startsWith("image=") }.map { it.substringAfter('=') }.distinct(),
+            lines.filter { it.startsWith("componentError=") }.map { it.substringAfter('=') })
     }
 
     suspend fun change(snapshot: Snapshot, container: Container, action: Action) {
@@ -182,11 +184,16 @@ class LocalDocker(private val space: LinuxSpace) {
             cd /
             echo "user=${'$'}USER"
             if ! command -v docker >/dev/null; then
+                echo 'componentError=docker 不在当前用户的可执行路径中'
                 [ "${'$'}1" = inspect ] && exit 0
                 exit 74
             fi
             if command -v containerd >/dev/null && command -v dockerd >/dev/null; then
                 echo service=installed
+            else
+                for service in dockerd containerd; do
+                    command -v "${'$'}service" >/dev/null || echo "componentError=${'$'}service 不可执行"
+                done
             fi
             uid=${'$'}(id -u)
             locate() {
@@ -235,10 +242,23 @@ class LocalDocker(private val space: LinuxSpace) {
                 echo "done=${'$'}3"
                 exit 0
             fi
-            client=${'$'}(timeout -k 1 3 docker --version 2>/dev/null) || { echo 'failure=client'; exit 0; }
-            echo "client=${'$'}client"
-            if compose=${'$'}(timeout -k 1 3 docker compose version --short 2>/dev/null); then echo "compose=${'$'}compose"; fi
-            if buildx=${'$'}(timeout -k 1 3 docker buildx version 2>/dev/null); then echo "buildx=${'$'}buildx"; fi
+            # 首次检查要启动 Go 程序和 CLI 插件。只向界面返回具体组件和退出码，
+            # 不把第三方插件的原始错误或客体配置内容带进设置页面。
+            probe() {
+                local key=${'$'}1 status out
+                shift
+                if out=${'$'}(timeout -k 2 10 docker "${'$'}@" 2>/dev/null); then
+                    if [ -n "${'$'}out" ]; then echo "${'$'}key=${'$'}out"; return 0; fi
+                    echo "componentError=docker ${'$'}* 未返回版本"
+                else
+                    status=${'$'}?
+                    echo "componentError=docker ${'$'}* 退出码 ${'$'}status"
+                fi
+                return 1
+            }
+            probe client --version || { echo 'failure=client'; exit 0; }
+            probe compose compose version --short || :
+            probe buildx buildx version || :
             [ -n "${'$'}endpoint" ] || exit 0
             echo "socket=${'$'}endpoint"
             local_cli() { timeout -k 1 4 docker -H "unix://${'$'}endpoint" "${'$'}@"; }

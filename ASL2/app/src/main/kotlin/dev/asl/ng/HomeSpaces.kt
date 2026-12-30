@@ -1,5 +1,6 @@
 package dev.asl.ng
 
+import dev.asl.ng.runtime.SpaceServices
 import androidx.compose.foundation.Image
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
@@ -46,14 +47,14 @@ internal data class HomeSpace(
     val desktop: HomeAction?,
     val setupPending: Boolean,
     val windows: Map<Int, FusionWindowRegistry.Window?>,
+    val stopSpace: () -> Unit,
 ) {
     val id: LinuxSpace.Id = space.id()
     val key: String get() = "${id.distribution()}-${id.number()}"
-    val desktopActive get() = id.distribution() == "ubuntu" &&
-        windows[FusionWindowRegistry.DESKTOP_SLOT]?.space == id.number()
+    val desktopActive get() = windows[FusionWindowRegistry.DESKTOP_SLOT]?.id == id
     val state get() = listOfNotNull(terminalState,
         "应用".takeIf { id.distribution() == "ubuntu" && windows.any { (slot, window) ->
-            slot != FusionWindowRegistry.DESKTOP_SLOT && window?.space == id.number()
+            slot != FusionWindowRegistry.DESKTOP_SLOT && window?.id == id
         } },
         "桌面".takeIf { desktopActive },
     ).joinToString(" · ")
@@ -133,7 +134,7 @@ internal fun SpaceDashboard(
     LaunchedEffect(current.key) { grid.scrollToItem(0) }
     val context = androidx.compose.ui.platform.LocalContext.current
     val focused = androidx.compose.ui.platform.LocalWindowInfo.current.isWindowFocused
-    var stopping by remember { mutableStateOf<Int?>(null) }
+    var stopping by remember { mutableStateOf<LinuxSpace.Id?>(null) }
     val windows by produceState(current.windows, current, focused, stopping) {
         if (!focused) return@produceState
         val target = stopping
@@ -143,7 +144,7 @@ internal fun SpaceDashboard(
                 value = withContext(Dispatchers.IO) { FusionWindowRegistry.active(context, withDesktop = true) }
                 if (FusionWindowRegistry.DESKTOP_SLOT !in value) break
             }
-            if (value[FusionWindowRegistry.DESKTOP_SLOT]?.space == target) {
+            if (value[FusionWindowRegistry.DESKTOP_SLOT]?.id == target) {
                 android.widget.Toast.makeText(context, "桌面尚未结束，请重试", android.widget.Toast.LENGTH_SHORT).show()
             }
             stopping = null
@@ -156,36 +157,55 @@ internal fun SpaceDashboard(
             value = withContext(Dispatchers.IO) { FusionWindowRegistry.active(context, withDesktop = true) }
         }
     }
-    LazyVerticalGrid(
-        columns = GridCells.Adaptive(302.dp), state = grid, modifier = modifier,
-        contentPadding = PaddingValues(start = 20.dp, end = 20.dp, bottom = 28.dp),
-        horizontalArrangement = Arrangement.spacedBy(16.dp),
-        verticalArrangement = Arrangement.spacedBy(16.dp),
-    ) {
-        item(span = { GridItemSpan(maxLineSpan) }) {
-            Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
-                Text("${spaces.size} 个空间  ·  共享存储可用 $available", Modifier.padding(start = 4.dp).weight(1f),
-                    color = colors.onSurface.copy(alpha = .62f), style = MiuixTheme.textStyles.body2)
-                val activity = context as? android.app.Activity
-                if (activity != null) Text("备份与恢复", Modifier.clip(CircleShape).clickable(enabled = enabled) {
-                    WindowMenu.show(activity, SpaceDialog("备份与恢复", actions = backups))
-                }.padding(horizontal = 10.dp, vertical = 7.dp),
-                    style = MiuixTheme.textStyles.body2, color = colors.primary)
+    // 同一行按最高的内容布局，避免服务状态、LuCI 地址或换行把某一张卡的按钮单独挤下去。
+    BoxWithConstraints(modifier) {
+        val columns = ((maxWidth - 40.dp + 16.dp) / (302.dp + 16.dp)).toInt().coerceAtLeast(1)
+        LazyVerticalGrid(
+            columns = GridCells.Fixed(1), state = grid, modifier = Modifier.fillMaxSize(),
+            contentPadding = PaddingValues(start = 20.dp, end = 20.dp, bottom = 28.dp),
+            verticalArrangement = Arrangement.spacedBy(16.dp),
+        ) {
+            item(span = { GridItemSpan(maxLineSpan) }) {
+                Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
+                    Text("${spaces.size} 个空间  ·  共享存储可用 $available", Modifier.padding(start = 4.dp).weight(1f),
+                        color = colors.onSurface.copy(alpha = .62f), style = MiuixTheme.textStyles.body2)
+                    val activity = context as? android.app.Activity
+                    if (activity != null) Text("备份与恢复", Modifier.clip(CircleShape).clickable(enabled = enabled) {
+                        WindowMenu.show(activity, SpaceDialog("备份与恢复", actions = backups))
+                    }.padding(horizontal = 10.dp, vertical = 7.dp),
+                        style = MiuixTheme.textStyles.body2, color = colors.primary)
+                }
             }
-        }
-        items(spaces, key = HomeSpace::key) { item ->
-            SpaceCard(item.copy(windows = windows), item.id == current.id, enabled, stopping == item.id.number()) {
-                stopping = item.id.number()
-                KdeDesktopActivity.stop(context, item.id.number())
+            items(spaces.chunked(columns), key = { it.first().key }) { group ->
+                Row(Modifier.fillMaxWidth().height(IntrinsicSize.Min), horizontalArrangement = Arrangement.spacedBy(16.dp)) {
+                    group.forEach { item ->
+                        key(item.key) {
+                            SpaceCard(item.copy(windows = windows), item.id == current.id, enabled,
+                                stopping == item.id, Modifier.weight(1f).fillMaxHeight()) {
+                                stopping = item.id
+                                KdeDesktopActivity.stop(context, item.id)
+                            }
+                        }
+                    }
+                    repeat(columns - group.size) { Spacer(Modifier.weight(1f)) }
+                }
             }
         }
     }
 }
 
 @Composable
-private fun SpaceCard(item: HomeSpace, active: Boolean, enabled: Boolean, stopping: Boolean, stopDesktop: () -> Unit) {
+private fun SpaceCard(item: HomeSpace, active: Boolean, enabled: Boolean, stopping: Boolean, modifier: Modifier, stopDesktop: () -> Unit) {
     val colors = MiuixTheme.colorScheme
     val shape = RoundedCornerShape(20.dp)
+    // 安装向导的发行版范围不限制用户自装的桌面。回到看板后只在后台扫描可见卡片，
+    // 不从上次安装记录推断当前状态。实际启动前还会重新核对会话文件。
+    val focused = androidx.compose.ui.platform.LocalWindowInfo.current.isWindowFocused
+    val installed by produceState<List<DesktopSessions.Session>?>(null, item.space, focused, item.setupPending) {
+        if (focused && !item.setupPending && item.id.distribution() != "openwrt") {
+            value = withContext(Dispatchers.IO) { runCatching { DesktopSessions.installed(item.space) }.getOrNull() }
+        }
+    }
     val login by produceState<String?>(null, item.space, item.setupPending) {
         value = withContext(Dispatchers.IO) {
             runCatching {
@@ -193,18 +213,29 @@ private fun SpaceCard(item: HomeSpace, active: Boolean, enabled: Boolean, stoppi
             }.getOrDefault("用户不可用")
         }
     }
-    Card(Modifier.fillMaxWidth().then(if (active) Modifier.border(1.5.dp, colors.primary, shape) else Modifier)) {
+    Card(modifier.then(if (active) Modifier.border(1.5.dp, colors.primary, shape) else Modifier)) {
         Column(
-            Modifier.fillMaxWidth().clip(shape).semantics { selected = active }
+            Modifier.fillMaxSize().clip(shape).semantics { selected = active }
                 .combinedClickable(enabled = enabled, role = Role.Button, onClickLabel = "切换到${item.title}",
                     onClick = item.select, onLongClickLabel = "管理空间", onLongClick = item.manage)
                 .padding(start = 18.dp, end = 14.dp, top = 16.dp, bottom = 10.dp),
         ) {
             Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
                 val logo = when (item.id.distribution()) {
-                    "ubuntu" -> R.drawable.distro_ubuntu
+                    "ubuntu", "ubuntu24" -> R.drawable.distro_ubuntu
+                    "arch" -> R.drawable.distro_archlinux
+                    "suse" -> R.drawable.distro_opensuse
+                    "rockylinux" -> R.drawable.distro_rockylinux
+                    "alpine" -> R.drawable.distro_alpinelinux
+                    "chimera" -> R.drawable.distro_chimera
+                    "gentoo" -> R.drawable.distro_gentoo
+                    "openwrt" -> R.drawable.distro_openwrt
+                    "nixos" -> R.drawable.distro_nixos
+                    "almalinux" -> R.drawable.distro_almalinux
+                    "kali" -> R.drawable.distro_kalilinux
+                    "void" -> R.drawable.distro_voidlinux
                     "fedora" -> R.drawable.distro_fedora
-                    "debian" -> R.drawable.distro_debian
+                    "debian", "debian12" -> R.drawable.distro_debian
                     else -> null
                 }
                 if (logo != null) Image(painterResource(logo), null, Modifier.size(36.dp))
@@ -219,13 +250,21 @@ private fun SpaceCard(item: HomeSpace, active: Boolean, enabled: Boolean, stoppi
                     Icon(MoreIcon, "管理${item.title}", Modifier.size(22.dp))
                 }
             }
+            val services by SpaceServices.forSpace(item.id).active.collectAsState()
+            val failure by SpaceServices.forSpace(item.id).failure.collectAsState()
+            val address = services[LuciService.NAME]
+            val context = androidx.compose.ui.platform.LocalContext.current
             Row(Modifier.fillMaxWidth().padding(top = 17.dp, bottom = 14.dp), verticalAlignment = Alignment.CenterVertically) {
                 val engines by SpaceEngine.spaces.collectAsState()
                 val running = listOfNotNull(item.state.takeIf(String::isNotBlank),
                     "Docker".takeIf { item.id in engines }).joinToString(" · ")
-                val status = if (running.isBlank()) colors.onSurface.copy(alpha = .4f) else colors.primary
+                // 安装状态与服务运行状态分开；选中某空间并不意味着已有进程。
+                val label = listOfNotNull(running.takeIf { it.isNotBlank() }?.let { "$it 运行中" },
+                    "LuCI 运行中".takeIf { address != null }, "后台服务运行中".takeIf { services.keys.any { it != LuciService.NAME } })
+                    .joinToString(" · ")
+                val status = if (label.isBlank()) colors.onSurface.copy(alpha = .4f) else colors.primary
                 Box(Modifier.size(7.dp).background(status, CircleShape))
-                Text(running.ifBlank { if (item.setupPending) "初始化未完成" else "就绪" },
+                Text(label.ifBlank { if (item.setupPending) "初始化未完成" else "未运行" },
                     Modifier.weight(1f).padding(start = 8.dp),
                     style = MiuixTheme.textStyles.body2, color = colors.onSurface.copy(alpha = .7f))
                 if (item.desktopActive) {
@@ -235,12 +274,38 @@ private fun SpaceCard(item: HomeSpace, active: Boolean, enabled: Boolean, stoppi
                         style = MiuixTheme.textStyles.body2, color = colors.primary)
                 } else if (active) Text("当前空间", style = MiuixTheme.textStyles.body2, color = colors.primary)
             }
+            failure?.let { Text(it, style = MiuixTheme.textStyles.body2, color = colors.onSurface) }
+            if (address != null) {
+                Text(address, Modifier.fillMaxWidth().clickable(role = Role.Button) {
+                    try {
+                        context.startActivity(android.content.Intent(android.content.Intent.ACTION_VIEW, android.net.Uri.parse(address)))
+                    } catch (_: android.content.ActivityNotFoundException) {
+                        android.widget.Toast.makeText(context, "未找到浏览器", android.widget.Toast.LENGTH_SHORT).show()
+                    }
+                }.padding(vertical = 10.dp), style = MiuixTheme.textStyles.body2, color = colors.primary)
+            }
+            Spacer(Modifier.weight(1f))
             Spacer(Modifier.fillMaxWidth().height(1.dp).background(colors.onSurface.copy(alpha = .08f)))
             Row(Modifier.fillMaxWidth().padding(top = 4.dp)) {
                 CardAction(MainDestination.TERMINAL.icon, item.terminal, enabled, Modifier.weight(1f))
-                item.desktop?.let {
-                    val action = if (item.desktopActive) it.copy(title = "重连桌面") else it
+                item.desktop?.takeIf {
+                    item.id.distribution() == "openwrt" || item.desktopActive ||
+                        KdeInstallation.supports(item.id.distribution()) || !installed.isNullOrEmpty()
+                }?.let {
+                    val action = when {
+                        item.id.distribution() == "openwrt" -> it.copy(title = if (address != null) "停止空间" else "启动空间")
+                        item.desktopActive -> it.copy(title = "重连桌面")
+                        installed?.isEmpty() == true -> it.copy(title = "安装桌面")
+                        (installed?.size ?: 0) > 1 || (KdeInstallation.supports(item.id.distribution()) &&
+                            installed?.singleOrNull()?.standardPlasma == false) -> it.copy(title = "选择桌面")
+                        installed?.size == 1 -> it.copy(title = installed?.single()?.title ?: it.title)
+                        else -> it
+                    }
                     CardAction(MainDestination.APPLICATIONS.icon, action, enabled && !stopping, Modifier.weight(1f))
+                }
+                if (services.isNotEmpty() && address == null) {
+                    CardAction(StopSpaceIcon, HomeAction("停止空间", Runnable(item.stopSpace)),
+                        enabled && !stopping, Modifier.weight(1f))
                 }
             }
         }
@@ -254,6 +319,7 @@ private fun CardAction(icon: ImageVector, action: HomeAction, enabled: Boolean, 
         .clickable(role = Role.Button, enabled = enabled && action.enabled, onClick = action.callback::run),
         horizontalArrangement = Arrangement.Center, verticalAlignment = Alignment.CenterVertically) {
         Icon(icon, null, Modifier.size(18.dp), tint = foreground)
-        Text(action.title, Modifier.padding(start = 7.dp), style = MiuixTheme.textStyles.body2, color = foreground)
+        Text(action.title, Modifier.padding(start = 7.dp), style = MiuixTheme.textStyles.body2, color = foreground,
+            maxLines = 1, overflow = TextOverflow.Ellipsis)
     }
 }

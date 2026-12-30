@@ -74,7 +74,7 @@ done:
 
 static void ng_random_id(char id[17]) {
     uint64_t value;
-    arc4random_buf(&value, sizeof(value));
+    ng_random_bytes(&value, sizeof(value));
     snprintf(id, 17, "%016" PRIx64, value);
 }
 
@@ -84,13 +84,18 @@ static int ng_publish_ref(int dir, const char *host, const char *token) {
     return ng_host_call(SYS_symlinkat, ref, dir, host, 0, 0);
 }
 
-static int ng_promote(int dir, const char *path, char guest[32]) {
-    if (ng_reference(dir, path, guest)) return 1;
+// 按 FD 托管时，路径只用于定位。并发替换后不能把原 FD 的属主写到新文件。
+static int ng_promote_checked(int dir, const char *path, char guest[32], const struct stat *expected) {
+    if (!expected && ng_reference(dir, path, guest)) return 1;
     char buf[PATH_MAX], id[17], token[17];
     const char *host = ng_host(dir, path, buf);
     if (!host) return 0;
     struct stat st;
     if (ng_host_call(SYS_newfstatat, dir, host, &st, AT_SYMLINK_NOFOLLOW, 0)) return -1;
+    if (expected && (expected->st_ino != st.st_ino || expected->st_dev != st.st_dev)) {
+        errno = ESTALE;
+        return -1;
+    }
     if (!S_ISREG(st.st_mode) || st.st_nlink != 1) return 0;
     struct ng_store store;
     if (ng_mount(&store)) return -1;
@@ -98,24 +103,48 @@ static int ng_promote(int dir, const char *path, char guest[32]) {
     int result = -1, fd = -1;
     mode_t mode = 0;
     int made_owner_writable = 0;
+    char pinned[64];
+    const char *pin = NULL;
     if (lock < 0) goto out;
-    if (ng_reference(dir, path, guest)) { result = 1; goto out; }
-    fd = ng_host_call(SYS_openat, dir, host, O_RDONLY | O_NOFOLLOW | O_CLOEXEC, 0, 0);
+    if (!expected && ng_reference(dir, path, guest)) { result = 1; goto out; }
+    // INODE-LINK: link/chown 只操作元数据，客体 root 不应因源文件为
+    // 0200/0000 而被要求打开数据流。O_PATH 固定对象，不跟随末端符号链接。
+    // fchown 的调用方可能持有 POSIX 记录锁。额外打开再关闭数据 FD 会解除锁。
+    int metadata_only = expected || (!(st.st_mode & S_IRUSR) && !geteuid());
+    fd = ng_host_call(SYS_openat, dir, host,
+            (metadata_only ? O_PATH : O_RDONLY) | O_NOFOLLOW | O_CLOEXEC, 0, 0);
     if (fd < 0) goto out;
     struct stat current;
-    struct ng_owner owner = {0, 0};
     if (ng_host_call(SYS_fstat, fd, &current, 0, 0, 0)) goto out;
     if (current.st_ino != st.st_ino || current.st_dev != st.st_dev) { errno = EAGAIN; goto out; }
     if (current.st_nlink != 1) { errno = EAGAIN; goto out; }
+    // 对齐普通 stat 的身份映射。带 setgid 的父目录可能分配不同的组，
+    // 托管前后必须看见同一对 UID/GID。
+    present_owner_as_root(&current.st_uid, &current.st_gid);
+    struct ng_owner owner = {current.st_uid, current.st_gid};
     mode = current.st_mode & 07777;
+    if (metadata_only) {
+        char actual[PATH_MAX];
+        if (ng_attr_path(fd, pinned)) goto out;
+        pin = pinned;
+        long n = ng_host_call(SYS_readlinkat, AT_FDCWD, pin, actual, sizeof(actual), 0);
+        if (n < 0) goto out;
+        // 相对路径也要核对实际归属，不能给空间外的文件改权限。
+        if (!g_ddnatv_root_len || (size_t)n <= g_ddnatv_root_len || n == sizeof(actual) ||
+            memcmp(actual, g_ddnatv_root, g_ddnatv_root_len) || actual[g_ddnatv_root_len] != '/') {
+            errno = EXDEV;
+            goto out;
+        }
+    }
     // The host requires owner write permission to set user xattrs. The
     // published object retains the original guest mode, including 0444.
     if (!(mode & S_IWUSR)) {
-        if (ng_host_call(SYS_fchmod, fd, mode | S_IWUSR, 0, 0, 0)) goto out;
+        if (pin ? ng_host_call(SYS_fchmodat, AT_FDCWD, pin, mode | S_IWUSR, 0, 0)
+                : ng_host_call(SYS_fchmod, fd, mode | S_IWUSR, 0, 0, 0)) goto out;
         made_owner_writable = 1;
     }
-    if (fsetxattr(fd, owner_key, &owner, sizeof(owner), 0)
-            || fsetxattr(fd, mode_key, &mode, sizeof(mode), 0)) goto out;
+    if (ng_attr_write(fd, pin, owner_key, &owner, sizeof(owner), 0)
+            || ng_attr_write(fd, pin, mode_key, &mode, sizeof(mode), 0)) goto out;
     ng_random_id(id);
     ng_random_id(token);
     if (ng_host_call(SYS_symlinkat, id, store.names, token, 0, 0)) goto out;
@@ -131,24 +160,41 @@ static int ng_promote(int dir, const char *path, char guest[32]) {
         errno = error;
         goto out;
     }
+    // 仅在文件已进入私有对象库、客体权限已记录后，允许后端读取元数据。
+    // 失败时先交换回去，不能让外部路径留下一个无效引用。
+    if (pin && ng_host_call(SYS_fchmodat, AT_FDCWD, pin, mode | S_IRUSR | S_IWUSR, 0, 0)) {
+        int error = errno;
+        if (!ng_host_call(SYS_renameat2, dir, host, store.objects, id, RENAME_EXCHANGE)) {
+            ng_host_call(SYS_unlinkat, store.objects, id, 0, 0, 0);
+            ng_host_call(SYS_unlinkat, store.names, token, 0, 0, 0);
+        }
+        errno = error;
+        goto out;
+    }
     // Publish the same stat hint as ng_create under LOCK_EX. Removal
     // still verifies references against the live names directory.
     int one = 1;
-    fsetxattr(fd, count_key, &one, sizeof(one), 0);
-    ng_remember_name(fd, NULL, dir, host);
+    ng_attr_write(fd, pin, count_key, &one, sizeof(one), 0);
+    ng_remember_name(fd, pin, dir, host);
     snprintf(guest, 32, "/ng/%s", token);
     result = 1;
 out:
     if (fd >= 0) {
         int saved = errno;
-        if (made_owner_writable && result != 1)
-            ng_host_call(SYS_fchmod, fd, mode, 0, 0, 0);
+        if (made_owner_writable && result != 1) {
+            if (pin) ng_host_call(SYS_fchmodat, AT_FDCWD, pin, mode, 0, 0);
+            else ng_host_call(SYS_fchmod, fd, mode, 0, 0, 0);
+        }
         close(fd);
         errno = saved;
     }
     if (lock >= 0) ng_finish(lock, result);
     ng_release(&store);
     return result;
+}
+
+static int ng_promote(int dir, const char *path, char guest[32]) {
+    return ng_promote_checked(dir, path, guest, NULL);
 }
 
 static int ng_root_link(int source, const char *from, int dest, const char *to) {

@@ -11,62 +11,120 @@
 #include <linux/memfd.h>
 #include <sys/vfs.h>
 
-/* The reviewed Ubuntu ARM64 glibc TLS startup sequence. Only its robust-list
- * call is replaced. Use a sealed executable copy and leave the input intact. */
-/* A managed static ELF's physical object is private and non-executable.
- * After checking guest execute access, expose an immutable snapshot to the
- * same NG loader as other static programs. Go bytes must remain identical. */
-static int ng_static_loader_copy(const char *path, int managed) {
+/* 大型 ARM64 静态程序同样需要托管 inode 的执行权限和只读快照。
+ * 原来一次 malloc 整个文件且只接受 16 MiB，较大的程序会误报上次
+ * xattr 查询的 ENODATA。只保留固定大小的缓冲，不改原文件或权限位。 */
+#define NG_STATIC_CHUNK (256u * 1024u)
+static int ng_static_io(int fd, void *buf, size_t count, off_t offset, int writing) {
+    unsigned char *data = buf;
+    while (count) {
+        ssize_t n = writing ? pwrite(fd, data, count, offset) : pread(fd, data, count, offset);
+        if (n < 0 && errno == EINTR) continue;
+        if (n < 0) return -1;
+        if (!n) { errno = EIO; return -1; } /* 复制期间被截断，不能交付不完整快照。 */
+        count -= (size_t)n;
+        data += n;
+        offset += n;
+    }
+    return 0;
+}
+
+/* 只识别已验证的 glibc TLS 启动序列。跨块保留最后七条指令，
+ * 不跨 PT_LOAD 边界匹配。Go 的快照保持逐字节一致。 */
+static int ng_static_stream(int fd, int copy, uint64_t size,
+                            const struct ddnatv_phdr *segments, int count, off_t *site) {
     static const uint32_t before[] = {
         0xd2800c68, 0xf9007661, 0, 0xd2800301,
         0x39104660, 0xd1190280, 0xa90d8260, 0xd4000001,
     };
+    const size_t overlap = sizeof(before) - sizeof(uint32_t);
+    unsigned char *buf = malloc(NG_STATIC_CHUNK + overlap);
+    if (!buf) return -1;
+    *site = -1;
+    for (uint64_t offset = 0; offset < size;) {
+        size_t chunk = size - offset > NG_STATIC_CHUNK ? NG_STATIC_CHUNK : size - offset;
+        size_t carry = offset && count ? overlap : 0;
+        if (ng_static_io(fd, buf + carry, chunk, offset, 0) ||
+                (copy >= 0 && ng_static_io(copy, buf + carry, chunk, offset, 1))) goto failed;
+        uint64_t base = offset - carry;
+        for (int i = 0; i < count; ++i) {
+            const struct ddnatv_phdr *p = &segments[i];
+            if (p->type != PT_LOAD || !(p->flags & PF_X) || p->offset % 4) continue;
+            uint64_t start = p->offset > base ? p->offset : base;
+            uint64_t end = p->offset + p->filesz;
+            if (end > offset + chunk) end = offset + chunk;
+            for (uint64_t at = start; at + sizeof(before) <= end; at += 4) {
+                const uint32_t *words = (const uint32_t *)(buf + (at - base));
+                if (words[0] != before[0] || words[1] != before[1]
+                        || (words[2] & 0xffc003ff) != 0x39400000
+                        || memcmp(words + 3, before + 3, 5 * sizeof(uint32_t))) continue;
+                off_t candidate = (off_t)(at + overlap);
+                if (*site >= 0 && *site != candidate) { errno = ENOEXEC; goto failed; }
+                *site = candidate;
+            }
+        }
+        offset += chunk;
+        if (offset < size && count) memmove(buf, buf + carry + chunk - overlap, overlap);
+    }
+    free(buf);
+    return 0;
+failed:
+    {
+        int error = errno;
+        free(buf);
+        errno = error;
+        return -1;
+    }
+}
+
+static int ng_static_loader_copy(const char *path, int managed) {
     int original = open(path, O_RDONLY | O_CLOEXEC);
     if (original < 0) return -1;
     struct stat info;
+    if (fstat(original, &info)) return ng_finish(original, -1);
+    if (!S_ISREG(info.st_mode) || info.st_size <= 0) {
+        errno = ENOEXEC;
+        return ng_finish(original, -1);
+    }
+    /* 路径检查保留父目录搜索权限，另核对已打开的对象，避免改名后借用另一文件的执行位。 */
+    if (managed && (faccessat(AT_FDCWD, path, X_OK, AT_EACCESS) ||
+                    ng_fd_permit(original, NULL, &info, X_OK))) return ng_finish(original, -1);
     struct ddnatv_phdr segments[64];
     uint16_t machine;
+    errno = 0;
     int n = read_elf_phdrs(original, &machine, segments, 64);
-    int go = n > 0 && machine == EM_AARCH64 && elf_is_go(original, segments, n);
-    if (n <= 0 || machine != EM_AARCH64 || fstat(original, &info)
-            || !S_ISREG(info.st_mode) || info.st_size <= 0 || info.st_size > 16 * 1024 * 1024
-            || (go && !managed) || (managed && faccessat(AT_FDCWD,path,X_OK,AT_EACCESS))) {
-        close(original);
-        return -1;
+    if (n <= 0 || machine != EM_AARCH64) {
+        if (n > 0 || !errno) errno = ENOEXEC;
+        return ng_finish(original, -1);
     }
-    size_t size = info.st_size;
-    unsigned char *image = malloc(size);
-    if (!image) { close(original); return -1; }
-    ssize_t bytes = pread(original, image, size, 0);
-    close(original);
-    uint32_t *site = NULL;
-    if (!go && bytes == (ssize_t)size) for (int segment = 0; segment < n; ++segment) {
-        struct ddnatv_phdr *p = &segments[segment];
-        if (p->type != PT_LOAD || !(p->flags & PF_X) || p->offset % 4
-                || p->offset > size || p->filesz > size - p->offset
-                || p->filesz < sizeof(before)) continue;
-        for (size_t at = p->offset; at <= p->offset + p->filesz - sizeof(before); at += 4) {
-            uint32_t *words = (uint32_t *)(image + at);
-            if (words[0] != before[0] || words[1] != before[1]
-                    || (words[2] & 0xffc003ff) != 0x39400000
-                    || memcmp(words + 3, before + 3, 5 * sizeof(uint32_t))) continue;
-            if (site) { free(image); return -1; }
-            site = words + 7;
+    uint64_t size = (uint64_t)info.st_size;
+    for (int i = 0; i < n; ++i) {
+        const struct ddnatv_phdr *p = &segments[i];
+        if (p->type == PT_LOAD && (p->offset > size || p->filesz > size - p->offset)) {
+            errno = ENOEXEC;
+            return ng_finish(original, -1);
         }
     }
-    int copy = -1;
-    if (site || (managed && bytes == (ssize_t)size)) {
-        if (site) *site = 0x928004a0; /* mov x0, #-ENOSYS */
-        copy = ng_host_call(SYS_memfd_create, "ng-static-elf", MFD_CLOEXEC | MFD_ALLOW_SEALING, 0, 0, 0);
-        if (copy >= 0 && (write(copy, image, size) != (ssize_t)size
-                || fcntl(copy, F_ADD_SEALS, F_SEAL_WRITE | F_SEAL_GROW | F_SEAL_SHRINK | F_SEAL_SEAL) < 0)) {
-            close(copy);
-            copy = -1;
-        }
+    int go = elf_is_go(original, segments, n);
+    off_t site;
+    /* 非托管 ELF 无需常驻额外副本。只有命中 glibc 兼容序列时再生成快照，
+     * 复制过程中重新校验实际内容，不使用首次检查得到的偏移。 */
+    if (!managed && (go || ng_static_stream(original, -1, size, segments, n, &site) || site < 0))
+        return ng_finish(original, -1);
+    int copy = ng_host_call(SYS_memfd_create, "ng-static-elf", MFD_CLOEXEC | MFD_ALLOW_SEALING, 0, 0, 0);
+    if (copy < 0) return ng_finish(original, -1);
+    int result = ng_static_stream(original, copy, size, segments, go ? 0 : n, &site);
+    ng_finish(original, 0);
+    if (result || (!managed && site < 0)) return ng_finish(copy, -1);
+    if (site >= 0) {
+        uint32_t fallback = 0x928004a0; /* mov x0, #-ENOSYS */
+        if (ng_static_io(copy, &fallback, sizeof(fallback), site, 1)) return ng_finish(copy, -1);
     }
-    free(image);
+    if (fcntl(copy, F_ADD_SEALS, F_SEAL_WRITE | F_SEAL_GROW | F_SEAL_SHRINK | F_SEAL_SEAL) < 0)
+        return ng_finish(copy, -1);
     return copy;
 }
+#undef NG_STATIC_CHUNK
 
 static ssize_t ng_guest_copy(pid_t,void *,uintptr_t,size_t,int);
 static int ng_string(pid_t,uintptr_t,char *,size_t);
@@ -110,7 +168,7 @@ static int ng_listener(int trace_go) {
         WATCH(getxattr), WATCH(fgetxattr), WATCH(setxattr), WATCH(fsetxattr),
 #if defined(SYS_fchmodat2) && !defined(NG_SCOPED_ABI)
         BPF_JUMP(BPF_JMP|BPF_JEQ|BPF_K,SYS_fchmodat2,0,1),
-        BPF_STMT(BPF_RET|BPF_K,(trace_go && ng_mount_enabled)?SECCOMP_RET_USER_NOTIF:SECCOMP_RET_ALLOW),
+        BPF_STMT(BPF_RET|BPF_K,trace_go?SECCOMP_RET_USER_NOTIF:SECCOMP_RET_ALLOW),
 #endif
         WATCH(mkdirat), WATCH(fchownat), WATCH(fchmodat),
         WATCH(renameat), WATCH(renameat2), WATCH(fchmod), WATCH(fchown), WATCH(getcwd),
@@ -226,6 +284,46 @@ static int ng_child_base(pid_t pid,int dir,char *path) {
 #endif
     if(path[0]=='/') return AT_FDCWD;
     return ng_child_fd(pid,dir,*path!=0);
+}
+#define NG_MUSL_INTERP "/lib/ld-musl-aarch64.so.1"
+#ifndef NG_SCOPED_ABI
+// MUSL-09: 普通 musl ELF 的文件和身份由现有监督器处理。不能把 glibc 的
+// LD_PRELOAD 传给它，也不能再加载一套 inode 模块，两次转换会破坏路径和身份。
+// 仅给已有空间网络端点的进程提供无 libc 依赖的 TUN 库，仍由监督器处理 geteuid。
+#define NG_MUSL_TUN "/run/asl-runtime/libngtun.so"
+static int ng_musl_tun_session;
+static int ng_musl_tun_available(const char *loader) {
+    if (!loader || strncmp(loader,g_ddnatv_root,g_ddnatv_root_len) ||
+        strcmp(loader+g_ddnatv_root_len,NG_MUSL_INTERP)) return 0;
+    const char *endpoint=getenv("NG_TUN_AUTO");
+    return endpoint && !strncmp(endpoint,"ng-tun-",7) &&
+        !getenv("NG_NETLINK_MODE") && !getenv("NG_MOUNT_VIEW") && !getenv("NG_PEER_VIEW");
+}
+static int ng_musl_tun_open(int flags) {
+    // 客体不能指定库的来源或打开模式。仅交付与 NG 启动器同目录的一个只读文件。
+    if (flags & (O_ACCMODE|O_CREAT|O_TRUNC|O_APPEND|O_PATH|O_DIRECTORY)) {
+        errno=EROFS;
+        return -1;
+    }
+    const char *slash=strrchr(g_exec_loader,'/');
+    char module[PATH_MAX];
+    if (!slash || snprintf(module,sizeof(module),"%.*s/libngtun.so",
+            (int)(slash-g_exec_loader),g_exec_loader)>=(int)sizeof(module)) {
+        errno=ENOENT;
+        return -1;
+    }
+    return ng_host_call(SYS_openat,AT_FDCWD,module,O_RDONLY|O_CLOEXEC|O_NOFOLLOW,0,0);
+}
+#endif
+static int ng_musl_interpreter(int fd, const struct ddnatv_phdr *segments, int count) {
+    for (int i=0; i<count; ++i) {
+        if (segments[i].type != PT_INTERP) continue;
+        char name[sizeof(NG_MUSL_INTERP)];
+        return segments[i].filesz==sizeof(name) &&
+            pread(fd,name,sizeof(name),segments[i].offset)==sizeof(name) &&
+            !memcmp(name,NG_MUSL_INTERP,sizeof(name));
+    }
+    return 0;
 }
 #include "go-sockets.c"
 #include "go-exec.c"
@@ -1282,6 +1380,21 @@ static long ng_static_request(int listener, struct seccomp_notif *q, unsigned *f
     }
 #ifdef SYS_fchmodat2
     if(nr==SYS_fchmodat2) {
+        // FS-02: 解包时 chown 后重设 SGID。托管引用是内部链接，
+        // nofollow 只针对客体链接，容器的挂载策略继续单独检查。
+        if(!rooted && !ng_mount_enabled && a[3]==AT_SYMLINK_NOFOLLOW) {
+            char leaf[PATH_MAX],ref[32];
+            if(ng_string(pid,a[1],leaf,sizeof(leaf)))return -1;
+            if(!*leaf){errno=ENOENT;return -1;}
+            int dir=ng_child_base(pid,a[0],leaf);
+            if(dir==-1)return -1;
+            int rc=-1;
+            if(!ng_search(dir,leaf,0)) {
+                if(ng_reference(dir,leaf,ref))rc=ng_guest_mode(ref,a[2]);
+                else rc=fchmodat(dir,leaf,a[2],AT_SYMLINK_NOFOLLOW);
+            }
+            return dir==AT_FDCWD ? rc : ng_finish(dir,rc);
+        }
         /* Go uses nofollow chmod when unpacking. Never apply guest modes
          * directly to Android inodes. For other forms let libc/Go use
          * the checked fchmodat and pinned proc-fd paths below. */
@@ -2199,6 +2312,16 @@ static long ng_static_request(int listener, struct seccomp_notif *q, unsigned *f
     int r=-1;
     switch(nr) {
     case SYS_openat: {
+        // FS-01: A publishable anonymous inode needs linkat through the caller's
+        // fd table. Until supported by the managed store, report this at
+        // open time so callers can use atomic named temporary files.
+#ifndef NG_SCOPED_ABI
+        if(!rooted && !ng_mount_enabled && ng_go_task_of(pid) &&
+           (a[2]&O_TMPFILE)==O_TMPFILE && !(a[2]&O_EXCL)) {
+            errno=EOPNOTSUPP;
+            break;
+        }
+#endif
         const char *target = path;
         const char *suffix = !strncmp(path, "/proc/self/", 11) ? path + 10
                 : !strncmp(path, "/proc/thread-self/", 18) ? path + 17 : NULL;
@@ -2228,7 +2351,9 @@ static long ng_static_request(int listener, struct seccomp_notif *q, unsigned *f
         }
         int data=-2;
 #ifndef NG_SCOPED_ABI
-        if(!rooted) data=ng_domain_open(path,a[2]);
+        if(!rooted && ng_musl_tun_session && !strcmp(path,NG_MUSL_TUN))
+            data=ng_musl_tun_open(a[2]);
+        else if(!rooted) data=ng_domain_open(path,a[2]);
 #endif
         if(!rooted && data==-2) data=ng_open_proc_view_as(base, target, a[2], pid);
         if (data == -2) {
@@ -2405,7 +2530,9 @@ static void ng_static_serve(int listener,pid_t child,const char *executable,int 
         long prior=-1;
         if(q.data.nr==SYS_mkdirat || (q.data.nr==SYS_openat && (q.data.args[2]&O_CREAT))) {
             struct ng_go_task *task=ng_go_task_of(q.pid);
-            if(task && task->job_root && task->mounts.rooted) {
+            // FS-03: 安装器临时调整 umask 时按创建者的掩码落盘，
+            // 避免宿主掩码将 0440 收窄为 0400，影响配置校验。
+            if(task && (!task->job_root || task->mounts.rooted)) {
                 char label[64],buf[512];
                 snprintf(label,sizeof(label),"/proc/%d/status",q.pid);
                 int fd=ng_store_open(AT_FDCWD,label,O_RDONLY|O_CLOEXEC);
@@ -2491,6 +2618,8 @@ static int ng_static_start(const char *executable, int copy, const char *go_imag
         close(pair[1]);
         int events=direct_go?ng_go_signals():-1;
 #ifndef NG_SCOPED_ABI
+        // 在监督器自己的进程中记录，避免多个并发 exec 互相改变预加载策略。
+        ng_musl_tun_session=direct_go && ng_musl_tun_available(executable);
         if(direct_go) ng_close_launch_channels(pair[0]);
         if(events>=0 && ng_go_attach(child)==0) {
             char guest[PATH_MAX];

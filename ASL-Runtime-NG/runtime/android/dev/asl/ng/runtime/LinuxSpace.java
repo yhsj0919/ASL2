@@ -37,8 +37,15 @@ public final class LinuxSpace {
     private final String distro;
 
     public static LinuxSpace distribution(Context context, String distro) {
-        if (!List.of("debian","fedora").contains(distro)) throw new IllegalArgumentException(distro);
-        return new LinuxSpace(context,1,distro);
+        return distribution(context, distro, 1);
+    }
+
+    // 桌面窗口与启动它的进程可能不同。必须同时保留发行版和空间编号，
+    // 否则重连、X11 或临时测试空间可能误用同发行版 1 号空间的用户和文件。
+    public static LinuxSpace distribution(Context context, String distro, int number) {
+        if ("ubuntu".equals(distro)) return new LinuxSpace(context, number);
+        if (!List.of("debian","fedora","ubuntu24","debian12","arch","void","suse","kali","rockylinux","almalinux","alpine","chimera","gentoo","openwrt").contains(distro)) throw new IllegalArgumentException(distro);
+        return new LinuxSpace(context, number, distro);
     }
     private final File terminalCompat;
 
@@ -85,11 +92,17 @@ public final class LinuxSpace {
     // persist its first-run state before an installed space becomes visible.
     public static int createUbuntu(Context context, java.util.function.IntPredicate reserve)
             throws IOException, InterruptedException {
+        return createUbuntu(context,reserve,ignored -> {});
+    }
+
+    public static int createUbuntu(Context context, java.util.function.IntPredicate reserve,
+                                   java.util.function.IntConsumer progress) throws IOException, InterruptedException {
+        var layers=GuestImages.prepare(context,"ubuntu",progress);
         synchronized (LinuxSpace.class) {
             int number = 1;
             while (new LinuxSpace(context, number).root.exists()) number++;
             if (!reserve.test(number)) throw new IOException("无法保存新空间的初始化进度");
-            new LinuxSpace(context, number).prepare();
+            new LinuxSpace(context, number).prepareLayers(layers, progress);
             return number;
         }
     }
@@ -128,22 +141,33 @@ public final class LinuxSpace {
 
     private void installX11InputLayer(Path destination) throws IOException, InterruptedException {
         Path marker = destination.resolve(".ng-x11-input-v2");
-        if (Files.isRegularFile(marker)) return;
+        Path permissions = destination.resolve(".ng-x11-input-dirs-v1");
+        boolean legacy = Files.isRegularFile(marker, java.nio.file.LinkOption.NOFOLLOW_LINKS);
+        if (legacy && Files.isRegularFile(permissions, java.nio.file.LinkOption.NOFOLLOW_LINKS)) return;
         Path layer = Files.createTempDirectory(context.getCacheDir().toPath(), "ng-x11-input-");
         try {
             unpackBundledTar("ubuntu26-x11-input.bundle", layer);
             Files.walkFileTree(layer, new java.nio.file.SimpleFileVisitor<Path>() {
                 @Override public java.nio.file.FileVisitResult preVisitDirectory(Path directory,
                         java.nio.file.attribute.BasicFileAttributes attributes) throws IOException {
-                    Path target = destination.resolve(layer.relativize(directory));
+                    Path relative = layer.relativize(directory);
+                    Path target = destination.resolve(relative);
                     if (Files.isSymbolicLink(target)) return java.nio.file.FileVisitResult.SKIP_SUBTREE;
-                    if (!Files.exists(target)) Files.createDirectory(target);
-                    if (!Files.isDirectory(target)) return java.nio.file.FileVisitResult.SKIP_SUBTREE;
+                    boolean create = !legacy && Files.notExists(target, java.nio.file.LinkOption.NOFOLLOW_LINKS);
+                    if (create) Files.createDirectory(target);
+                    if (!Files.isDirectory(target, java.nio.file.LinkOption.NOFOLLOW_LINKS))
+                        return java.nio.file.FileVisitResult.SKIP_SUBTREE;
+                    // 升级只核对随包组件清单下的公共资源目录，不扫描整个系统，
+                    // 不重装用户删除的文件，也不改 /etc 或管理员设置的客体权限。
+                    if (create || (legacy && relative.getNameCount() > 2 &&
+                            (relative.startsWith("usr/lib") || relative.startsWith("usr/share"))))
+                        GuestFiles.publicLayerDirectory(destination, relative);
                     return java.nio.file.FileVisitResult.CONTINUE;
                 }
 
                 @Override public java.nio.file.FileVisitResult visitFile(Path file,
                         java.nio.file.attribute.BasicFileAttributes attributes) throws IOException {
+                    if (legacy) return java.nio.file.FileVisitResult.CONTINUE;
                     // Older offline input bundles contain a dpkg hook for an
                     // unregistered package. APT installs its own hook with ibus.
                     if (layer.relativize(file).toString().equals("usr/share/python3/runtime.d/ibus.rtupdate"))
@@ -158,7 +182,9 @@ public final class LinuxSpace {
                     return java.nio.file.FileVisitResult.CONTINUE;
                 }
             });
-            Files.createFile(marker);
+            if (!legacy) Files.createFile(marker);
+            if (Files.notExists(permissions, java.nio.file.LinkOption.NOFOLLOW_LINKS))
+                Files.createFile(permissions);
         } finally {
             removeTree(layer);
         }
@@ -184,33 +210,7 @@ public final class LinuxSpace {
     }
 
     File sharedXWayland() throws IOException, InterruptedException {
-        synchronized (LinuxSpace.class) {
-            Path graphics = sharedGraphicsDirectory().toPath();
-            if (!SharedComponents.selection(context, "xwayland").isEmpty())
-                return SharedComponents.resolve(context, "xwayland", "xwayland-24.1.15",
-                        List.of("Xwayland", "redirect"));
-            Path component = graphics.resolve("xwayland-24.1.15");
-            if (Files.isExecutable(component.resolve("Xwayland"))
-                    && Files.isExecutable(component.resolve("redirect"))) return component.toFile();
-            Files.createDirectories(graphics);
-            Path pending = Files.createTempDirectory(graphics, ".xwayland-");
-            try {
-                unpackBundledTar("xwayland-24.1.15.bundle", pending);
-                if (!Files.isExecutable(pending.resolve("Xwayland"))
-                        || !Files.isExecutable(pending.resolve("redirect"))) {
-                    throw new IOException("XWayland 组件缺少可执行文件");
-                }
-                try {
-                    Files.move(pending, component, StandardCopyOption.ATOMIC_MOVE);
-                } catch (IOException race) {
-                    if (!Files.isExecutable(component.resolve("Xwayland"))
-                            || !Files.isExecutable(component.resolve("redirect"))) throw race;
-                }
-                return component.toFile();
-            } finally {
-                removeTree(pending);
-            }
-        }
+        return ComponentVersions.xwayland(context);
     }
 
     File sharedGtkPixbuf() throws IOException, InterruptedException {
@@ -328,6 +328,18 @@ public final class LinuxSpace {
             return Files.readString(root.toPath().resolve(LABEL));
         } catch (IOException missing) {
             return switch (distro) {
+                case "rockylinux" -> "Rocky Linux 9";
+                case "chimera" -> "Chimera Linux 20261103";
+                case "gentoo" -> "Gentoo OpenRC 20261227";
+                case "openwrt" -> "OpenWrt 24.10.5";
+                case "alpine" -> "Alpine Linux 3.25";
+                case "almalinux" -> "AlmaLinux 9";
+                case "arch" -> "Arch Linux ARM";
+                case "void" -> "Void Linux";
+                case "suse" -> "openSUSE Tumbleweed";
+                case "kali" -> "Kali Linux";
+                case "ubuntu24" -> "Ubuntu 24.04";
+                case "debian12" -> "Debian 12";
                 case "debian" -> "Debian " + number;
                 case "fedora" -> "Fedora " + number;
                 default -> "Ubuntu " + number;
@@ -335,14 +347,24 @@ public final class LinuxSpace {
         }
     }
 
+    /** 只为没有指定语言的空间提供默认值，保留客体的系统配置和符号链接。 */
+    public void setFallbackLocale(String locale) throws IOException {
+        if (!GuestLocales.valid(locale)) throw new IllegalArgumentException("无效的语言名称");
+        writeMetadata(GuestLocales.FALLBACK, locale);
+    }
+
     public void rename(String name) throws IOException {
         String value = name.strip();
         if (value.isEmpty() || value.length() > 48 || value.codePoints().anyMatch(Character::isISOControl)) {
             throw new IOException("请输入 1 至 48 个字符的空间名称");
         }
+        writeMetadata(LABEL, value);
+    }
+
+    private void writeMetadata(String key, String value) throws IOException {
         synchronized (LinuxSpace.class) {
             requireReady();
-            Path label = root.toPath().resolve(LABEL);
+            Path label = root.toPath().resolve(key);
             Path temp = Files.createTempFile(root.toPath(), ".ng-name-", ".tmp");
             try {
                 Files.writeString(temp, value);
@@ -457,6 +479,8 @@ public final class LinuxSpace {
                 ComponentVersions.selectDriver(context, id(), null);
                 UbuntuLoaderCompatibility.forget(path);
                 removeTree(trash);
+                removeTree(GuestLocales.cache(this));
+                Files.deleteIfExists(procVersionCache());
             }
         }
     }
@@ -564,7 +588,7 @@ public final class LinuxSpace {
             }
             snapshotCheckpoint();
             try {
-                UbuntuLoaderCompatibility.prepare(staging, distro);
+                prepareLoader(staging, distro);
             } finally {
                 UbuntuLoaderCompatibility.forget(staging);
             }
@@ -610,7 +634,7 @@ public final class LinuxSpace {
         }
     }
 
-    private static void removeTree(Path root) throws IOException {
+    static void removeTree(Path root) throws IOException {
         if (!Files.exists(root, java.nio.file.LinkOption.NOFOLLOW_LINKS)) return;
         try (var paths = Files.walk(root)) {
             for (Path path : paths.sorted(Comparator.reverseOrder()).toList()) Files.delete(path);
@@ -658,8 +682,16 @@ public final class LinuxSpace {
         }
     }
 
+    // 账号数据库必须记录客体存在的登录 shell，不能写入 NG 私有启动器路径。
+    String loginShell() {
+        return new File(root, "bin/bash").isFile() || new File(root,"usr/bin/bash").isFile()
+                ? "/bin/bash" : "/bin/sh";
+    }
+
+    private String bootstrapShell() { return MuslBridge.required(root.toPath()) ? ".ng-bridge/usr/bin/bash" : "usr/bin/bash"; }
+
     public boolean isReady() {
-        return new File(root, ".ng-ready").isFile() && new File(root,"usr/bin/bash").isFile();
+        return new File(root, ".ng-ready").isFile() && new File(root,bootstrapShell()).isFile();
     }
 
     public Id id() {
@@ -767,17 +799,48 @@ public final class LinuxSpace {
                 + ":/dev/shm|/dev:/dev|/sys:/sys";
     }
 
+    // 仅普通联网进程使用只读名称兼容接口。隔离进程或已接管网络的空间
+    // 继续使用自己的设备视图，不将拒绝访问解释成查询宿主网络的请求。
+    String interfaceLibrary() {
+        return context.getApplicationInfo().nativeLibraryDir + "/libnginterfaces.so";
+    }
+
+    String tunLibrary() {
+        return context.getApplicationInfo().nativeLibraryDir + "/libngtun.so";
+    }
+
+    String networkLibraries() {
+        return tunLibrary() + ":" + interfaceLibrary() + ":";
+    }
+
     String sessionPreload(boolean scoped) throws IOException {
         // Graphical applications can spawn PTY children as well. On this
         // Android kernel TCGETS works while libc's TCGETS2 returns EACCES.
         return prepareHook(scoped).getPath() + (scoped ? "" : ":" + terminalCompat.getPath());
     }
 
+    private Path procVersionCache() {
+        return context.getCacheDir().toPath().resolve("ng-proc-version-" + root.getName());
+    }
+
+    private String withProcVersion(String bindings) {
+        // 宿主可直接读取时继续走真实 procfs。只在受限系统上增加更具体的只读绑定。
+        var version = new File("/proc/version");
+        if (version.isFile() && version.canRead()) return bindings;
+        try {
+            var kernel = Os.uname();
+            return GuestProcVersion.attach(procVersionCache(), bindings, kernel.sysname, kernel.release, kernel.version);
+        } catch (IOException | UnsupportedOperationException error) {
+            android.util.Log.w("NGProc", "无法准备内核版本视图，继续沿用原有 procfs", error);
+            return bindings;
+        }
+    }
+
     String withHostDiscovery(String bindings) {
         if (android.os.Build.VERSION.SDK_INT >= 30 && android.os.Environment.isExternalStorageManager()) {
             bindings += "|" + android.os.Environment.getExternalStorageDirectory().getAbsolutePath() + ":/mnt/android";
         }
-        return bindings + "|" + hostDiscoveryReport() + ":/run/asl-devices.json";
+        return withProcVersion(bindings + "|" + hostDiscoveryReport() + ":/run/asl-devices.json");
     }
 
     public static void mapAudioEndpoint(Map<String, String> environment) {
@@ -812,6 +875,14 @@ public final class LinuxSpace {
     }
 
     public void prepare() throws IOException, InterruptedException {
+        prepare(ignored -> {});
+    }
+
+    public void prepare(java.util.function.IntConsumer progress) throws IOException, InterruptedException {
+        prepareLayers(isReady() ? null : GuestImages.prepare(context,distro,progress), progress);
+    }
+
+    private void prepareLayers(java.util.List<Path> layers, java.util.function.IntConsumer progress) throws IOException, InterruptedException {
         Path journal = backupPermissionJournal();
         if (Files.exists(journal, java.nio.file.LinkOption.NOFOLLOW_LINKS)) {
             try (var channel = openBackupLock(); var guard = tryBackupLock(channel)) {
@@ -824,10 +895,16 @@ public final class LinuxSpace {
                 Files.deleteIfExists(hostDiscoveryGrant());
                 Files.deleteIfExists(hostDiscoveryReport());
                 ComponentVersions.selectDriver(context, id(), null);
-                if (distro.equals("ubuntu")) importImage();
-                else importDistribution();
+                if (layers == null) throw new IOException("空间已删除，请重新选择");
+                if (distro.equals("ubuntu")) importImage(layers, progress);
+                else importDistribution(layers.get(0), progress);
             }
-            UbuntuLoaderCompatibility.prepare(root.toPath(),distro);
+            // 已导入的旧空间可能先在终端编译，不能等首次打开图形窗口才迁移。
+            if (distro.equals("ubuntu") &&
+                    Files.isRegularFile(root.toPath().resolve(".ng-x11-input-v2"), java.nio.file.LinkOption.NOFOLLOW_LINKS) &&
+                    Files.notExists(root.toPath().resolve(".ng-x11-input-dirs-v1"), java.nio.file.LinkOption.NOFOLLOW_LINKS))
+                prepareX11Input();
+            prepareLoader(root.toPath(), distro);
             prepareSharedMemory();
             if (!usesObjectMount()) {
                 Files.createDirectories(root.toPath().resolve("var/lib/ng-inode/objects"));
@@ -841,9 +918,41 @@ public final class LinuxSpace {
                 }
             }
             installHostDiscoveryCommand();
+            prepareInstalledSudo();
             if (capabilities().hostDiscoveryAuthorized() && !Files.isRegularFile(hostDiscoveryReport(),
                     java.nio.file.LinkOption.NOFOLLOW_LINKS))
                 setHostDiscoveryAuthorized(true);
+        }
+    }
+
+    private static void prepareLoader(Path root, String distro) throws IOException {
+        // musl 镜像的私有引导程序也通过 ddexec 启动。仅迁移桥内旧 Debian 12
+        // 补丁，不能在 musl 根目录上套用 glibc 的历史迁移规则。
+        if (MuslBridge.required(root)) {
+            root = root.resolve(".ng-bridge");
+            distro = "debian12";
+        }
+        UbuntuLoaderCompatibility.prepare(root, distro, LinuxSpace::preserveLoaderMetadata);
+    }
+
+    private static boolean preserveLoaderMetadata(Path source, Path replacement) throws IOException {
+        // GLIBC-MIGRATE: 旧版只会写普通文件。遇到硬链接、NG 托管元数据、
+        // ACL、文件能力或特殊权限位时保留原件，不能让原子替换拆散链接或丢属性。
+        try {
+            var current = Os.lstat(source.toString());
+            if (!OsConstants.S_ISREG(current.st_mode) || current.st_nlink != 1 ||
+                    (current.st_mode & 07000) != 0) return false;
+            if (!UbuntuLoaderCompatibility.canMigrateAttributes(replacement, Os.listxattr(source.toString())))
+                return false;
+            if (replacement != null) {
+                var next = Os.lstat(replacement.toString());
+                if (!OsConstants.S_ISREG(next.st_mode) || next.st_nlink != 1 ||
+                        current.st_uid != next.st_uid || current.st_gid != next.st_gid) return false;
+                Os.chmod(replacement.toString(), current.st_mode & 0777);
+            }
+            return true;
+        } catch (ErrnoException error) {
+            throw new IOException("无法核对旧加载器文件属性", error);
         }
     }
 
@@ -867,54 +976,34 @@ public final class LinuxSpace {
         }
     }
 
-    // Both pinned ARM64 OCI images have exactly one gzip layer.
-    private void importDistribution() throws IOException {
+    // The pinned alternate images contain one compressed ARM64 root tree.
+    private void importDistribution(Path layer, java.util.function.IntConsumer progress) throws IOException, InterruptedException {
         Path staging=Files.createTempDirectory(context.getFilesDir().toPath(),"ng-image-");
-        String digest=distro.equals("debian")
-                ? "9ecb652be573c707bd41b8b97f2597c2edd52a5ca421b966f5c8fc8a118ba6ed"
-                : "ee310b582aea29892d7c2f01d91e88780f4433a73cc9f29face4eed83ffedf87";
-        try (var raw=context.getAssets().open(distro+"-oci.bundle");
-             var tar=new org.apache.commons.compress.archivers.tar.TarArchiveInputStream(raw)) {
-            for (var entry=tar.getNextEntry();entry!=null;entry=tar.getNextEntry()) {
-                if (!entry.getName().equals("blobs/sha256/"+digest)) continue;
-                var sha=java.security.MessageDigest.getInstance("SHA-256");
-                UbuntuBackupArchive.extract(new java.security.DigestInputStream(tar,sha),staging,true);
-                if (!java.util.HexFormat.of().formatHex(sha.digest()).equals(digest))
-                    throw new IOException("Image hash mismatch");
-                if (!Files.isRegularFile(staging.resolve("usr/bin/bash"))) throw new IOException("Missing bash");
-                try { UbuntuLoaderCompatibility.prepare(staging,distro); }
-                finally { UbuntuLoaderCompatibility.forget(staging); }
-                Files.createFile(staging.resolve(".ng-object-mount-v1"));
-                Files.createFile(staging.resolve(".ng-ready"));
-                Files.move(staging,root.toPath(),StandardCopyOption.ATOMIC_MOVE);
-                return;
-            }
-            throw new IOException("Missing OCI layer");
-        } catch (java.security.NoSuchAlgorithmException e) {
-            throw new IOException(e);
+        try (var raw=Files.newInputStream(layer)) {
+            UbuntuBackupArchive.extract(raw,staging,true,distro,progress);
+            if (MuslBridge.required(staging)) MuslBridge.install(context, staging, progress);
+            if (!Files.isRegularFile(staging.resolve(MuslBridge.required(staging) ? ".ng-bridge/usr/bin/bash" : "usr/bin/bash"))) throw new IOException("Missing bash");
+            try { prepareLoader(staging, distro); }
+            finally { UbuntuLoaderCompatibility.forget(staging); }
+            Files.createFile(staging.resolve(".ng-object-mount-v1"));
+            Files.createFile(staging.resolve(".ng-ready"));
+            Files.move(staging,root.toPath(),StandardCopyOption.ATOMIC_MOVE);
         } finally {
             removeTree(staging);
         }
     }
 
-    private void importImage() throws IOException, InterruptedException {
+    private void importImage(java.util.List<Path> layers, java.util.function.IntConsumer progress) throws IOException, InterruptedException {
         File staging = Files.createTempDirectory(context.getFilesDir().toPath(), "ubuntu-import-").toFile();
         try {
-            File layer = new File(staging, ".ng-image.tar.gz");
-            try (InputStream stream = context.getAssets().open("ubuntu.tar.bundle")) {
-                Files.copy(stream, layer.toPath());
+            Process unpack = new ProcessBuilder("/system/bin/sh","-c","umask 000; exec /system/bin/tar -xf -")
+                    .directory(staging).redirectErrorStream(true).redirectOutput(ProcessBuilder.Redirect.INHERIT).start();
+            try {
+                GuestImages.ubuntuTar(layers,unpack.getOutputStream(),progress);
+                if (unpack.waitFor()!=0) throw new IOException("Ubuntu 镜像解包失败");
+            } finally {
+                if (unpack.isAlive()) { unpack.destroyForcibly(); unpack.waitFor(); }
             }
-            // Android app processes inherit a private umask. The root is already
-            // app-private, so retain the guest's packaged read and execute bits.
-            Process unpack = new ProcessBuilder("/system/bin/sh", "-c",
-                    "umask 000; exec /system/bin/tar -xzf \"$1\"", "ng-import", layer.getAbsolutePath())
-                    .directory(staging).redirectErrorStream(true).start();
-            String diagnostics;
-            try (InputStream output = unpack.getInputStream()) {
-                diagnostics = new String(output.readAllBytes(), java.nio.charset.StandardCharsets.UTF_8);
-            }
-            if (unpack.waitFor() != 0) throw new IOException(diagnostics);
-            Files.delete(layer.toPath());
             unpackBundledTar("ubuntu26-x11.bundle", staging.toPath());
             installX11InputLayer(staging.toPath());
             sharedXWayland();
@@ -927,7 +1016,7 @@ public final class LinuxSpace {
                 }
             }
             try {
-                UbuntuLoaderCompatibility.prepare(staging.toPath());
+                prepareLoader(staging.toPath(), distro);
             } finally {
                 UbuntuLoaderCompatibility.forget(staging.toPath());
             }
@@ -981,6 +1070,147 @@ public final class LinuxSpace {
                 (android.os.SystemClock.elapsedRealtime() - start));
     }
 
+    // Package managers can replace a managed executable with an execute-only
+    // host inode. Promote it through NG's link operation before guest login.
+    public synchronized void prepareInstalledSudo() throws IOException, InterruptedException {
+        Path binary = root.toPath().resolve("usr/bin/sudo");
+        if (!Files.isRegularFile(binary, java.nio.file.LinkOption.NOFOLLOW_LINKS)) return;
+        try {
+            if ((android.system.Os.lstat(binary.toString()).st_mode & 07777) != 04111) return;
+        } catch (android.system.ErrnoException e) { throw new IOException(e); }
+        String script = """
+                file=/usr/bin/sudo
+                test "$(stat -c '%u:%g:%a:%h' "$file")" = 0:0:4111:1
+                dir=$(mktemp -d /usr/bin/.ng-install.XXXXXXXX)
+                trap 'chmod 4111 "$file"; rm -f "$dir/ref"; rmdir "$dir"' EXIT
+                chmod u+r "$file"
+                ln "$file" "$dir/ref"
+                chmod 4111 "$file"
+                test "$(stat -c %a "$file")" = 4111
+                """;
+        try (var process = startCommand(List.of("/usr/bin/bash", "-ec", script), java.util.Map.of())) {
+            String output = new String(process.output().readAllBytes(), java.nio.charset.StandardCharsets.UTF_8);
+            if (!process.await().succeeded()) throw new IOException("托管只执行程序失败 " + output);
+        }
+    }
+
+    // MUSL-05: shadow-utils 更新 passwd 时需在同一进程内处理锁、备份、改名。
+    // 仅 NG 账号管理器调用，普通终端、其他命令及受限会话仍按原 ELF 路径分派。
+    GuestExecution.Command startAccountTool(List<String> command) throws IOException {
+        if (!MuslBridge.required(root.toPath())) return startCommand(command, java.util.Map.of());
+        return startMuslService(command);
+    }
+
+    // MUSL-06: 长驻 Unix socket 服务需要自身绑定和接收连接，外部监督路径
+    // 可能创建了 socket 节点却未完成客户端握手。仅供宿主显式启动空间服务。
+    public GuestExecution.Command startMuslService(List<String> command) throws IOException {
+        return startMuslService(command, null);
+    }
+
+    // 只为指定服务构建插件视图，原目录不动，服务退出时删除临时副本。
+    public GuestExecution.Command startMuslService(List<String> command, java.util.Map.Entry<String,List<String>> plugins) throws IOException {
+        return startMuslService(command, plugins, null, null);
+    }
+
+    // 前台动态 ELF 直接交给 musl，避免中间 shell 成为信号接收者和 LISTEN_PID。
+    GuestExecution.Command startMuslService(List<String> command, java.util.Map.Entry<String,List<String>> plugins,
+                                              String cwd, Integer port) throws IOException {
+        if (!MuslBridge.required(root.toPath()) || command.isEmpty())
+            throw new IOException("需要 musl 空间与服务路径");
+        File target = guestPath(command.get(0));
+        if (!target.isFile() || !target.canExecute()) throw new IOException("服务不可用 " + command.get(0));
+        Launch guest = launch();
+        String base = root.getPath();
+        String tun = SpaceTun.forSession(context, id());
+        var arguments = new ArrayList<>(List.of(guest.arguments()[0],
+                // 保持加载器路径与 DDNATV_ROOT 一致，避免 /data/data 和 /data/user/0
+                // 两种路径使文件或 socket 被重复映射。
+                base + "/lib/ld-musl-aarch64.so.1", base + "/lib/ld-musl-aarch64.so.1", "--library-path",
+                base + "/lib:" + base + "/usr/lib", "--preload",
+                networkLibraries() + context.getApplicationInfo().nativeLibraryDir + "/libng-musl.so", base + command.get(0)));
+        arguments.addAll(command.subList(1, command.size()));
+        var process = new ProcessBuilder(arguments).directory(new File(guest.cwd())).redirectErrorStream(true);
+        var env = process.environment();
+        env.clear();
+        for (String entry : guest.environment()) {
+            int split = entry.indexOf('=');
+            if (!entry.startsWith("LD_")) env.put(entry.substring(0, split), entry.substring(split + 1));
+        }
+        // 服务无需终端专用绑定。保持 argv 与实际根目录共用同一前缀。
+        env.keySet().retainAll(List.of("DDNATV_ROOT", "DDNATV_EXEC", "HOME", "PATH"));
+        env.put("DDNATV_REAL_EXE", base + command.get(0));
+        env.put("NG_TUN_AUTO", tun);
+        if (cwd != null) {
+            process.directory(guestPath(cwd));
+            env.put("PWD", cwd);
+            env.put("USER","root");
+            env.put("LOGNAME","root");
+            env.put("NG_SESSION_SERVICE","1");
+            if (port != null) env.put("NG_SESSION_LISTEN",port.toString());
+        }
+        if (plugins == null) {
+            String binds = withProcVersion("");
+            if (!binds.isEmpty()) env.put("DDNATV_BINDS", binds);
+            return GuestExecution.start(context, process, null, GuestExecution.Isolation.INHERIT);
+        }
+        var dir = java.nio.file.Files.createTempDirectory(context.getCacheDir().toPath(), "ng-plugins-");
+        var links = new java.util.ArrayList<java.nio.file.Path>();
+        java.io.Closeable cleanup = () -> {
+            for (var link : links) java.nio.file.Files.deleteIfExists(link);
+            java.nio.file.Files.deleteIfExists(dir);
+        };
+        try {
+            for (String name : plugins.getValue()) {
+                if (!name.matches("[a-zA-Z0-9_-]+[.]so")) throw new IOException("无效插件名");
+                var src = guestPath(plugins.getKey() + "/" + name).toPath();
+                if (java.nio.file.Files.isRegularFile(src, java.nio.file.LinkOption.NOFOLLOW_LINKS))
+                    {
+                    var dst = dir.resolve(name);
+                    links.add(dst);
+                    java.nio.file.Files.copy(src, dst);
+                }
+            }
+            env.put("DDNATV_BINDS", withProcVersion(dir + ":" + plugins.getKey()));
+            return GuestExecution.start(context, process, cleanup, GuestExecution.Isolation.INHERIT);
+        } catch (IOException | RuntimeException e) {
+            cleanup.close();
+            throw e;
+        }
+    }
+
+    /**
+     * 新建空间的系统包事务需要标准的系统文件默认权限。安卓应用继承的
+     * 0077 会把包管理器生成的公共文件也变成 0600，降权验签时读不到。
+     * 仅给这一条初始化脚本设定 0022，不改宿主、用户终端或已存在文件，
+     * 也不覆盖软件显式请求的 0600 等权限。
+     */
+    public GuestExecution.Command startPackageSetup(String script) throws IOException {
+        return GuestPackages.startScript(this, script);
+    }
+
+    // musl 的跨 ABI 执行桥在 gst-plugin-scanner 握手时可能使两端都等待管道。
+    // 仅为使用 GStreamer 的媒体会话选择进程内扫描，不改变其他命令或客体配置。
+    public java.util.Map<String, String> mediaPluginEnvironment() {
+        return MuslBridge.required(root.toPath()) ? java.util.Map.of("GST_REGISTRY_FORK", "no") : java.util.Map.of();
+    }
+
+    /** 在客体根目录解释链接，包括绝对路径与 NG 托管文件。不能由 UI 直接跟随宿主链接。 */
+    public boolean hasExecutable(String path) {
+        try {
+            var file = GuestFiles.lookup(this, path, true);
+            return file != null && file.canExecute();
+        } catch (IOException unavailable) {
+            return false;
+        }
+    }
+
+    /** 读取客体小型文本配置。托管 inode、客体绝对链接和读取权限都由 NG 统一解析。 */
+    public List<String> readTextLines(String absolute, int limit) throws IOException {
+        var file = GuestFiles.lookup(this, absolute, true);
+        if (file == null) throw new java.io.FileNotFoundException(absolute);
+        return file.readLines(limit);
+    }
+
     public GuestExecution.Command startCommand(List<String> command, java.util.Map<String, String> additions)
             throws IOException {
         return startCommand(command, additions, GuestExecution.Isolation.INHERIT);
@@ -989,19 +1219,20 @@ public final class LinuxSpace {
     private GuestExecution.Command startCommand(List<String> command, java.util.Map<String, String> additions,
                                                  GuestExecution.Isolation isolation) throws IOException {
         if (command.isEmpty()) throw new IllegalArgumentException("需要客体命令");
+        // MUSL-01: 直接将 musl 目标交给 glibc 会加载错误 ABI。
+        // 让私有启动器按 ELF 分派，使用独立 argv 保留引号和空格。
+        if (MuslBridge.required(root.toPath()) && !command.get(0).equals("/usr/bin/bash")) {
+            var dispatch = new ArrayList<>(List.of("/usr/bin/bash", "-c", "exec \"$@\"", "ng-exec"));
+            dispatch.addAll(command);
+            command = dispatch;
+        }
         if (isolation != GuestExecution.Isolation.INHERIT && additions.keySet().stream().anyMatch(
                 key -> key.startsWith("NG_SESSION_") || key.startsWith("DDNATV_") || key.startsWith("LD_")))
             throw new IllegalArgumentException("受限命令不能覆盖 NG 的启动器和加载器变量");
         Launch guest = launch();
-        File target = guestPath(command.get(0));
+        File target = guestPath(command.get(0).equals("/usr/bin/bash") ? "/" + bootstrapShell() : command.get(0));
         if (!target.canExecute()) throw new IOException("找不到可执行文件 " + command.get(0));
         var arguments = new ArrayList<>(List.of(guest.arguments()).subList(0, 6));
-        if (additions.containsKey("PULSE_SERVER")) {
-            for (String directory : List.of("/usr/lib/aarch64-linux-gnu/pulseaudio", "/usr/lib64/pulseaudio")) {
-                File libraries = guestPath(directory);
-                if (libraries.isDirectory()) arguments.set(4, arguments.get(4) + ":" + libraries.getPath());
-            }
-        }
         arguments.add(command.get(0));
         arguments.add(target.getPath());
         arguments.addAll(command.subList(1, command.size()));
@@ -1016,7 +1247,21 @@ public final class LinuxSpace {
         environment.put("DDNATV_REAL_EXE", target.getPath());
         environment.put("DDNATV_BINDS", withHostDiscovery(systemBinds()));
         mapAudioEndpoint(environment);
-        environment.put("LD_PRELOAD", sessionPreload(isolation == GuestExecution.Isolation.SCOPED_CHILDREN));
+        environment.remove("NG_TUN_ENDPOINT");
+        environment.remove("NG_TUN_AUTO");
+        String network = "";
+        if (isolation == GuestExecution.Isolation.INHERIT) {
+            environment.put("NG_TUN_AUTO", SpaceTun.forSession(context, id()));
+            network = networkLibraries();
+        }
+        // 离线命令通过 Landlock 单独授权启动器与客体钩子。这里是管道，
+        // 无需 PTY 组件。把冒号分隔的两个库当一个路径会在 exec 前报 ENOENT。
+        String preload = switch (isolation) {
+            case PRIVATE_NAMESPACES, LOCAL_SCOPE, SUPERVISED_TREE -> prepareHook(false).getPath();
+            case SCOPED_CHILDREN -> prepareHook(true).getPath();
+            case INHERIT, MANAGED_TREE -> network + sessionPreload(false);
+        };
+        environment.put("LD_PRELOAD", preload);
         return GuestExecution.start(context, process, null, isolation);
     }
 
@@ -1050,18 +1295,39 @@ public final class LinuxSpace {
         GuestNetwork.track(context, root.toPath());
         String executable = new File(context.getApplicationInfo().nativeLibraryDir, "libddexec.so").getPath();
         String base = root.getPath();
-        String shell = base + "/usr/bin/bash";
-        String[] arguments = {executable, base + "/usr/lib/ld-linux-aarch64.so.1",
-            "ld-linux-aarch64.so.1", "--library-path", base + "/usr/lib/aarch64-linux-gnu:" + base + "/usr/lib64:" + base + "/usr/lib",
+        String shell = base + "/" + bootstrapShell();
+        String bridge = MuslBridge.required(root.toPath()) ? base + "/.ng-bridge" : base;
+        String[] arguments = {executable, bridge + "/usr/lib/ld-linux-aarch64.so.1",
+            "ld-linux-aarch64.so.1", "--library-path", bridge + "/usr/lib/aarch64-linux-gnu:" + base + "/usr/lib64:" + base + "/usr/lib",
             "--argv0", "bash", shell, "--noprofile", "--norc", "-i"};
         var env = new LinkedHashMap<String, String>();
         env.put("DDNATV_ROOT", base);
         env.put("DDNATV_EXEC", executable);
         env.put("DDNATV_REAL_EXE", shell);
-        env.put("LD_PRELOAD", objectHook().getPath() + ":" + terminalCompat.getPath());
+        String tun = SpaceTun.forSession(context, id());
+        env.put("NG_TUN_AUTO", tun);
+        env.put("LD_PRELOAD", networkLibraries() + objectHook().getPath() + ":" + terminalCompat.getPath());
         env.put("DDNATV_BINDS", withHostDiscovery("/dev/pts:/dev/pts|/dev/tty:/dev/tty|/proc:/proc"));
         if (new File(root,"usr/lib64/libc.so.6").isFile()) env.put("LD_LIBRARY_PATH",base+"/usr/lib64:"+base+"/usr/lib");
-        env.put("SHELL", "/bin/bash");
+        // 默认目录只供首个 ld.so 使用。重复导出整段 --library-path 会让
+        // exec 的系统目录排在 $ORIGIN 前，破坏程序按模块位置查找相邻配置。
+        try {
+            String suffix = GuestLibraries.discover(this).hostSuffix();
+            if (!suffix.isEmpty()) {
+                arguments[4] += suffix;
+                env.merge("LD_LIBRARY_PATH", suffix.substring(1), (a, b) -> a + ":" + b);
+            }
+        } catch (IOException error) {
+            throw new IllegalStateException("无法解析空间的库依赖路径", error);
+        }
+        // 动态插件（实测 GStreamer 的 libcamera）在持有 ld.so 锁时初始化
+        // LTTng UST，注册线程又会进入加载器。无会话守护进程的空间只做异步
+        // 注册，避免首次扫描插件死锁。程序可显式改回自己的注册超时。
+        if (new File(root, "usr/lib/aarch64-linux-gnu/liblttng-ust.so.1").isFile()
+                || new File(root, "usr/lib64/liblttng-ust.so.1").isFile()
+                || new File(root, "usr/lib/liblttng-ust.so.1").isFile())
+            env.put("LTTNG_UST_REGISTER_TIMEOUT", "0");
+        env.put("SHELL", loginShell());
         env.put("HOME", "/root");
         env.put("PWD", "/root");
         env.put("PATH", "/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin");
@@ -1074,6 +1340,7 @@ public final class LinuxSpace {
 
     void applyLocale(java.util.Map<String,String> env) {
         env.put("LANG", guestLocale());
+        GuestLocales.attach(this, env);
         String zone = java.util.TimeZone.getDefault().getID();
         try {
             var file = GuestFiles.lookup(this, "/etc/timezone", true);
@@ -1108,19 +1375,7 @@ public final class LinuxSpace {
         return zone;
     }
 
-    String guestLocale() {
-        try {
-            Path configuration = guestPath("/etc/default/locale").toPath();
-            if (Files.isRegularFile(configuration) && Files.size(configuration) <= 4096) {
-                for (String line : Files.readAllLines(configuration)) {
-                    if (!line.startsWith("LANG=")) continue;
-                    String value = line.substring(5).trim().replace("\"", "").replace("'", "");
-                    if (value.matches("[a-zA-Z0-9_.@-]{1,63}")) return value;
-                }
-            }
-        } catch (IOException ignored) {}
-        return "C.UTF-8";
-    }
+    String guestLocale() { return GuestLocales.configured(this); }
 }
 
 

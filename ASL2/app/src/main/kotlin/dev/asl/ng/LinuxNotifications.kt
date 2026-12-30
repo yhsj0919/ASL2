@@ -15,6 +15,7 @@ import android.os.Looper
 import android.util.Log
 import dev.asl.ng.runtime.Fusion
 import dev.asl.ng.runtime.GuestExecution
+import dev.asl.ng.runtime.GuestSessionBus
 import dev.asl.ng.runtime.LinuxSpace
 import dev.asl.ng.runtime.SpaceAccounts
 import org.json.JSONObject
@@ -74,10 +75,7 @@ internal class LinuxNotifications(
             XDG_RUNTIME_DIR=$(mktemp -d /tmp/nge.XXXXXXXX)
             export XDG_RUNTIME_DIR
             trap 'rm -rf -- "${'$'}XDG_RUNTIME_DIR"' EXIT
-            sed -e 's|<auth>EXTERNAL</auth>|<auth>DBUS_COOKIE_SHA1</auth>|' \
-                -e 's|<includedir>session.d</includedir>|<includedir>/usr/share/dbus-1/session.d</includedir>|' \
-                -e "s|unix:tmpdir=/tmp|unix:tmpdir=${'$'}XDG_RUNTIME_DIR|" \
-                /usr/share/dbus-1/session.conf > "${'$'}XDG_RUNTIME_DIR/dbus.conf"
+            ${GuestSessionBus.WRITE_CONFIG}
             /usr/bin/dbus-run-session --config-file="${'$'}XDG_RUNTIME_DIR/dbus.conf" -- \
                 /usr/bin/python3 -I -u -c 'import sys; exec(compile(sys.stdin.buffer.read(int(sys.argv[1])), "linux-notifications.py", "exec"))' "${'$'}3"
         """.trimIndent()

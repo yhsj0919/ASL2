@@ -14,6 +14,7 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
+import dev.asl.components.docker.DockerInstaller
 import dev.asl.components.docker.LocalDocker
 import dev.asl.components.docker.SpaceEngine
 import kotlinx.coroutines.CancellationException
@@ -25,8 +26,12 @@ import top.yukonga.miuix.kmp.theme.MiuixTheme
 
 @Composable
 internal fun DockerPage(current: HomeSpace, enabled: Boolean, modifier: Modifier = Modifier) {
+    val context = LocalContext.current
     val api = remember(current.space) { LocalDocker(current.space) }
     val scope = rememberCoroutineScope()
+    val installations by DockerInstaller.progress.collectAsState()
+    val install = installations[current.id]
+    val installing = install?.failed == false
     val services by SpaceEngine.spaces.collectAsState()
     val owned = current.id in services
     var data by remember(api) { mutableStateOf<LocalDocker.Snapshot?>(null) }
@@ -52,7 +57,8 @@ internal fun DockerPage(current: HomeSpace, enabled: Boolean, modifier: Modifier
             busy = false
         }
     }
-    LaunchedEffect(api) { load() }
+    // 只在安装结束或切换空间后检测，下载进度更新不重复启动客体命令。
+    LaunchedEffect(api, installing, current.setupPending) { if (!installing && !current.setupPending) load() }
     confirm?.let { SpaceDialog(it) { confirm = null } }
     val state = data
     val connected = state?.engine != null
@@ -63,26 +69,30 @@ internal fun DockerPage(current: HomeSpace, enabled: Boolean, modifier: Modifier
     var grace by remember(graceKey) { mutableIntStateOf(prefs.getInt(graceKey, 5)) }
     var interval by remember(key) { mutableIntStateOf(prefs.getInt(key, 5)) }
     var usage by remember(api, state, interval) { mutableStateOf(emptyMap<String, LocalDocker.Usage>()) }
-    LaunchedEffect(api, state, interval, busy, enabled) {
-        if (!enabled || busy || state?.engine == null || interval == 0) return@LaunchedEffect
+    LaunchedEffect(api, state, interval, busy, enabled, installing) {
+        if (!enabled || busy || installing || state?.engine == null || interval == 0) return@LaunchedEffect
         while (true) {
             usage = try { api.usage(state) } catch (e: CancellationException) { throw e }
                 catch (_: Exception) { emptyMap() }
             kotlinx.coroutines.delay(interval * 1000L)
         }
     }
-    val summary = message ?: when {
+    val summary = when {
+        current.setupPending -> "请先完成当前空间的初始化"
+        installing -> "正在安装 Docker · ${install?.percent}%"
+        install?.failed == true -> "Docker 安装失败"
+        message != null -> message.orEmpty()
         busy -> "正在检查本机 Docker…"
         state?.failure == "client" -> "客户端运行失败"
         state?.failure == "permission" -> "当前用户无权访问本机引擎"
         state?.failure == "connection" -> "本机引擎连接失败"
         state?.failure == "list" -> "容器列表读取失败"
         state?.client == null -> "本空间尚未安装 Docker 客户端"
-        !connected && state.installed -> "本机引擎未启动"
+        !connected && state.installed -> "Docker 已安装 · 本机引擎未启动"
         !connected -> "未找到本空间的 Docker 套接字"
         else -> "本机引擎运行中"
     }
-    val canAct = enabled && !busy
+    val canAct = enabled && !busy && !installing && !current.setupPending
     val resolver = LocalContext.current.contentResolver
     var pending by remember(api) { mutableStateOf<String?>(null) }
     val picker = rememberLauncherForActivityResult(ActivityResultContracts.OpenDocument()) { uri ->
@@ -134,7 +144,10 @@ internal fun DockerPage(current: HomeSpace, enabled: Boolean, modifier: Modifier
                 Button(onClick = current.terminal.callback::run, enabled = enabled && current.terminal.enabled) {
                     Text(current.terminal.title)
                 }
-                Button(onClick = { scope.launch { load() } }, enabled = canAct) { Text("刷新") }
+                Button(onClick = {
+                    DockerInstaller.dismissFailure(current.id)
+                    scope.launch { load() }
+                }, enabled = canAct) { Text("刷新") }
             }
         }
         item {
@@ -144,16 +157,35 @@ internal fun DockerPage(current: HomeSpace, enabled: Boolean, modifier: Modifier
                         Box(Modifier.size(9.dp).background(if (connected && !busy) Color(0xff27a36c) else muted, CircleShape))
                         Text(summary)
                     }
-                    if (state != null && state.client != null) {
+                    if (install != null) {
+                        if (!install.failed) {
+                            Box(Modifier.fillMaxWidth().height(5.dp).background(muted.copy(alpha = .12f), CircleShape)) {
+                                Box(Modifier.fillMaxHeight().fillMaxWidth(install.percent / 100f)
+                                    .background(colors.primary, CircleShape))
+                            }
+                        }
+                        Text(install.text, color = muted, style = caption)
+                    }
+                    if (state != null && state.client != null && !installing) {
                         DockerDetail("客户端", state.client.removePrefix("Docker version ").substringBefore(","))
                         DockerDetail("本机引擎", listOfNotNull(state.engine, state.storage).joinToString("  ·  ").ifBlank { "未连接" })
                         DockerDetail("Compose", state.compose ?: "未检测到")
                         DockerDetail("Buildx", state.buildx?.substringAfter(' ')?.substringBefore(' ') ?: "未检测到")
                         state.socket?.let { DockerDetail("套接字", it) }
-                    } else if (!busy && message == null) {
-                        Text("在此空间的终端安装客户端后，点刷新重新检测。", color = muted, style = caption)
                     }
-                    if (owned || (state?.installed == true && state.socket == null)) {
+                    if (!installing && !owned && !current.setupPending && !busy && !connected &&
+                            (install?.failed == true || state?.installed == false)) {
+                        if (DockerInstaller.supported(current.id)) {
+                            Text("为「${current.title}」安装 Docker、Compose 和 Buildx。首次下载约 79 MB，安装后可手动启动引擎。",
+                                color = muted, style = caption)
+                            Button(onClick = { DockerInstaller.install(context, current.space) }, enabled = canAct) {
+                                Text(if (install?.failed == true) "重试安装" else "安装 Docker")
+                            }
+                        } else {
+                            Text("此发行版暂不支持快捷安装。可在本空间终端安装客户端后刷新。", color = muted, style = caption)
+                        }
+                    }
+                    if (owned || (state?.installed == true && state.socket == null && !installing && install == null)) {
                         val action = if (owned) "停止引擎" else "启动引擎"
                         Text("兼容模式仅用于可信的本机任务。使用 VFS 存储，不提供完整的容器隔离或网桥。",
                             color = muted, style = caption)

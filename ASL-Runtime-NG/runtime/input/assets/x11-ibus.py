@@ -325,6 +325,10 @@ try:
                 except GLib.Error as error:
                     print(error, file=sys.stderr, flush=True)
                     result = "unknown"
+                # A private X11 display follows this window's pointer. A desktop
+                # can have a different window under the pointer, so keep AT-SPI there.
+                if result == "unknown" and not desktop_size and clipboard is not None:
+                    result = clipboard.cursor_hit()
                 send_bridge(b"hit " + serial + b" " + result.encode() + b"\n")
                 continue
             if action == b"clipboard":

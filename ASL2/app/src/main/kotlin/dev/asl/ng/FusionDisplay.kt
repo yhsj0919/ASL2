@@ -9,6 +9,7 @@ import top.yukonga.miuix.kmp.basic.Card
 import top.yukonga.miuix.kmp.extra.SuperDropdown
 import top.yukonga.miuix.kmp.extra.SuperSwitch
 import android.content.Context
+import android.graphics.PixelFormat
 import android.util.AtomicFile
 import android.view.SurfaceView
 import android.view.WindowManager
@@ -21,19 +22,28 @@ internal class FusionDisplay(private val edge: Int, private val nativeEdge: Int,
     fun dpi() = dpi
     fun viewPixels(pixels: Int) = (pixels.toFloat() * nativeEdge / edge).roundToInt()
 
-    fun newSurface(context: Context): SurfaceView {
-        if (edge == nativeEdge) return SurfaceView(context)
-        return object : SurfaceView(context) {
+    // Match the compositor buffer to the same render scale as the guest DPI.
+    // A hidden X11 scene has a tiny placeholder view, so use its pane's size.
+    fun sizeOutput(view: SurfaceView, width: Int, height: Int, margin: Int = 0) {
+        if (width <= 0 || height <= 0) return
+        val longer = maxOf(width, height)
+        val target = (longer * edge.toFloat() / nativeEdge).roundToInt().coerceAtLeast(1)
+        val shorter = (minOf(width, height) * target.toFloat() / longer).roundToInt().coerceAtLeast(1)
+        if (width >= height) view.holder.setFixedSize(target + 2 * margin, shorter + 2 * margin)
+        else view.holder.setFixedSize(shorter + 2 * margin, target + 2 * margin)
+    }
+
+    fun newSurface(context: Context, margin: Int = 0): SurfaceView {
+        val inset = viewPixels(margin)
+        val surface = if (edge == nativeEdge) SurfaceView(context) else object : SurfaceView(context) {
             override fun onSizeChanged(w: Int, h: Int, oldw: Int, oldh: Int) {
-                if (w > 0 && h > 0) {
-                    val longer = maxOf(w, h)
-                    val target = (longer * edge.toFloat() / nativeEdge).roundToInt().coerceAtLeast(1)
-                    val shorter = (minOf(w, h) * target.toFloat() / longer).roundToInt().coerceAtLeast(1)
-                    if (w >= h) holder.setFixedSize(target, shorter) else holder.setFixedSize(shorter, target)
-                }
+                // 单独换算内容，避免分屏或降分辨率时把取整误差带回客体。
+                sizeOutput(this, w - 2 * inset, h - 2 * inset, margin)
                 super.onSizeChanged(w, h, oldw, oldh)
             }
         }
+        if (margin > 0) surface.holder.setFormat(PixelFormat.TRANSLUCENT)
+        return surface
     }
 
     companion object {
@@ -41,6 +51,8 @@ internal class FusionDisplay(private val edge: Int, private val nativeEdge: Int,
         private const val RESOLUTION = "render-resolution"
         private const val SCALE = "window-scale-percent"
         private const val STATUS_BAR = "fusion-status-bar"
+        private const val MONITOR = "fusion-performance-monitor"
+        fun showPerformance(context: Context) = readValue(context, MONITOR) == 1
         fun showStatusBar(context: Context) = readValue(context, STATUS_BAR) == 1
         private val scales = listOf(0, 100, 120, 125, 150, 175, 200, 225, 250, 275, 300, 350, 400, 450, 500)
 
@@ -66,6 +78,7 @@ internal class FusionDisplay(private val edge: Int, private val nativeEdge: Int,
             var percent by remember { mutableIntStateOf(readValue(context, SCALE)) }
             var close by remember { mutableStateOf(FusionChrome.closeEnabled(context)) }
             var statusBar by remember { mutableStateOf(showStatusBar(context)) }
+            var monitor by remember { mutableStateOf(showPerformance(context)) }
             val automatic = (100f * automaticDpi(context, edge, native) / BASE_DPI).roundToInt()
             Card(Modifier.fillMaxWidth()) {
                 SuperSwitch(title = "自动补充右上角按钮", summary = "为使用系统窗口装饰的应用显示最小化和关闭按钮。",
@@ -82,6 +95,13 @@ internal class FusionDisplay(private val edge: Int, private val nativeEdge: Int,
                     checked = statusBar, onCheckedChange = { show -> save(context, notify = false) {
                         writeValue(context, STATUS_BAR, if (show) 1 else 0)
                         statusBar = show
+                    } })
+            }
+            Card(Modifier.fillMaxWidth()) {
+                SuperSwitch(title = "性能监视框", summary = "显示合成帧率、CPU（单核 100%）和进程树内存。GPU 负载不可用时显示合成图形内存。拖动移位，点按收起。",
+                    checked = monitor, onCheckedChange = { show -> save(context, notify = false) {
+                        writeValue(context, MONITOR, if (show) 1 else 0)
+                        monitor = show
                     } })
             }
             Card(Modifier.fillMaxWidth()) {

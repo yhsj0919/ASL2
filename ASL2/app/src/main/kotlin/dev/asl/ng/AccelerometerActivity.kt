@@ -32,7 +32,7 @@ class AccelerometerActivity : ComponentActivity() {
     override fun onCreate(state: Bundle?) {
         super.onCreate(state)
         qa = packageName == "dev.asl.ng.acceptance" && intent.getBooleanExtra("accelerometerTrial", false)
-        val distro = intent.getStringExtra("distribution")?.takeIf { it == "debian" || it == "fedora" }
+        val distro = intent.getStringExtra("distribution")?.takeIf { it != "ubuntu" }
             ?: if (qa) intent.getStringExtra("distro") else null
         space = if (distro == null) LinuxSpace(this, intent.getIntExtra("space", 1)) else LinuxSpace.distribution(this, distro)
         devices = SpaceDevices.get(this)

@@ -8,6 +8,7 @@ import android.content.IntentFilter
 import android.os.SystemClock
 import android.widget.TextView
 import android.widget.Toast
+import dev.asl.ng.runtime.GuestSessionBus
 import dev.asl.ng.runtime.LinuxSpace
 import java.io.IOException
 import java.nio.file.Files
@@ -19,7 +20,8 @@ class KdeDesktopActivity : FusionActivity() {
     private val stopDesktop = object : BroadcastReceiver() {
         override fun onReceive(context: Context, request: Intent) {
             val space = request.getIntExtra("space", -1)
-            if (space > 0 && space == intent.getIntExtra("space", -1)) finish()
+            if (space > 0 && space == intent.getIntExtra("space", -1) &&
+                request.getStringExtra("distribution") == (intent.getStringExtra("distribution") ?: "ubuntu")) finish()
         }
     }
 
@@ -32,11 +34,13 @@ class KdeDesktopActivity : FusionActivity() {
     companion object {
         private const val STOP_DESKTOP = "dev.asl.ng.STOP_DESKTOP"
 
-        fun stop(context: Context, space: Int) {
-            context.sendBroadcast(Intent(STOP_DESKTOP).setPackage(context.packageName).putExtra("space", space))
+        fun stop(context: Context, id: LinuxSpace.Id) {
+            context.sendBroadcast(Intent(STOP_DESKTOP).setPackage(context.packageName)
+                .putExtra("space", id.number()).putExtra("distribution", id.distribution()))
         }
-        private val programs = listOf("startplasma-wayland", "kwin_wayland", "plasmashell", "systemsettings",
-            "kwriteconfig6", "dbus-run-session", "pipewire", "wireplumber")
+        // 手动安装的 Plasma 可以不带系统设置或音频会话管理器。
+        private val programs = listOf("startplasma-wayland", "kwin_wayland", "plasmashell",
+            "dbus-run-session", "python3", "bash")
 
         private val START = """
             set -eu
@@ -45,6 +49,15 @@ class KdeDesktopActivity : FusionActivity() {
             cd "${'$'}HOME"
             # Scale only the nested output. Qt and GTK inherit it through Wayland.
             unset QT_SCALE_FACTOR GDK_DPI_SCALE
+            # Android kbase 没有 udev 的 drm 子系统，使用 KWin 自带的节点选择接口。
+            if [ -n "${'$'}{NG_WAYLAND_RENDER_DEVICE:-}" ]; then
+                export KWIN_RENDER_NODES="${'$'}NG_WAYLAND_RENDER_DEVICE"
+                # 嵌套宿主只有一个可直接提交的桌面层。让 KWin 在 GPU 上把面板和
+                # 壁纸画进同一张输出，避免把非 gralloc 子表面再次交给宿主合成。
+                export KWIN_USE_OVERLAYS="${'$'}{KWIN_USE_OVERLAYS:-0}"
+            elif [ "${'$'}{LIBGL_ALWAYS_SOFTWARE:-}" = 1 ]; then
+                export QT_QUICK_BACKEND=software
+            fi
             export DROIDDECK_NESTED_SCALE="${'$'}ASL_KDE_SCALE"
             /usr/bin/python3 /opt/asl-kde/output.py
             if [ ! -d /tmp/.X11-unix ]; then mkdir -m 1777 /tmp/.X11-unix; fi
@@ -53,9 +66,8 @@ class KdeDesktopActivity : FusionActivity() {
             export KDE_FULL_SESSION=true KDE_SESSION_VERSION=6 QT_QPA_PLATFORM=wayland
             # KIO thumbnail workers use Qt offscreen. The nested X server has no GLX.
             export QT_QPA_OFFSCREEN_NO_GLX=1
-            export KWIN_COMPOSE=O2 KWIN_RENDER_NODES=/dev/mali0 QT_QUICK_BACKEND=software
             export ICEAUTHORITY="${'$'}XDG_RUNTIME_DIR/kde-ice"
-            case "${'$'}{VK_DRIVER_FILES:-}" in
+            case "${'$'}{VK_DRIVER_FILES:-${'$'}{VK_ICD_FILENAMES:-}}" in
                 */g2.json) export ASL_KWIN_FILTER_AFBC_FEEDBACK=1 ;;
             esac
             export XDG_DATA_DIRS="${'$'}HOME/.local/share/asl-kde:${'$'}{XDG_DATA_DIRS:-/usr/local/share:/usr/share}"
@@ -73,10 +85,27 @@ class KdeDesktopActivity : FusionActivity() {
                 kbuildsycoca6 --noincremental || true
             fi
             if [ -z "${'$'}{ASL_SHARED_CAMERA:-}" ]; then
-                /usr/bin/pipewire &
-                /usr/bin/wireplumber &
+                if [ -x /usr/bin/pipewire ]; then /usr/bin/pipewire & fi
+                if [ -x /usr/bin/wireplumber ]; then /usr/bin/wireplumber & fi
             fi
-            exec /usr/bin/startplasma-wayland
+            exec "${'$'}@"
+        """.trimIndent()
+
+        // 自装桌面的 Exec 保持原始参数边界，仅在客体登录会话内启动。X11 桌面独占
+        // rootful XWayland，自带窗口管理器，不能沿用融合应用的单窗口重定向。
+        private val START_OTHER = """
+            set -eu
+            export XDG_CURRENT_DESKTOP="${'$'}1" XDG_SESSION_TYPE="${'$'}2"
+            shift 2
+            cd "${'$'}HOME"
+            unset WAYLAND_SOCKET QT_SCALE_FACTOR GDK_DPI_SCALE
+            if [ "${'$'}XDG_SESSION_TYPE" = x11 ]; then
+                unset WAYLAND_DISPLAY
+                export GDK_BACKEND=x11 QT_QPA_PLATFORM=xcb
+            else
+                unset DISPLAY XAUTHORITY GDK_BACKEND QT_QPA_PLATFORM
+            fi
+            exec "${'$'}@"
         """.trimIndent()
 
         private val START_SESSION = """
@@ -91,25 +120,48 @@ class KdeDesktopActivity : FusionActivity() {
                 export XDG_RUNTIME_DIR
                 trap 'rm -rf -- "${'$'}XDG_RUNTIME_DIR"' EXIT
                 # The private bus authenticates the guest account with its session cookie.
-                sed -e 's|<auth>EXTERNAL</auth>|<auth>DBUS_COOKIE_SHA1</auth>|' \
-                    -e 's|<includedir>session.d</includedir>|<includedir>/usr/share/dbus-1/session.d</includedir>|' \
-                    -e "s|unix:tmpdir=/tmp|unix:tmpdir=${'$'}XDG_RUNTIME_DIR|" \
-                    /usr/share/dbus-1/session.conf > "${'$'}XDG_RUNTIME_DIR/dbus.conf"
-                /usr/bin/dbus-run-session --config-file="${'$'}XDG_RUNTIME_DIR/dbus.conf" -- /usr/bin/bash -c "${'$'}1"
+                ${GuestSessionBus.WRITE_CONFIG}
+                /usr/bin/dbus-run-session --config-file="${'$'}XDG_RUNTIME_DIR/dbus.conf" -- "${'$'}@"
                 exit
             fi
-            exec /usr/bin/dbus-run-session -- /usr/bin/bash -c "${'$'}1"
+            exec /usr/bin/dbus-run-session -- "${'$'}@"
         """.trimIndent()
 
         @JvmStatic
         @Throws(IOException::class)
         fun missingPrograms(space: LinuxSpace): List<String> =
-            programs.filterNot { space.guestPath("/usr/bin/$it").canExecute() }
+            programs.filterNot { space.hasExecutable("/usr/bin/$it") }
 
-        @JvmStatic
-        fun open(activity: Activity, number: Int, status: TextView) {
-            val space = LinuxSpace(activity, number)
+        private fun launch(activity: Activity, id: LinuxSpace.Id, title: String, command: Array<String>,
+                           sessionId: String?, uid: Long = -1) {
+            activity.startActivity(Intent(activity, KdeDesktopActivity::class.java)
+                .putExtra("distribution", id.distribution()).putExtra("space", id.number())
+                .putExtra("title", title).putExtra("desktopId", sessionId)
+                .putExtra("desktopX11", sessionId?.startsWith("x11:") == true)
+                .putExtra("plasma", command.getOrNull(3) == "asl-kde")
+                .putExtra("accountUid", uid).putExtra("args", command))
+        }
+
+        internal fun reconnect(activity: Activity, current: FusionWindowRegistry.Window) {
+            // 重连沿用运行中命令，安装、删除会话文件不改变已经启动的桌面。
+            launch(activity, current.id, current.title ?: "桌面", current.args.toTypedArray(),
+                current.desktopId, current.uid)
+        }
+
+        internal fun open(activity: Activity, space: LinuxSpace, status: TextView, session: DesktopSessions.Session? = null) {
             try {
+                if (session != null && (!session.standardPlasma || !KdeInstallation.supports(space.id().distribution()))) {
+                    val missing = listOf("bash", "dbus-run-session").filterNot { space.hasExecutable("/usr/bin/$it") }
+                    if (missing.isNotEmpty()) {
+                        status.text = "缺少桌面会话组件 · ${missing.joinToString("、")}"
+                        return
+                    }
+                    launch(activity, space.id(), session.title,
+                        arrayOf("/usr/bin/bash", "-c", START_SESSION, "asl-desktop", "/usr/bin/bash", "-c",
+                            START_OTHER, "asl-session", session.desktop, if (session.x11) "x11" else "wayland",
+                            *session.argv.toTypedArray()), session.id)
+                    return
+                }
                 val missing = missingPrograms(space)
                 if (missing.isNotEmpty()) {
                     status.text = "当前空间缺少 KDE 桌面组件 · ${missing.joinToString("、")}"
@@ -149,11 +201,12 @@ class KdeDesktopActivity : FusionActivity() {
                     Files.writeString(file, contents)
                     Files.setPosixFilePermissions(file, fileMode)
                 }
-                activity.startActivity(Intent(activity, KdeDesktopActivity::class.java)
-                    .putExtra("space", number).putExtra("title", "KDE 桌面")
-                    .putExtra("args", arrayOf("/usr/bin/bash", "-c", START_SESSION, "asl-kde", START)))
+                launch(activity, space.id(), session?.title ?: "KDE Plasma",
+                    arrayOf("/usr/bin/bash", "-c", START_SESSION, "asl-kde", "/usr/bin/bash", "-c", START,
+                        "asl-plasma", *(session?.argv ?: listOf("/usr/bin/startplasma-wayland")).toTypedArray()),
+                    session?.id ?: "wayland:plasma")
             } catch (error: IOException) {
-                status.text = "无法检查 KDE 桌面组件 · ${error.message}"
+                status.text = "无法检查桌面组件 · ${error.message}"
             }
         }
     }

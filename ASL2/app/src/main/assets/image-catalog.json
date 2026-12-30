@@ -1,0 +1,15 @@
+[
+  {"name":"Ubuntu 24.04","repo":"library/ubuntu","tag":"24.04","bytes":28967716},
+  {"name":"Debian 12","repo":"library/debian","tag":"12-slim","bytes":28154115},
+  {"name":"Arch Linux ARM","repo":"archlinuxarm","tag":"Rolling","bytes":829367415},
+  {"name":"openSUSE Tumbleweed","repo":"opensuse/tumbleweed","tag":"latest","bytes":39237907},
+  {"name":"Kali Linux Rolling","repo":"kalilinux/kali-rolling","tag":"latest","bytes":53379479},
+  {"name":"Void Linux Rolling","repo":"voidlinux","tag":"glibc","bytes":45789416},
+  {"name":"Alpine Linux 3.25","repo":"library/alpine","tag":"3.25","bytes":4209212},
+  {"name":"Rocky Linux 9","repo":"library/rockylinux","tag":"9","bytes":67508270,"extra":true},
+  {"name":"AlmaLinux 9","repo":"library/almalinux","tag":"9","bytes":70521475,"extra":true},
+  {"name": "Chimera Linux 20261103", "repo": "chimera", "tag": "20261103", "bytes": 194989229},
+  {"name": "Gentoo OpenRC 20261227", "repo": "gentoo", "tag": "20261227", "bytes": 248503064},
+  {"name": "OpenWrt 24.10.5", "repo": "openwrt", "tag": "24.10.5", "bytes": 4315307},
+  {"name": "NixOS 26.05", "repo": "nixos", "tag": "26.05", "bytes": 280981504}
+]

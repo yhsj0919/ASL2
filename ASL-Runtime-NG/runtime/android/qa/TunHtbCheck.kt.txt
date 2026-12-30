@@ -1,0 +1,79 @@
+run {
+    // 虚拟单调时钟单位为纳秒。独立于设备负载，避免 Android Looper 唤醒误差。
+    fun b(n:Int)=java.nio.ByteBuffer.allocate(n).order(java.nio.ByteOrder.LITTLE_ENDIAN)
+    fun htb()=dev.asl.ng.runtime.TunHtb(0x10000, b(20).putInt(3).putInt(10).putInt(0x10).array())
+    fun dev.asl.ng.runtime.TunHtb.add(id:Int, parent:Int=0,rate:Int=1000000,ceil:Int=rate,burst:Int=64000,cburst:Int=burst,q:Int=0,prio:Int=0) {
+        val s=b(48).putShort(48).putShort(1)
+        s.putInt(12,rate).putInt(24,ceil)
+        s.putInt(28,(burst*1000000000L/rate/64).toInt()).putInt(32,(cburst*1000000000L/ceil/64).toInt())
+        s.putInt(36,q).putInt(44,prio)
+        check(change(65536+id,65536+parent,false,1024,s.array())==0)
+    }
+    fun dev.asl.ng.runtime.TunHtb.filter(){
+        val dest=b(8).putShort(8).putShort(1).putInt(0x10020).array()
+        check(filter(2,65544,false,1024,dest)==0)
+    }
+    fun dev.asl.ng.runtime.TunHtb.queue(which:Int,n:Int,size:Int=1000){
+        repeat(n){check(enqueue(ByteArray(size).also{it[0]=69;it[1]=which.toByte()},which))}
+    }
+    fun dev.asl.ng.runtime.TunHtb.take(n:Int,now:Long=0L):List<Int>{
+        val order=mutableListOf<Int>()
+        repeat(n){
+            check(drain(now){order+=it[1].toInt();true}==0L)
+        }
+        return order
+    }
+
+    val t=htb()
+    t.add(16,rate=1000000,burst=2000)
+    t.queue(1,200)
+    t.take(3)
+    check(t.drain(0){error("burst passed when in debt")}==1000000L)
+    check(t.drain(999999){error("early")}==1000000L)
+    check(t.drain(1000000){false}==3000000L)
+    check(t.take(1,1000000)==listOf(1))
+    var sent=4
+    repeat(100){tick->
+        while(t.drain((tick+2)*1000000L){sent++;true}==0L){}
+    }
+    check(sent==104)
+    say("HTB 2000 B burst 1MB/s+retry PASS $sent")
+    val f=htb()
+    f.add(16,q=1000,burst=1000000)
+    f.add(32,q=3000,burst=1000000)
+    f.filter()
+    f.queue(1,300)
+    f.queue(2,300)
+    val order=f.take(200)
+    say("fairness q=1000/3000: "+order.groupingBy{it}.eachCount())
+    check(order.count{it==1} in 49..51)
+    val p=htb()
+    p.add(16,q=1000,prio=3)
+    p.add(32,q=1000,prio=1)
+    p.filter()
+    p.queue(1,3)
+    p.queue(2,3)
+    check(p.take(6)==listOf(2,2,2,1,1,1))
+    say("priority PASS")
+    val a=htb()
+    a.add(1,rate=1000000,burst=10000)
+    a.add(2,parent=1,rate=500000,ceil=1000000,burst=4000,cburst=8000)
+    a.add(16,parent=2,rate=250000,ceil=1000000,burst=2000,cburst=5000)
+    a.queue(1,10)
+    a.take(6)
+    check(a.drain(0){error("exceeded cburst")}==1000000L)
+    for (e in a.dump(1,0)){
+        val m=java.nio.ByteBuffer.wrap(e).order(java.nio.ByteOrder.LITTLE_ENDIAN)
+        say("id="+m.getInt(8)+" sent="+m.getLong(84)+" lended="+m.getInt(128)+" borrowed="+m.getInt(132))
+        check(m.getLong(84)==6000L)
+        if(m.getInt(8)==65552)check(m.getInt(132)==3)
+    }
+    val c=htb()
+    c.add(1,rate=2000000,burst=500)
+    c.add(16,parent=1,rate=2000000,ceil=3000000,burst=10000)
+    c.queue(1,10)
+    c.take(1)
+    val wait=c.drain(0){error("parent cburst")}
+    check(wait in 250000L..250064L)
+    say("parent limit PASS $wait")
+}

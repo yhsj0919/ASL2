@@ -1,7 +1,9 @@
 """Build the shared XWayland component and the offline Ubuntu X11 overlay."""
 
+import gzip
 import hashlib
 import io
+import os
 import sys
 import tarfile
 from pathlib import Path
@@ -33,21 +35,31 @@ def add_bytes(tar, name, data, mode):
     tar.addfile(item, io.BytesIO(data))
 
 
-deb = archive / "ASL/app/src/main/assets/runtime/xwayland/xwayland_24.1.15-0ubuntu0+droiddeck1+asl1_arm64.deb"
+server = Path(os.environ.get("ASL_XWAYLAND_BIN", base / ".stage/Xwayland"))
 redirect = archive / "ASL2/app/src/main/assets/xwayland/redirect"
 bundle = archive / "baseline/apt/ubuntu26-x11/ng-x11-debs.tar"
 for path, digest in {
-    deb: "638f268795907dfc1cb86cd27e677186a180f51fc0c7250464980ba2d16b5449",
     redirect: "f7b9eb9825ccb2d20633d067f6a8c5b056c42d224b959bb9c74564cfec48572e",
     bundle: "d1980e69650860a0088d1e86845262c95b18dbc7c55aede689e7ea3ecf979b55",
 }.items():
     if hashlib.sha256(path.read_bytes()).hexdigest() != digest:
         raise ValueError(f"Unexpected X11 input digest for {path.name}")
 
-with deb_data(deb.read_bytes()) as package, tarfile.open(output / "xwayland-24.1.15.bundle", "w:gz") as component:
-    binary = next(item for item in package if item.name.removeprefix("./") == "usr/bin/Xwayland")
-    add_bytes(component, "Xwayland", package.extractfile(binary).read(), 0o755)
-    add_bytes(component, "redirect", redirect.read_bytes(), 0o755)
+# 旧 deb 不传递模态和装饰两个独立标记，不能静默混入新版窗口组件。
+if not server.is_file():
+    raise FileNotFoundError("请先在 ARM64 Ubuntu 执行 runtime/x11/build-xwayland.sh，设置 ASL_XWAYLAND_BIN 指向生成的 Xwayland")
+binary = server.read_bytes()
+if (binary[:6] != b"\x7fELF\x02\x01" or binary[18:20] != b"\xb7\x00" or
+        b"org.asl.Xwayland.dialog.server-frame\0" not in binary or b"_NET_WM_STATE_MODAL\0" not in binary):
+    raise ValueError("需要支持独立对话框装饰的 ARM64 Xwayland")
+# 固定压缩头时间，避免相同文件每次构建都触发版本替换。
+with gzip.GzipFile(filename=output / "xwayland-24.1.15.bundle", mode="wb", mtime=0) as stream:
+    with tarfile.open(fileobj=stream, mode="w") as component:
+        add_bytes(component, "Xwayland", binary, 0o755)
+        add_bytes(component, "redirect", redirect.read_bytes(), 0o755)
+
+if "--xwayland-only" in sys.argv[2:]:
+    sys.exit(0)
 
 gtk = archive / "ASL/app/src/main/assets/runtime/gtk"
 jpeg = archive / "baseline/apt/ubuntu-build-repo/pool/main/libj/libjpeg-turbo/libjpeg-turbo8_2.1.5-4ubuntu4_arm64.deb"

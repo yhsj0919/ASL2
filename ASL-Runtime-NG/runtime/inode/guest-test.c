@@ -8,6 +8,7 @@
 #include <string.h>
 #include <sys/stat.h>
 #include <sys/time.h>
+#include <utime.h>
 #include <unistd.h>
 
 int main(void) {
@@ -34,10 +35,20 @@ int main(void) {
     struct timeval legacy_times[2] = {{1003, 103}, {1004, 204}};
     assert(!lutimes("a", legacy_times));
     assert(!stat("b", &st) && st.st_mtim.tv_sec == 1004 && st.st_mtim.tv_nsec == 204000);
+    struct utimbuf seconds = {.actime=1005, .modtime=1006};
+    assert(!utime("a", &seconds));
+    assert(!stat("b", &st) && st.st_atim.tv_sec == 1005 && st.st_atim.tv_nsec == 0 &&
+           st.st_mtim.tv_sec == 1006 && st.st_mtim.tv_nsec == 0);
+    assert(!utime("b", NULL));
+    assert(!stat("a", &st) && st.st_mtim.tv_sec > 1006);
     assert(freopen("a", "a", file));
     assert(fputs("-end", file) >= 0 && !fclose(file));
     assert(!fopen("a", "wx") && errno == EEXIST);
     int dir = open(".", O_RDONLY | O_DIRECTORY);
+    assert(dir >= 0 && !futimesat(dir, "b", legacy_times));
+    assert(!stat("a", &st) && st.st_mtim.tv_sec == 1004 && st.st_mtim.tv_nsec == 204000);
+    legacy_times[0].tv_usec = 1000000;
+    assert(futimesat(dir, "a", legacy_times) == -1 && errno == EINVAL);
     fd = openat(dir, "b", O_RDONLY);
     char data[32] = {0};
     assert(fd >= 0 && read(fd, data, sizeof(data)) == 11 && !strcmp(data, "initial-end"));

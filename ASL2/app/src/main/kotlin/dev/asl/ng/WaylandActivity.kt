@@ -57,6 +57,7 @@ abstract class WaylandActivity : ComponentActivity(), SurfaceHolder.Callback, Ch
             prepareSocketDirectory(cacheDir)
             ensureWaylandKeymap(socketDirectory)
             if (acceptance) Os.setenv("NG_PRESENT_FENCE_TRACE", "1", true)
+            if (acceptance && nestedOutput()) Os.setenv("NG_GBM_BUFFER_TRACE", "1", true)
             val nativeDir = applicationInfo.nativeLibraryDir
             System.load("$nativeDir/libwayland-server.so")
             WaylandCompositor.load("$nativeDir/libdroiddeckwayland.so")
@@ -78,6 +79,7 @@ abstract class WaylandActivity : ComponentActivity(), SurfaceHolder.Callback, Ch
     }
 
     protected open fun createRenderSurface() = SurfaceView(this)
+    protected open fun nestedOutput() = false
     protected open fun sessionDpi() = 96
     protected open fun installView(view: SurfaceView) { setContentView(view) }
     protected open fun connected(dir: File) = Unit
@@ -91,6 +93,8 @@ abstract class WaylandActivity : ComponentActivity(), SurfaceHolder.Callback, Ch
         WaylandCompositor.nativeSetOutputRefreshRate(display!!.refreshRate)
         WaylandCompositor.nativeSetZeroCopy(true)
         if (!started) {
+            // 每个合成器进程独占一个显示类型。只在启动线程前设置，重连沿用原状态。
+            WaylandCompositor.nativeSetDesktopDirect(nestedOutput())
             WaylandCompositor.nativeStartWithSurface(holder.surface, socketDirectory.path,
                 null, null, applicationInfo.nativeLibraryDir, true)
             started = true

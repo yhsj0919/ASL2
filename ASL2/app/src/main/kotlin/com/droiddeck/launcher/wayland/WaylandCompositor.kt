@@ -10,10 +10,15 @@ object WaylandCompositor {
     @JvmStatic external fun nativeSetSurface(surface: Surface?)
     @JvmStatic external fun nativeResizeOutput(width: Int, height: Int)
     @JvmStatic external fun nativeSetResizeCacheAllowed(allowed: Boolean)
+    // 累计有新画面且完成合成的帧间隔数。不能用 Android UI 的刷新回调代替客体帧率。
+    @JvmStatic external fun nativeHudFrameTimes(out: FloatArray): Long
+    @Volatile var compositorGpu: String? = null
+        private set
     @JvmStatic external fun nativeSetSessionDpi(dpi: Int)
     @JvmStatic external fun nativeSetOutputRefreshRate(hz: Float)
     @JvmStatic external fun nativeSetRenderOnCommit(enabled: Boolean)
     @JvmStatic external fun nativeSetZeroCopy(enabled: Boolean)
+    @JvmStatic external fun nativeSetDesktopDirect(enabled: Boolean)
     @JvmStatic external fun nativeSetHdrRequest(mode: Int, source: String?, dxvkHdr: Boolean, zeroCopyForced: Boolean)
     @JvmStatic external fun nativeSetHdrDisplay(displayId: Int, name: String?, formats: String?, hdr10: Boolean, maxLuminance: Float, maxAverageLuminance: Float, minLuminance: Float, hdrSdrRatioAvailable: Boolean, hdrSdrRatio: Float, apiLevel: Int)
     @JvmStatic external fun nativeSetHdrOutput(enabled: Boolean)
@@ -26,6 +31,8 @@ object WaylandCompositor {
     @JvmStatic external fun nativeCloseFocusedToplevel()
     @JvmStatic external fun nativeHasMappedToplevels(): Boolean
     @JvmStatic external fun nativeHostIds(): LongArray
+    @JvmStatic external fun nativeHostFlags(id: Long): Int
+    @JvmStatic external fun nativeDialogBackground(color: Int)
     @JvmStatic external fun nativeHostNeedsControls(id: Long): Boolean
     @JvmStatic external fun nativeHostIsDialog(id: Long): Boolean
     @JvmStatic external fun nativeHostPresented(id: Long): Boolean
@@ -37,7 +44,9 @@ object WaylandCompositor {
     @JvmStatic external fun nativeRequestStop(): Boolean
     @JvmStatic external fun nativeFinish()
     @JvmStatic private fun onFirstFramePresented() { firstFrameListener?.run() }
-    @JvmStatic private fun onGameSurface(title: String?, appId: String?) = Unit
+    @JvmStatic private fun onGameSurface(title: String?, gpu: String?) {
+        compositorGpu = gpu?.takeIf { it.isNotBlank() }
+    }
     @JvmStatic private fun onGameFrame() = Unit
     @JvmStatic private fun onCompositorFrame() = Unit
     @JvmStatic private fun onGameProgram(pid: Int, name: String?) = Unit

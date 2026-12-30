@@ -73,7 +73,7 @@ object ComponentVersions {
     private val managedG2 = Regex("g2-(?:[0-9a-f]{64}|fifo-v1)")
 
     private fun spaceSelection(root: Path, space: LinuxSpace.Id): Path {
-        require(space.distribution() in listOf("ubuntu", "debian", "fedora") && space.number() > 0)
+        require(space.distribution() in listOf("ubuntu", "debian", "fedora", "ubuntu24", "debian12", "arch", "suse", "kali", "void", "rockylinux", "almalinux", "alpine", "chimera", "gentoo", "openwrt") && space.number() > 0)
         return root.resolve("g2-spaces").resolve("${space.distribution()}-${space.number()}")
     }
 
@@ -180,7 +180,7 @@ object ComponentVersions {
         try {
             val pins = root.resolve("g2-spaces")
             if (Files.isDirectory(pins, LinkOption.NOFOLLOW_LINKS)) {
-                val name = Regex("(ubuntu|debian|fedora)-[1-9][0-9]*")
+                val name = Regex("(ubuntu|debian|fedora|ubuntu24|debian12|arch|suse|kali|void|rockylinux|almalinux|alpine|chimera|gentoo|openwrt)-[1-9][0-9]*")
                 Files.newDirectoryStream(pins).use { files ->
                     for (file in files) if (name.matches(file.fileName.toString()) &&
                         Files.isRegularFile(file, LinkOption.NOFOLLOW_LINKS)) Files.deleteIfExists(file)
@@ -261,6 +261,10 @@ object ComponentVersions {
     @JvmOverloads
     fun prepare(context: Context, driverPolicy: DriverPolicy = DriverPolicy.FOLLOW_BUNDLED) {
         for (component in Component.entries) {
+            if (component == Component.XWAYLAND) {
+                xwayland(context)
+                continue
+            }
             if (component == Component.G2 && driverPolicy == DriverPolicy.FOLLOW_BUNDLED) {
                 locked(context, component) { root -> currentBundle(context, root, component) }
                 continue
@@ -269,6 +273,33 @@ object ComponentVersions {
                 SharedComponents.resolve(context, component.key, component.legacy, component.files)
             } catch (_: IOException) {
                 installBundled(context, component)
+            }
+        }
+    }
+
+    // X11 的窗口角色由客体 XWayland 和 Android 合成器共同解释。升级 APK
+    // 后，老空间也要获得新协议。清单已包含本版（包括手动回退到前一版）
+    // 时只读现有目录，不解包，不覆盖回退选择，也不替换运行中的文件。
+    @JvmStatic
+    fun xwayland(context: Context): java.io.File {
+        val component = Component.XWAYLAND
+        return locked(context, component) { root ->
+            fun resolve() = SharedComponents.resolve(context, component.key, component.legacy, component.files)
+            try {
+                val expected = bundledHash(context, component)
+                val version = "${component.key}-$expected"
+                if (version !in versions(context, component) ||
+                    !SharedComponents.isComplete(root.resolve(version), component.files)) {
+                    install(context, root, component, expected) { context.assets.open(component.archive) }
+                }
+                resolve()
+            } catch (failure: IOException) {
+                val previous = try { resolve() } catch (unavailable: IOException) {
+                    failure.addSuppressed(unavailable)
+                    throw failure
+                }
+                android.util.Log.w("NGComponents", "沿用上次可用的 XWayland", failure)
+                previous
             }
         }
     }

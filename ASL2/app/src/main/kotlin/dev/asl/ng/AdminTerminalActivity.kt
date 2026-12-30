@@ -46,7 +46,7 @@ class AdminTerminalActivity : ComponentActivity() {
     private fun startTerminal() {
         try {
             val distro = intent.getStringExtra("distribution")
-            val space = if (distro == "debian" || distro == "fedora") LinuxSpace.distribution(this, distro)
+            val space = if (distro != null && distro != "ubuntu") LinuxSpace.distribution(this, distro)
                 else LinuxSpace(this, intent.getIntExtra("space", 1))
             space.prepare()
             val launch = GuestExecution.prepare(this, space.launch())

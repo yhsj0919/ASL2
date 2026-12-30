@@ -34,6 +34,7 @@ public final class Fusion {
     private final File root;
     private final ComponentVersions.DriverPolicy driverPolicy;
     private final boolean manet;
+    private final boolean software;
 
     public Fusion(LinuxSpace space) {
         this(space, ComponentVersions.DriverPolicy.FOLLOW_BUNDLED);
@@ -44,7 +45,12 @@ public final class Fusion {
     }
 
     public Fusion(LinuxSpace space, ComponentVersions.DriverPolicy driverPolicy, boolean manet) {
-        this.manet = manet;
+        this(space, driverPolicy, manet ? "manet" : "auto");
+    }
+
+    public Fusion(LinuxSpace space, ComponentVersions.DriverPolicy driverPolicy, String graphics) {
+        this.manet = "manet".equals(graphics);
+        this.software = "software".equals(graphics);
         this.space = space;
         this.driverPolicy = driverPolicy;
         root = space.guestRoot();
@@ -223,9 +229,10 @@ public final class Fusion {
                         } else word.append(c);
                     }
                     if (args.isEmpty() || quoted || escaped) continue;
-                    resolve(args.get(0));
+                    var program = resolve(args.get(0));
                     boolean x11 = "x11".equalsIgnoreCase(fields.get("X-ASL-Backend"))
-                        || List.of("xterm", "uxterm").contains(new File(args.get(0)).getName());
+                        || List.of("xterm", "uxterm").contains(new File(args.get(0)).getName())
+                        || (!fields.containsKey("X-ASL-Backend") && PrivateQt.detect(program) != null);
                     var mimeTypes = new LinkedHashSet<String>();
                     for (String item : fields.getOrDefault("MimeType", "").split(";")) {
                         String type = item.trim().toLowerCase(Locale.ROOT);
@@ -268,18 +275,27 @@ public final class Fusion {
             echo "XWayland startup failed: $path" >&2
             return 1
         }
-        mkdir -p /tmp/.X11-unix
-        ASL_XWAYLAND_ROOTLESS_XDG=1 ASL_XWAYLAND_KEEP_HOST_SIZE=1 \
-          /opt/ng-shared-xwayland/Xwayland -rootless -shm -noreset -nolisten tcp -dpi "$NG_X11_DPI" \
+        if [[ ! -d /tmp/.X11-unix ]]; then mkdir -p -m 1777 /tmp/.X11-unix; fi
+        # 单个 X 客户端需重定向，多窗口桌面自带窗口管理器。让它接管完整 X 根窗口，
+        # 不能再由 redirect 抢占 WM 选择权。保留原来的 Xauthority 和禁用 TCP 监听。
+        mode=-fullscreen
+        if [[ "${NG_X11_DESKTOP:-}" != 1 ]]; then
+            mode=-rootless
+            export ASL_XWAYLAND_ROOTLESS_XDG=1 ASL_XWAYLAND_KEEP_HOST_SIZE=1
+        fi
+        "$NG_X11_SERVER" "$mode" -shm -noreset -nolisten tcp -dpi "$NG_X11_DPI" \
           -auth "$XAUTHORITY" -displayfd 3 3>"$ready" &
         server=$!
         await_ready "$server" "$ready"
         read -r number < "$ready"
         export DISPLAY=":$number" GDK_BACKEND=x11 XDG_SESSION_TYPE=x11
-        /opt/ng-shared-xwayland/redirect > "$ready.redirect" &
-        redirect=$!
-        await_ready "$redirect" "$ready.redirect"
-        grep -q '^ASL_REDIRECT_READY$' "$ready.redirect"
+        unset ASL_XWAYLAND_ROOTLESS_XDG ASL_XWAYLAND_KEEP_HOST_SIZE NG_X11_DESKTOP NG_X11_SERVER
+        if [[ "$mode" == -rootless ]]; then
+            /opt/ng-shared-xwayland/redirect > "$ready.redirect" &
+            redirect=$!
+            await_ready "$redirect" "$ready.redirect"
+            grep -q '^ASL_REDIRECT_READY$' "$ready.redirect"
+        fi
         if [[ -n "${ASL_IBUS_SOCKET:-}" && -x /usr/bin/ibus-daemon && -x /usr/bin/python3 ]]; then
             if [[ -x /usr/bin/glib-compile-schemas && -d /usr/share/glib-2.0/schemas ]]; then
                 if /usr/bin/glib-compile-schemas --targetdir="$state" /usr/share/glib-2.0/schemas;
@@ -291,6 +307,24 @@ public final class Fusion {
                 read -r IBUS_ADDRESS < "$ready.ibus" || true
                 export IBUS_ADDRESS XMODIFIERS=@im=ibus GTK_IM_MODULE=ibus
             fi
+        fi
+        # Keep helper processes on their original environment. Clients and their
+        # helpers need the same IPC directory even when launched by different windows.
+        if [[ -n "${NG_X11_TMP:-}" ]]; then
+            export TMPDIR="$NG_X11_TMP"
+            unset NG_X11_TMP
+        fi
+        if [[ -n "${NG_X11_LIBRARIES:-}" ]]; then
+            export LD_PRELOAD="${LD_PRELOAD:+$LD_PRELOAD:}$NG_X11_LIBRARIES"
+            unset NG_X11_LIBRARIES
+        fi
+        # Scope the private Qt ABI selection to the client, after XWayland and IBus.
+        if [[ -n "${NG_QT_XCB:-}" ]]; then
+            export QT_QPA_PLATFORM=xcb
+            if [[ -n "${NG_QT_FREETYPE:-}" ]]; then
+                export LD_PRELOAD="${LD_PRELOAD:+$LD_PRELOAD:}$NG_QT_FREETYPE"
+            fi
+            unset NG_QT_XCB NG_QT_FREETYPE
         fi
         if [[ -n "${NG_GTK_PIXBUF:-}" ]]; then
             GDK_PIXBUF_MODULE_FILE="$NG_GTK_PIXBUF/loaders.cache" \
@@ -387,17 +421,58 @@ public final class Fusion {
         return start(args, session, trace, x11, inputSocket, dpi, -1, clientEnvironment);
     }
 
-    /** Own the relocated manifest for exactly as long as this driver lease. */
+    /** Manifest and private loader links must have the same lifetime as the driver lease. */
     private static final class RenderResources implements Closeable {
+        private static final List<String> GRAPHICS_ABI = List.of(
+                "libgbm.so.1", "libEGL_mesa.so.0", "libGLX_mesa.so.0", "libdrm.so.2");
         final ComponentVersions.DriverLease driver;
         java.nio.file.Path manifest;
+        private java.nio.file.Path paired;
+        private java.nio.file.Path pciDevices;
         GuestRuntimeDirectory runtime;
+        GuestIpcDirectory ipc;
 
         RenderResources(ComponentVersions.DriverLease driver) { this.driver = driver; }
 
+        // 受监督图形会话仅授权实际渲染节点，没有宿主 PCI 总线枚举权限。
+        // libpci 会把可见但不能 opendir 的目录当成致命错误，直接 exit(1)，
+        // 导致原本可用的非 PCI GPU 也无法初始化。在会话内提供只读的空枚举，
+        // 不捏造 PCI 设备，不打开宿主 sysfs。将来授权 PCI 时应改为列出已授权设备。
+        String scopedPciView(File session) throws IOException {
+            pciDevices = Files.createTempDirectory(session.toPath(), "pci-devices-");
+            Files.setPosixFilePermissions(pciDevices,
+                    java.nio.file.attribute.PosixFilePermissions.fromString("r-xr-xr-x"));
+            return pciDevices + ":/sys/bus/pci/devices|";
+        }
+
+        // 嵌套输出需要同一套 GBM 私有接口和 libdrm 设备发现。只优先这四个
+        // SONAME，整目录提前会让 D-Bus 错用驱动内的 expat，找不到符号。
+        // 链接只供客体加载器使用，不放到客体可见的 /run/ng-display 下。
+        String pairedLibraries(File parent, String lib, String libs) throws IOException {
+            if (libs.startsWith(lib + ":")) return libs;
+            paired = Files.createTempDirectory(parent.toPath(), "ng-egl-");
+            for (String soname : GRAPHICS_ABI) {
+                File library = new File(lib, soname);
+                if (!library.isFile()) throw new IOException("图形组件缺失 " + soname);
+                Files.createSymbolicLink(paired.resolve(soname), library.toPath());
+            }
+            return paired + ":" + libs;
+        }
+
         @Override public void close() throws IOException {
-            try (var release = driver; var directory = runtime) {
-                if (manifest != null) Files.deleteIfExists(manifest);
+            try (var release = driver; var directory = runtime; var shared = ipc) {
+                try {
+                    if (paired != null) {
+                        for (String soname : GRAPHICS_ABI) Files.deleteIfExists(paired.resolve(soname));
+                        Files.deleteIfExists(paired);
+                    }
+                } finally {
+                    try {
+                        if (pciDevices != null) Files.deleteIfExists(pciDevices);
+                    } finally {
+                        if (manifest != null) Files.deleteIfExists(manifest);
+                    }
+                }
             }
         }
     }
@@ -432,10 +507,8 @@ public final class Fusion {
         String lib=driver+"/lib";
         String guestLibraries = root + "/usr/lib/aarch64-linux-gnu:" + root + "/usr/lib64:" + root + "/usr/lib";
         String libs = space.isUbuntu() ? lib + ":" + guestLibraries : guestLibraries + ":" + lib;
-        File pulseLibraries = inside("/usr/lib/aarch64-linux-gnu/pulseaudio");
-        if (pulseLibraries.isDirectory()) libs += ":" + pulseLibraries.getPath();
-        File proxyLibraries = inside("/usr/lib/aarch64-linux-gnu/libproxy");
-        if (proxyLibraries.isDirectory()) libs += ":" + proxyLibraries.getPath();
+        var privateLibraries = GuestLibraries.discover(space);
+        libs += privateLibraries.hostSuffix();
         String gtkDirectory = null;
         for (String directory : List.of("/usr/lib/aarch64-linux-gnu", "/usr/lib64", "/usr/lib")) {
             if (inside(directory + "/libgtk-3.so.0").isFile()) {
@@ -458,7 +531,6 @@ public final class Fusion {
         String executable = inside(useShell ? "/bin/bash" : target).getPath();
         List<String> cmd=new ArrayList<>(List.of(launcher,root+"/usr/lib/ld-linux-aarch64.so.1",
             "ld-linux-aarch64.so.1","--library-path",libs,"--argv0",useShell ? "/bin/bash" : args.get(0),executable));
-        File xwayland = x11 ? space.sharedXWayland() : null;
         if (x11) {
             File authority = Files.createTempDirectory(session.toPath(), "x11-").toFile();
             writeXAuthority(authority);
@@ -510,12 +582,16 @@ public final class Fusion {
         binds += "|" + session.getPath() + ":" + GUEST_DISPLAY
                 + "|" + driver.getPath() + ":" + GUEST_GRAPHICS;
         if (gtk != null) binds += "|" + gtk + ":" + GUEST_PIXBUF;
-        if (xwayland != null) binds += "|" + xwayland.getPath() + ":/opt/ng-shared-xwayland";
         env.put("LD_LIBRARY_PATH",libs);
         String suffix = space.id().distribution() + "-" + space.id().number();
         boolean scoped = render.scoped() || (trace && !x11 && space.context().getPackageName().equals("dev.asl.ng.acceptance")
                 && new File(space.context().getCacheDir(), "qa-scoped-" + suffix).isFile());
-        env.put("LD_PRELOAD", space.sessionPreload(scoped));
+        boolean ordinaryNetwork = !scoped;
+        if (scoped) binds = resources.scopedPciView(session) + binds;
+        if (ordinaryNetwork) env.put("NG_TUN_AUTO", SpaceTun.forSession(space.context(), space.id()));
+        else env.remove("NG_TUN_AUTO");
+        env.put("LD_PRELOAD", (ordinaryNetwork && !x11 ? space.networkLibraries() : "")
+                + space.sessionPreload(scoped));
         File driverWayland = new File(lib, "libwayland-client.so.0");
         if (!scoped && !x11 && !space.isUbuntu() && driverWayland.isFile()) {
             // Keep the shared ICD paired with the client protocol ABI it was built against.
@@ -525,11 +601,43 @@ public final class Fusion {
             File resizeTrace = new File(space.sharedGraphicsDirectory(), "qa-vk-resize.so");
             if (resizeTrace.isFile()) env.put("LD_PRELOAD", env.get("LD_PRELOAD") + ":" + resizeTrace.getPath());
         }
+        long uid = Long.parseLong(env.getOrDefault("NG_UID", "0"));
         if (x11) {
             env.put("NG_X11_DPI", Integer.toString(dpi));
+            var preload = new java.util.ArrayList<String>();
+            if (ordinaryNetwork) {
+                binds += "|" + space.tunLibrary() + ":/run/ng-tun.so";
+                preload.add("/run/ng-tun.so");
+                binds += "|" + space.interfaceLibrary() + ":/run/ng-interfaces.so";
+                preload.add("/run/ng-interfaces.so");
+            }
+            // 普通 glibc 客户端会用 ftok 和本地套接字找到同用户的单实例服务。
+            // 新一批会话避开上次异常退出的端点，保留显式 TMPDIR 和受监督会话的语义。
+            if (!scoped && uid > 0 && !MuslBridge.required(space.guestRoot().toPath())
+                    && "/tmp".equals(env.getOrDefault("TMPDIR", "/tmp"))) {
+                resources.ipc = GuestIpcDirectory.acquire(space, Math.toIntExact(uid), Integer.parseInt(env.get("NG_GID")));
+                env.put("NG_X11_TMP", resources.ipc.path);
+                binds += "|" + space.context().getApplicationInfo().nativeLibraryDir + "/libng-sysv.so:/run/ng-sysv.so";
+                preload.add("/run/ng-sysv.so");
+                // 避免随应用打包的旧 libm 抢先于与系统 libc 配套的数学库。
+                for (String base : java.util.List.of("/usr/lib/aarch64-linux-gnu", "/usr/lib64", "/usr/lib")) {
+                    String math = base + "/libm.so.6";
+                    if (GuestFiles.lookup(space, math, true) != null) {
+                        preload.add(math);
+                        break;
+                    }
+                }
+            }
+            if (!preload.isEmpty()) env.put("NG_X11_LIBRARIES", String.join(":", preload));
+            var qt = PrivateQt.detect(program);
+            if (qt != null) {
+                env.put("NG_QT_XCB", "1");
+                String freeType = qt.systemFreeType(space);
+                if (freeType != null) env.put("NG_QT_FREETYPE", freeType);
+                android.util.Log.i("NGFusion", "private Qt xcb, guest FreeType=" + (freeType != null));
+            }
             if (inputSocket != null) env.put("ASL_IBUS_SOCKET", inputSocket);
         }
-        long uid = Long.parseLong(env.getOrDefault("NG_UID", "0"));
         if (uid != 0)
             resources.runtime = GuestRuntimeDirectory.create(space, uid, Long.parseLong(env.get("NG_GID")));
         env.put("XDG_RUNTIME_DIR", resources.runtime == null ? GUEST_DISPLAY : resources.runtime.path);
@@ -598,22 +706,58 @@ public final class Fusion {
             Files.writeString(resources.manifest, new org.json.JSONObject()
                     .put("file_format_version", "1.0.0").put("ICD", icd).toString());
         }
-        env.put("DDNATV_BINDS", space.withHostDiscovery(binds));
-        env.put("VK_DRIVER_FILES", vulkan);
-        env.put("__EGL_VENDOR_LIBRARY_FILENAMES", egl);
-        env.put("LIBGL_DRIVERS_PATH", GUEST_GRAPHICS + "/lib/dri");
-        env.put("GBM_BACKENDS_PATH", GUEST_GRAPHICS + "/lib/gbm");
-        env.put("MESA_LOADER_DRIVER_OVERRIDE",profile.getGallium());
-        env.put("GALLIUM_DRIVER", profile.getGallium());
-        // Only a helper without a GPU lease may use Mesa's offscreen
-        // default. The presentation owner still selects hardware.
-        if (render.scoped() && !render.chromium() && "zink".equals(profile.getGallium()))
-            env.put("NG_HELPER_GALLIUM_AUTO", profile.getGallium());
         if (trace && !scoped) env.put("NG_WSI_DEBUG","1");
         File sessionLibraries = null;
         var request = !render.scoped() ? VideoRequest.AUTO
                 : render.chromium() ? VideoRequest.VA_API : VideoRequest.V4L2_M2M;
-        for (var entry : clientEnvironment.prepare(request).entrySet()) {
+        var client = clientEnvironment.prepare(request);
+        // 嵌套合成器要从 linux-dmabuf 的 dev_t 反查可用节点。只有此类会话需要
+        // kbase 设备发现，不能影响软件选择、隔离进程或 X11 客户端。
+        if (!x11 && !scoped && !software && "1".equals(client.get("NG_NESTED_OUTPUT"))
+                && "/dev/mali0".equals(profile.getRenderDevice())) {
+            File provider = new File(space.context().getApplicationInfo().nativeLibraryDir, "libngrendernode.so");
+            if (!provider.isFile()) throw new IOException("缺少渲染节点兼容组件");
+            env.merge("LD_PRELOAD", provider.getPath(), (first, second) -> first + ":" + second);
+            env.put("NG_WAYLAND_RENDER_DEVICE", profile.getRenderDevice());
+            // 嵌套合成器直接分配 GBM 输出，不经过普通窗口的 WSI。仅为同一
+            // 硬件会话提供可选 gralloc 分配，未匹配的布局继续使用原始 BO。
+            File gbm = new File(space.context().getApplicationInfo().nativeLibraryDir, "libnggbm.so");
+            if (gbm.isFile()) env.put("LD_PRELOAD", env.get("LD_PRELOAD") + ":" + gbm.getPath());
+            if (trace && space.context().getPackageName().equals("dev.asl.ng.acceptance"))
+                env.put("NG_GBM_TRACE", "1");
+            libs = resources.pairedLibraries(space.context().getCodeCacheDir(), lib, libs);
+            // 共享 GBM/GLX 静态带入了旧版 XML_* 全局符号，Qt 插件还会加载
+            // 发行版的动态 Expat。交叉调用两套解析器会在 XML_ParserFree 崩溃。
+            // 让同一加载器优先绑定客体实现，保留 D-Bus 所需的版本化符号。
+            if (resources.paired != null && new File(lib, "libexpat.so.1").isFile()) {
+                env.put("LD_PRELOAD", env.get("LD_PRELOAD") + ":libexpat.so.1");
+            }
+            env.put("LD_LIBRARY_PATH", libs);
+            pb.command().set(pb.command().indexOf("--library-path") + 1, libs);
+        }
+        if (x11) {
+            // 共享 Xwayland 依赖 remainderf@GLIBC_2.43，旧版发行版加载时会失败。
+            // 整桌面不需要多窗口重定向，优先使用客体自带的 Xwayland 及其配套库。
+            // 融合窗口仍需共享组件的 rootless 协议，不能改用原版服务器。
+            String server = null;
+            if ("1".equals(client.get("NG_X11_DESKTOP"))) {
+                for (String path : List.of("/usr/bin/Xwayland", "/usr/libexec/Xwayland")) {
+                    if (space.hasExecutable(path)) { server = path; break; }
+                }
+            }
+            if (server == null) {
+                binds += "|" + space.sharedXWayland().getPath() + ":/opt/ng-shared-xwayland";
+                server = "/opt/ng-shared-xwayland/Xwayland";
+            }
+            env.put("NG_X11_SERVER", server);
+        }
+        env.put("DDNATV_BINDS", space.withHostDiscovery(binds));
+        // ld.so 在二次 exec 中也要能找到发行版库。之前只有视频桥携带 fallback
+        // 时才补齐 /usr/lib64 等路径，使用系统 FFmpeg 的桌面反而会在加载时退出 127。
+        String guestLibraryPath = (gtk != null ? GUEST_PIXBUF + ":" : "") + GUEST_GRAPHICS + "/lib"
+                + ":/usr/lib/aarch64-linux-gnu:/usr/lib64:/usr/lib" + privateLibraries.guestSuffix();
+        for (var entry : client.entrySet()) {
+            if ("NG_NESTED_OUTPUT".equals(entry.getKey())) continue;
             String value = entry.getValue();
             if ("WAYLAND_DISPLAY".equals(entry.getKey()) && value.matches("/tmp/asl-kde\\.[a-zA-Z0-9]{8}/wayland-[0-9]+")) {
                 // Nested clients negotiate buffers with the guest compositor.
@@ -630,10 +774,7 @@ public final class Fusion {
                 sessionLibraries = extension;
                 String search = extension.getPath() + ":" + libs;
                 String guestExtension = GUEST_DISPLAY + "/" + session.getCanonicalFile().toPath().relativize(extension.toPath());
-                String guestSearch = guestExtension + ":" + (gtk != null ? GUEST_PIXBUF + ":" : "")
-                        + GUEST_GRAPHICS + "/lib";
-                if (pulseLibraries.isDirectory()) guestSearch += ":/usr/lib/aarch64-linux-gnu/pulseaudio";
-                if (proxyLibraries.isDirectory()) guestSearch += ":/usr/lib/aarch64-linux-gnu/libproxy";
+                String guestSearch = guestExtension + ":" + guestLibraryPath;
                 // Optional dependencies follow the guest's own libraries. Use the
                 // same order for the initial ELF and for subsequent guest execs.
                 File fallback = new File(extension, "fallback");
@@ -641,7 +782,7 @@ public final class Fusion {
                     if (!fallback.equals(fallback.getCanonicalFile()))
                         throw new IOException("会话驱动依赖目录无效");
                     search += ":" + fallback.getPath();
-                    guestSearch += ":/usr/lib/aarch64-linux-gnu:/usr/lib64:/usr/lib:" + guestExtension + "/fallback";
+                    guestSearch += ":" + guestExtension + "/fallback";
                 }
                 pb.command().set(pb.command().indexOf("--library-path") + 1, search);
                 env.put("LD_LIBRARY_PATH", search);
@@ -651,7 +792,28 @@ public final class Fusion {
                         ? GUEST_DISPLAY + value.substring(session.getPath().length()) : value);
             }
         }
-        render.configure(pb.command(), optionIndex, env, profile, sessionLibraries != null);
+        // 客体浏览器的子进程也要能解析原版驱动及发行版库。以前只有视频桥提供
+        // LD_LIBRARY_PATH 时才生成客体搜索路径，未使用视频桥的启动会丢失它。
+        // 保留有视频组件时协商的搜索顺序；此处绝不将宿主路径写进客体环境。
+        if (scoped) env.putIfAbsent("NG_GUEST_LIBRARY_DIRS", guestLibraryPath);
+        // 等客户端交接完环境再补缺省项，避免先写入的硬件选择挡住显式软件请求。
+        String cpuIcd = null;
+        if (software) {
+            for (String name : List.of("lvp_icd.json", "lvp_icd.aarch64.json")) {
+                String path = "/usr/share/vulkan/icd.d/" + name;
+                if (GuestFiles.lookup(space, path, true) != null) {
+                    cpuIcd = path;
+                    break;
+                }
+            }
+        }
+        env.putIfAbsent("__EGL_VENDOR_LIBRARY_FILENAMES", egl);
+        env.putIfAbsent("LIBGL_DRIVERS_PATH", GUEST_GRAPHICS + "/lib/dri");
+        env.putIfAbsent("GBM_BACKENDS_PATH", GUEST_GRAPHICS + "/lib/gbm");
+        boolean softwareGl = RenderDefaults.apply(env, args, software, cpuIcd, vulkan, profile.getGallium());
+        if (render.scoped() && !render.chromium() && "zink".equals(env.get("NG_DEFAULT_GALLIUM")))
+            env.put("NG_HELPER_GALLIUM_AUTO", "zink");
+        render.configure(pb.command(), optionIndex, env, profile, sessionLibraries != null, softwareGl);
         LinuxSpace.mapAudioEndpoint(env);
         var policy = GuestExecution.Isolation.INHERIT;
         if (scoped) {
@@ -686,9 +848,3 @@ public final class Fusion {
         return prefix.startsWith("#!") ? prefix.substring(2).split("\n", 2)[0].strip() : "";
     }
 }
-
-
-
-
-
-

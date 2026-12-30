@@ -14,7 +14,8 @@ import androidx.compose.ui.platform.LocalContext
 import java.io.File
 
 internal enum class TouchMode(val label: String, val description: String) {
-    DIRECT("直接触摸", "单指点按或双击，滑动滚动，长按拖动，双指轻点右键。"),
+    // 沿用已保存的 DIRECT 名称。下面两种手动偏好只改变屏幕手势，外接鼠标始终独立。
+    DIRECT("自动（直接触摸）", "手指点按、滑动滚动、长按拖动、双指轻点右键。使用外接鼠标时自动切换。"),
     TOUCHPAD("触摸板", "单指移动指针，轻点或双击，长按拖动。双指轻点右键、滑动滚动。"),
     MOUSE("鼠标模式", "单指点按或双击，直接拖动选择。双指轻点右键、滑动滚动。");
 
@@ -58,7 +59,7 @@ internal fun TouchModeSetting() {
 internal class FusionTouch(private val view: View,
     private val pointerAt: (Float, Float, Int) -> Unit,
     private val scene: (Int, Int, Int) -> Unit,
-    private val keyboard: () -> Unit
+    private val keyboard: (Float, Float) -> Unit
 ) {
     private val width get() = view.width
     private val height get() = view.height
@@ -67,7 +68,7 @@ internal class FusionTouch(private val view: View,
     init {
         view.addOnAttachStateChangeListener(object : View.OnAttachStateChangeListener {
             override fun onViewAttachedToWindow(v: View) = Unit
-            override fun onViewDetachedFromWindow(v: View) = finishGesture()
+            override fun onViewDetachedFromWindow(v: View) = cancel()
         })
     }
     private fun pointer(event: MotionEvent, action: Int) = pointerAt(event.x,event.y,action)
@@ -85,6 +86,35 @@ internal class FusionTouch(private val view: View,
     private val hold = Runnable {
         held = true
         scene(3, 272, 1)
+    }
+
+    private val mouse = FusionMouse(scene)
+
+    fun cancel() {
+        finishGesture()
+        mouse.release()
+    }
+
+    fun mouse(event: MotionEvent): Boolean {
+        val action = event.actionMasked
+        if (action == MotionEvent.ACTION_CANCEL) {
+            mouse.release()
+            return true
+        }
+        if (action == MotionEvent.ACTION_HOVER_EXIT) return false
+        if (action == MotionEvent.ACTION_DOWN) finishGesture()
+        // Android 已绘制外接鼠标光标。离开手动触摸板模式时关闭客体的第二个光标。
+        scene(0, 0, 0)
+        pointer(event, 1)
+        when (action) {
+            MotionEvent.ACTION_HOVER_ENTER, MotionEvent.ACTION_HOVER_MOVE -> Unit
+            MotionEvent.ACTION_SCROLL -> mouse.wheel(event.getAxisValue(MotionEvent.AXIS_VSCROLL),
+                event.getAxisValue(MotionEvent.AXIS_HSCROLL))
+            MotionEvent.ACTION_DOWN, MotionEvent.ACTION_MOVE, MotionEvent.ACTION_UP,
+            MotionEvent.ACTION_BUTTON_PRESS, MotionEvent.ACTION_BUTTON_RELEASE -> mouse.buttons(action, event.buttonState)
+            else -> return false
+        }
+        return true
     }
 
     private fun finishGesture() {
@@ -114,6 +144,7 @@ internal class FusionTouch(private val view: View,
     fun finger(event: MotionEvent): Boolean {
         when (event.actionMasked) {
             MotionEvent.ACTION_DOWN -> {
+                mouse.release()
                 touchMode = TouchMode.read(context)
                 downX = event.x
                 downY = event.y
@@ -197,7 +228,7 @@ internal class FusionTouch(private val view: View,
                         val y = if (touchMode == TouchMode.TOUCHPAD) padY else event.y
                         pointerAt(x, y, 0)
                         pointerAt(x, y, 2)
-                        keyboard()
+                        if (width > 0 && height > 0) keyboard(x / width, y / height)
                     }
                 }
                 finishGesture()

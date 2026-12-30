@@ -39,15 +39,23 @@ open class FusionActivity : WaylandActivity() {
     private lateinit var surface: SurfaceView
     private lateinit var displaySettings: FusionDisplay
     private lateinit var bar: LinearLayout
-    private lateinit var operations: ImageButton
+    private data class BackTarget(val adjacent: Boolean, val id: Long)
+    private var pendingBack: BackTarget? = null
+    private var backDeadline = 0L
     private var input: FusionInput? = null
     private var x11Input: X11Input? = null
     private var clipboardQaDistro: String? = null
+    private val desktopDistro get() = if (this is KdeDesktopActivity)
+        intent.getStringExtra("distribution") ?: "ubuntu" else null
+    private val desktopX11 get() = this is KdeDesktopActivity && intent.getBooleanExtra("desktopX11", false)
+    override fun nestedOutput() = this is KdeDesktopActivity && !desktopX11
     private var displayOnlyQa = false
     private var compositorSession: File? = null
     private val acceptance get() = packageName == "dev.asl.ng.acceptance"
     private var x11 = false
-    private var x11Window = 0L
+    private val primaryPane = X11Pane()
+    private val x11Window get() = primaryPane.active
+    private var x11Scene = false
     private val x11Windows = linkedMapOf<Long, X11Window>()
     private var serverFrame = false
     private var showStatusBar = false
@@ -57,6 +65,9 @@ open class FusionActivity : WaylandActivity() {
     private var globalButtons = true
     private var primaryEnded = false
     private var primaryTextFocus = false
+    private var tapSerial = 0
+    private var editableUntil = 0L
+    private var editableHit = false
     @Volatile private var closing = false
     @Volatile private var stopped = false
     @Volatile private var process: GuestExecution.Command? = null
@@ -73,6 +84,7 @@ open class FusionActivity : WaylandActivity() {
     }
 
     private var adjacentPanel: LinearLayout? = null
+    private var loadingApps = false
     private var adjacentSurface: SurfaceView? = null
     private var adjacentBootstrap: SurfaceView? = null
     private var adjacentDivider: View? = null
@@ -84,13 +96,16 @@ open class FusionActivity : WaylandActivity() {
     private var adjacentX11 = false
     private var adjacentTextFocus = false
     private var adjacentServerFrame = false
-    private var adjacentHost = 0L
+    private val adjacentPane = X11Pane()
+    private val adjacentHost get() = adjacentPane.active
     private var primaryFraction = 0.5f
-    private data class AdjacentWindow(val tile: FrameLayout, val controls: LinearLayout, var flags: Int = 0)
+    private data class AdjacentWindow(val tile: FrameLayout, val controls: LinearLayout,
+                                      val view: SurfaceView, val window: X11Pane.Window)
     private val adjacentHosts = linkedMapOf<Long, AdjacentWindow>()
 
     private var foreground = false
     private var resizeCacheSupported = true
+    private var performance: PerformanceOverlay? = null
     private var resizeCacheAllowed: Boolean? = null
     private var trimUntil = 0L
     @Volatile private var audioVisible = false
@@ -104,6 +119,7 @@ open class FusionActivity : WaylandActivity() {
 
     override fun onNewIntent(request: Intent) {
         super.onNewIntent(request)
+        pendingBack = null
         if (this is KdeDesktopActivity && intent.getStringArrayExtra("args") == null &&
             request.getIntExtra("space", -1) > 0 && request.getStringArrayExtra("args") != null) {
             setIntent(request)
@@ -113,6 +129,7 @@ open class FusionActivity : WaylandActivity() {
             return
         }
         if (request.getIntExtra("space", -1) != intent.getIntExtra("space", -1) ||
+            request.getStringExtra("distribution") != intent.getStringExtra("distribution") ||
             !request.getStringArrayExtra("args").contentEquals(intent.getStringArrayExtra("args"))) {
             toast("此窗口已有应用，可关闭后再打开其他应用")
         } else if (request.getBooleanExtra("closeFromTray", false)) closeApp()
@@ -122,16 +139,23 @@ open class FusionActivity : WaylandActivity() {
         }
     }
 
-    private inner class X11Window(val id: Long, width: Int, height: Int) : SurfaceHolder.Callback {
-        val width = maxOf(displaySettings.viewPixels(width), dp(360))
-        val height = maxOf(displaySettings.viewPixels(height), dp(220))
-        val view = displaySettings.newSurface(this@FusionActivity)
-        var decorations = 0
+    private fun windowSize(id: Long, size: Long, flags: Int) = X11Pane.Window(id,
+        displaySettings.viewPixels((size ushr 32).toInt()).coerceAtLeast(1),
+        displaySettings.viewPixels(size.toInt()).coerceAtLeast(1), flags)
+
+    private inner class X11Window(val window: X11Pane.Window) : SurfaceHolder.Callback {
+        val id = window.id
+        val view = displaySettings.newSurface(this@FusionActivity, window.margin)
+        // 仅验收包计时，区分客体窗口出现和独立输出首次提交，不记录窗口标题。
+        var awaitingFrame = acceptance
+        val createdAt = if (awaitingFrame) SystemClock.elapsedRealtime() else 0L
 
         init {
+            if (awaitingFrame) Log.i("NGWindow", "host=$id dialog=${window.dialog} frame=${window.serverFrame} size=${window.width}x${window.height}")
+            view.setZOrderMediaOverlay(window.dialog)
             view.holder.addCallback(this)
-            view.setOnTouchListener { target, event -> sendPointer(target, event, id) }
-            stage.addView(view, stage.childCount - 1)
+            view.bindPointer(id)
+            stage.addView(view, stage.indexOfChild(bar))
         }
 
         override fun surfaceCreated(holder: SurfaceHolder) = Unit
@@ -147,12 +171,16 @@ open class FusionActivity : WaylandActivity() {
             var changed = false
             for (id in live) {
                 if (!firstFrameRecorded && Compositor.nativeHostPresented(id)) recordFirstFrame("x11-presented")
-                val decorations = (if (Compositor.nativeHostNeedsControls(id)) 1 else 0) or
-                    (if (Compositor.nativeHostIsDialog(id)) 2 else 0)
+                val decorations = Compositor.nativeHostFlags(id) and X11Pane.LAYOUT_FLAGS
                 val known = x11Windows[id]
-                if (known != null) {
-                    if (known.decorations != decorations) {
-                        known.decorations = decorations
+                if (known != null && !known.window.needsNewOutput(decorations)) {
+                    if (known.awaitingFrame && Compositor.nativeHostPresented(id)) {
+                        known.awaitingFrame = false
+                        Log.i("NGWindow", "host=$id presentedMs=${SystemClock.elapsedRealtime() - known.createdAt}")
+                    }
+                    if (known.window.flags != decorations) {
+                        known.window.flags = decorations
+                        known.view.setZOrderMediaOverlay(known.window.dialog)
                         changed = true
                     }
                     continue
@@ -161,8 +189,9 @@ open class FusionActivity : WaylandActivity() {
                 val width = (size ushr 32).toInt()
                 val height = size.toInt()
                 if (width <= 0 || height <= 0) continue
-                x11Windows[id] = X11Window(id, width, height).apply { this.decorations = decorations }
-                x11Window = id
+                // X11 角色可在映射后补发。先交还旧 Surface，再创建透明输出。
+                if (known != null) stage.removeView(known.view)
+                x11Windows[id] = X11Window(windowSize(id, size, decorations))
                 changed = true
             }
             val entries = x11Windows.iterator()
@@ -173,8 +202,17 @@ open class FusionActivity : WaylandActivity() {
                 entries.remove()
                 changed = true
             }
-            if (x11Window !in x11Windows) x11Window = x11Windows.keys.lastOrNull() ?: 0L
-            if (changed) layoutWindow()
+            // An unparented startup dialog may be drawn only in the compositor
+            // scene. Expose it until a window has its own Android output.
+            val scene = live.isEmpty() && Compositor.nativeHasMappedToplevels()
+            if (x11Scene != scene) {
+                x11Scene = scene
+                changed = true
+            }
+            if (changed) {
+                primaryPane.sync(x11Windows.values.map { it.window })
+                layoutWindow()
+            }
             stage.postDelayed(this, 60)
         }
     }
@@ -198,26 +236,42 @@ open class FusionActivity : WaylandActivity() {
         Toast.makeText(this, message, duration).show()
 
     private fun showOperations() {
-        val entries = arrayOf("分屏", "键盘", "剪贴板", "应用", "关闭当前窗口", "麦克风与输入设备")
-        WindowMenu.options(this, "窗口操作", entries, -1) { index ->
-            when (index) {
-                0 -> openAdjacent()
-                1 -> input?.showKeyboard()
-                2 -> input?.toggleClipboard()
-                3 -> startActivity(Intent(this, MainActivity::class.java)
-                    .addFlags(Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_ACTIVITY_REORDER_TO_FRONT))
-                4 -> closeWithConfirmation(adjacentFocused, if (adjacentFocused) adjacentHost else x11Window)
-                5 -> showMicrophoneControls()
+        val adjacent = adjacentFocused
+        val target = if (adjacent) adjacentHost else x11Window
+        val sync = clipboardEnabled(this)
+        // 菜单打开时固定目标。主窗退出后仅剩副窗，不能再通过分屏替换掉它。
+        val actions = buildList {
+            if (adjacentPanel == null && !primaryEnded && intent.getIntExtra("space", -1) > 0)
+                add(HomeAction("分屏打开应用", Runnable(::openAdjacent)))
+            input?.let { endpoint ->
+                add(HomeAction("打开键盘", Runnable { endpoint.showKeyboard() }))
+                add(HomeAction(if (sync) "关闭双向剪贴板" else "开启双向剪贴板",
+                    Runnable { endpoint.setClipboardSync(!sync) }))
             }
+            add(HomeAction("应用中心", Runnable { startActivity(MainActivity.applicationsIntent(this@FusionActivity)) }))
+            add(HomeAction("关闭当前窗口", Runnable { closeWithConfirmation(adjacent, target) }))
+            if (sessionAudio != null && pulseServer != null)
+                add(HomeAction("麦克风与输入设备", Runnable(::showMicrophoneControls)))
         }
+        WindowMenu.show(this, SpaceDialog("窗口操作", actions = actions))
     }
 
     private fun backgroundWindow() { moveTaskToBack(true) }
 
     private fun closeWithConfirmation(adjacent: Boolean, id: Long) {
-        val close = if (adjacent) Runnable { sendAdjacent(FusionAdjacentService.CLOSE_WINDOW, 0, 0, adjacentTarget(id)) }
-            else Runnable(::closeApp)
-        if (!adjacent && id != 0L && Compositor.nativeHostIsDialog(id)) close.run()
+        val channel = adjacentChannel
+        val close = Runnable {
+            when {
+                adjacent && (channel == null || channel !== adjacentChannel ||
+                    (adjacentX11 && id != adjacentHost)) -> toast("当前窗口已变化，请重新选择")
+                adjacent -> sendAdjacent(FusionAdjacentService.CLOSE_WINDOW, 0, 0, adjacentTarget(id))
+                primaryEnded || id != x11Window -> toast("当前窗口已变化，请重新选择")
+                id == 0L -> closeApp()
+                !Compositor.nativeCloseToplevel(id) -> toast("窗口已关闭或无法响应关闭请求")
+            }
+        }
+        val dialog = if (adjacent) adjacentHosts[id]?.window?.dialog else x11Windows[id]?.window?.dialog
+        if (dialog == true) close.run()
         else FusionChrome.confirmClose(this, title, ::backgroundWindow, close)
     }
 
@@ -231,11 +285,26 @@ open class FusionActivity : WaylandActivity() {
     }
 
     override fun createRenderSurface(): SurfaceView {
-        displaySettings = FusionDisplay.read(this)
+        // 仅独立验收包可限定当次输出，避免覆盖用户保存的窗口缩放和分辨率。
+        displaySettings = if (acceptance && intent.getBooleanExtra("qaBenchmarkOutput", false)) {
+            val bounds = windowManager.maximumWindowMetrics.bounds
+            // 验收 4K 与 1080p 仅改变交换链像素数。保持同一视口和 DPI，避免双重缩放。
+            val pixels = when {
+                intent.getBooleanExtra("qaBenchmark800", false) -> 800
+                intent.getBooleanExtra("qaBenchmark4k", false) -> 3840
+                else -> 1920
+            }
+            val edge = if (pixels == 800) minOf(bounds.width() / 4, bounds.height() / 3) * 4
+                else minOf(bounds.width() / 16, bounds.height() / 9) * 16
+            FusionDisplay(pixels, edge.coerceAtLeast(1), 96)
+        } else FusionDisplay.read(this)
         return if (intent.getBooleanExtra("x11", false)) super.createRenderSurface() else displaySettings.newSurface(this)
     }
 
-    override fun sessionDpi() = displaySettings.dpi()
+    // 独立包对照 GTK 整数缓冲和 250% 屏幕缩放的内存差异。
+    // 只替换本次会话的 DPI，保持输出像素数和用户设置不变。
+    override fun sessionDpi() =
+        if (acceptance && intent.getBooleanExtra("qaIntegerScale", false)) 192 else displaySettings.dpi()
 
     private fun selectedGraphics(space: LinuxSpace) =
         intent.getStringExtra("graphicsOverride")?.takeIf { it in setOf("g2", "manet", "software") }
@@ -244,6 +313,8 @@ open class FusionActivity : WaylandActivity() {
     private fun sessionEnvironment(space: LinuxSpace, session: File, videoRequest: Fusion.VideoRequest): Map<String, String> {
         val requestVideo = videoRequest != Fusion.VideoRequest.AUTO
         val environment = if (this is KdeDesktopActivity) mutableMapOf<String, String>().apply {
+            if (desktopX11) put("NG_X11_DESKTOP", "1")
+            if (nestedOutput()) put("NG_NESTED_OUTPUT", "1")
             put("ASL_KDE_SCALE", (sessionDpi() / 96.0).coerceIn(0.5, 5.0).toString())
             x11Input?.let { put("ASL_KDE_INPUT", it.socketName) }
         } else FusionAppearance.environment(this, space, session).toMutableMap()
@@ -254,12 +325,6 @@ open class FusionActivity : WaylandActivity() {
         }
         environment.putAll(LinuxCamera.environment(this, space))
         val graphics = selectedGraphics(space)
-        if (graphics == "software") {
-            environment["LIBGL_ALWAYS_SOFTWARE"] = "1"
-            environment["GALLIUM_DRIVER"] = "llvmpipe"
-            environment["MESA_LOADER_DRIVER_OVERRIDE"] = "swrast"
-            environment["VK_DRIVER_FILES"] = "/usr/share/vulkan/icd.d/lvp_icd.json"
-        }
         if (requestVideo || graphics != "software") {
             try {
                 val bridge = dev.asl.codec.VideoCodecBridge.open(this, session, space::guestPath,
@@ -291,7 +356,7 @@ open class FusionActivity : WaylandActivity() {
         super.onStart()
         audioVisible = true
         sessionAudio?.visible(true)
-        LinuxCamera.enter(this, intent.getIntExtra("space", -1), if (x11) "ubuntu" else clipboardQaDistro ?: "ubuntu")
+        LinuxCamera.enter(this, intent.getIntExtra("space", -1), desktopDistro ?: if (x11) "ubuntu" else clipboardQaDistro ?: "ubuntu")
     }
 
     override fun onStop() {
@@ -390,7 +455,8 @@ open class FusionActivity : WaylandActivity() {
             try {
                 windowLease = FusionWindowRegistry.claim(this, slot,
                     FusionWindowRegistry.Window(intent.getIntExtra("space", -1), args.toList(),
-                        intent.getLongExtra("accountUid", -1), intent.getStringExtra("desktopId")))
+                        intent.getLongExtra("accountUid", -1), intent.getStringExtra("desktopId"),
+                        desktopDistro ?: "ubuntu", intent.getStringExtra("title")))
             } catch (error: Exception) {
                 Log.w("NGFusion", "Could not register fusion window", error)
             }
@@ -421,14 +487,17 @@ open class FusionActivity : WaylandActivity() {
         stage.addOnLayoutChangeListener { _, l, t, r, b, ol, ot, oldRight, ob ->
             if (r - l != oldRight - ol || b - t != ob - ot) layoutWindow()
         }
-        if (!x11) view.setOnTouchListener { target, event -> sendPointer(target, event, 0) }
+        view.bindPointer(0) { !x11 || x11Scene }
         workspace = LinearLayout(this).apply {
             orientation = LinearLayout.HORIZONTAL
             addView(stage, LinearLayout.LayoutParams(0, -1, 1f))
         }
-        operations = FusionChrome.button(this, "窗口操作", 3, ::showOperations)
+        val input = FusionInput(this)
+        this.input = input
         setContentView(FrameLayout(this).apply {
             setOnApplyWindowInsetsListener { frame, insets ->
+                // 系统输入法通常会先消费返回键，键盘显示期间不能沿用上一次返回。
+                if (insets.isVisible(WindowInsets.Type.ime())) pendingBack = null
                 val bars = when {
                     isInMultiWindowMode -> insets.getInsets(WindowInsets.Type.systemBars())
                     showStatusBar -> insets.getInsetsIgnoringVisibility(WindowInsets.Type.statusBars())
@@ -437,19 +506,15 @@ open class FusionActivity : WaylandActivity() {
                 frame.setPadding(bars.left, bars.top, bars.right, bars.bottom)
                 insets
             }
+            // 主窗关闭后 stage 会隐藏，仍在运行的另一侧需要同一个可见的输入代理。
+            addView(input.editor(), FrameLayout.LayoutParams(1, 1))
             addView(workspace)
-            addView(operations, FrameLayout.LayoutParams(dp(48), dp(40), Gravity.BOTTOM or Gravity.RIGHT).apply {
-                setMargins(0, 0, dp(8), dp(12))
-            })
         })
-        val input = FusionInput(this)
-        this.input = input
         val distro = intent.getStringExtra("qaClipboardDistro")
         if (acceptance && (distro == "debian" || distro == "fedora")) {
             clipboardQaDistro = distro
             displayOnlyQa = intent.getBooleanExtra("qaDisplayOnly", false)
         }
-        stage.addView(input.editor(), 0, FrameLayout.LayoutParams(1, 1))
         if (acceptance && intent.getLongExtra("requestedAtNanos", 0) > 0) {
             Compositor.setFirstFrameListener {
                 runOnUiThread { if (!stopped && !x11) recordFirstFrame("wayland-frame-submitted") }
@@ -467,16 +532,29 @@ open class FusionActivity : WaylandActivity() {
     }
 
     private val gestures = android.util.SparseArray<FusionTouch>()
-    private fun sendPointer(view: View, event: MotionEvent, id: Long, adjacent: Boolean = false): Boolean {
+    // Android 把鼠标悬停、滚轮和部分按键分给不同回调。桌面及左右两侧的
+    // Wayland/X11 窗口均在实际输出视图接收，沿用各自的坐标变换和焦点检查。
+    private fun View.bindPointer(id: Long, adjacent: Boolean = false, enabled: () -> Boolean = { true }) {
+        setOnTouchListener { target, event -> enabled() && sendPointer(target, event, id, adjacent) }
+        fun generic(target: View, event: MotionEvent) = enabled() &&
+            FusionMouse.matches(event.source, event.getToolType(0)) && sendPointer(target, event, id, adjacent)
+        setOnHoverListener(::generic)
+        setOnGenericMotionListener(::generic)
+    }
+
+    private fun sendPointer(view: View, event: MotionEvent, id: Long, adjacent: Boolean): Boolean {
         if ((!running && !adjacent) || view.width == 0 || view.height == 0) return false
         if (event.actionMasked == MotionEvent.ACTION_DOWN) {
-            if (adjacent) adjacentHost = id
-            else if (id != 0L && x11Window != id) {
-                x11Window = id
-                layoutWindow()
-            }
+            val pane = if (adjacent) adjacentPane else primaryPane
+            val previous = pane.active
+            if (id != 0L && !pane.select(id)) return true
+            tapSerial++
+            editableHit = false
+            editableUntil = 0
+            if (!adjacent && previous != pane.active) layoutWindow()
             focusInput(adjacent)
         }
+        if (id != 0L && id != (if (adjacent) adjacentHost else x11Window)) return true
         fun pointer(px: Float, py: Float, kind: Int) {
             if (view.width == 0 || view.height == 0) return
             val x = (px * 1920 / view.width).toInt().coerceIn(0, 1919)
@@ -486,14 +564,15 @@ open class FusionActivity : WaylandActivity() {
             else if (id != 0L) Compositor.nativeHostInput(id, 0, kind, x, y)
             else Compositor.nativeSendPointer(kind, x, y)
         }
-        if (event.getToolType(0) == MotionEvent.TOOL_TYPE_FINGER) {
+        val mouse = FusionMouse.matches(event.source, event.getToolType(0))
+        if (mouse || event.getToolType(0) == MotionEvent.TOOL_TYPE_FINGER) {
             val key = System.identityHashCode(view)
             val handler = gestures[key] ?: FusionTouch(view, ::pointer, { type, first, second ->
                 if (adjacent) sendAdjacent(FusionAdjacentService.SCENE, type, first,
                     adjacentTarget(id).apply { putInt("second", second) })
                 else if (type == 0) Compositor.nativeSetCursorComposite(first != 0)
                 else Compositor.nativeSendSceneInput(type, first, second)
-            }, { input?.showKeyboard() }).also {
+            }, { x, y -> checkEditableTap(adjacent, x, y) }).also {
                 gestures.put(key, it)
                 view.addOnAttachStateChangeListener(object : View.OnAttachStateChangeListener {
                     override fun onViewAttachedToWindow(v: View) = Unit
@@ -503,7 +582,7 @@ open class FusionActivity : WaylandActivity() {
                     }
                 })
             }
-            return handler.finger(event)
+            return if (mouse) handler.mouse(event) else handler.finger(event)
         }
         when (event.actionMasked) {
             MotionEvent.ACTION_DOWN -> pointer(event.x,event.y,0)
@@ -546,6 +625,15 @@ open class FusionActivity : WaylandActivity() {
         refreshButtons()
         layoutWindow()
         updateAdjacentControls()
+        if (FusionDisplay.showPerformance(this) || acceptance && intent.getBooleanExtra("qaHud", false)) {
+            if (performance == null) {
+                performance = PerformanceOverlay(workspace.parent as FrameLayout) { running && (!x11 || x11Scene) && !primaryEnded }
+            }
+            performance?.start()
+        } else {
+            performance?.remove()
+            performance = null
+        }
         if (x11) return
         foreground = true
         stage.removeCallbacks(checkResizeMemory)
@@ -553,7 +641,10 @@ open class FusionActivity : WaylandActivity() {
     }
 
     override fun onPause() {
+        performance?.stop()
+        pendingBack = null
         foreground = false
+        input?.cancelKeyboardRequest()
         if (::stage.isInitialized) stage.removeCallbacks(checkResizeMemory)
         allowResizeCache(false, -1)
         super.onPause()
@@ -580,31 +671,46 @@ open class FusionActivity : WaylandActivity() {
 
     private fun openAdjacent() {
         val number = intent.getIntExtra("space", -1)
+        if (adjacentPanel != null || primaryEnded) return
+        if (loadingApps) return toast("正在读取可分屏的应用…")
+        loadingApps = true
+        val loading = Runnable { toast("正在读取可分屏的应用…") }
+        stage.postDelayed(loading, 350)
         Thread({
             try {
-                val apps = Fusion(LinuxSpace(this, number)).apps()
+                val space = LinuxSpace(this, number)
+                val apps = Fusion(space).apps()
                 runOnUiThread {
-                    if (isFinishing || isDestroyed) return@runOnUiThread
+                    if (isFinishing || isDestroyed || !audioVisible || primaryEnded || adjacentPanel != null) return@runOnUiThread
+                    if (apps.isEmpty()) return@runOnUiThread toast("当前空间没有可分屏的应用")
                     WindowMenu.options(this, "分屏打开", apps.map { it.title() }.toTypedArray(), -1) { index ->
+                        if (primaryEnded || adjacentPanel != null) return@options
                         val app = apps[index]
-                        if (x11 != app.x11()) showAdjacent(app, number)
+                        val graphics = devicePrefs(space).getString("graphics.${app.id()}", "default")
+                        if (x11 != app.x11()) showAdjacent(app, number, graphics)
                         else {
                             val target = if (this is SecondWindow) FusionActivity::class.java else SecondWindow::class.java
                             startActivity(Intent(this, target)
                                 .addFlags(Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_ACTIVITY_LAUNCH_ADJACENT)
                                 .putExtra("desktopId", app.id())
+                                .putExtra("graphicsOverride", graphics)
                                 .putExtra("space", number).putExtra("title", app.title())
                                 .putExtra("x11", app.x11()).putExtra("args", app.args().toTypedArray()))
                         }
                     }
                 }
             } catch (error: IOException) {
-                runOnUiThread { toast(error.message) }
+                runOnUiThread { toast(error.message ?: "读取应用列表失败") }
+            } finally {
+                runOnUiThread {
+                    stage.removeCallbacks(loading)
+                    loadingApps = false
+                }
             }
         }, "fusion-adjacent-apps").start()
     }
 
-    private fun showAdjacent(app: Fusion.App, number: Int) {
+    private fun showAdjacent(app: Fusion.App, number: Int, graphics: String?) {
         closeAdjacent()
         adjacentDesktopId = app.id()
         refreshButtons()
@@ -621,7 +727,8 @@ open class FusionActivity : WaylandActivity() {
             outputs.addOnLayoutChangeListener { _, _, _, _, _, _, _, _, _ -> layoutAdjacentHosts() }
             val bootstrap = SurfaceView(this).apply {
                 alpha = 0f
-                holder.setFixedSize(1920, 1080)
+                visibility = View.INVISIBLE
+                bindPointer(0, adjacent = true) { alpha != 0f }
             }
             outputs.addView(bootstrap, FrameLayout.LayoutParams(16, 16))
             adjacentBootstrap = bootstrap
@@ -629,7 +736,7 @@ open class FusionActivity : WaylandActivity() {
         } else {
             outputs.addView(peer, FrameLayout.LayoutParams(-1, -1))
             watchAdjacentSurface(peer, FusionAdjacentService.OUTPUT)
-            peer.setOnTouchListener { target, event -> sendAdjacentPointer(target, event, 0) }
+            peer.bindPointer(0, adjacent = true)
             adjacentControls = FusionChrome.controls(this).also {
                 outputs.addView(it, FrameLayout.LayoutParams(-2, -2, Gravity.TOP or Gravity.RIGHT))
             }
@@ -662,6 +769,7 @@ open class FusionActivity : WaylandActivity() {
                 val start = Message.obtain(null, FusionAdjacentService.START).apply {
                     data = Bundle().apply {
                         putInt("space", number)
+                        putString("graphicsOverride", graphics)
                         putStringArray("args", app.args().toTypedArray())
                         putBoolean("x11", adjacentX11)
                         putInt("dpi", sessionDpi())
@@ -695,6 +803,8 @@ open class FusionActivity : WaylandActivity() {
             }
             FusionAdjacentService.MINIMIZE -> if (current && hasWindowFocus()) backgroundWindow()
             FusionAdjacentService.TEXT_FOCUS -> if (current) onTextFocus(true, message.arg1 != 0)
+            FusionAdjacentService.EDITABLE_HIT -> if (current)
+                editableResult(true, message.arg1, message.data.getString("text", "unknown"))
             FusionAdjacentService.CLIPBOARD -> if (current && adjacentFocused) input?.fromGuest(message.data.getString("text", ""))
             FusionAdjacentService.EXITED -> if (current) {
                 val error = message.data.getString("error")
@@ -708,9 +818,6 @@ open class FusionActivity : WaylandActivity() {
 
     private fun dividerColor(dark: Boolean) = (if (dark) 0xff464649 else 0xffd2d2d4).toInt()
 
-    private fun sendAdjacentPointer(view: View, event: MotionEvent, id: Long) =
-        sendPointer(view, event, id, adjacent = true)
-
     private fun adjacentTarget(id: Long) = Bundle().apply { putLong("id", id) }
 
     private fun refreshButtons() {
@@ -722,8 +829,9 @@ open class FusionActivity : WaylandActivity() {
     }
 
     private fun updateHostButtons(id: Long, host: AdjacentWindow) {
-        val auxiliary = host.flags and 2 != 0
-        val visible = auxiliary || adjacentButtons.visible(host.flags and 1 != 0, globalButtons)
+        val auxiliary = host.window.dialog
+        val visible = adjacentPane.acceptsInput(id) &&
+            adjacentButtons.visible(host.window.serverFrame, globalButtons)
         FusionChrome.update(this, host.controls, visible, auxiliary, ::backgroundWindow, null) {
             if (auxiliary) sendAdjacent(FusionAdjacentService.CLOSE_WINDOW, 0, 0, adjacentTarget(id))
             else closeWithConfirmation(true, id)
@@ -740,10 +848,19 @@ open class FusionActivity : WaylandActivity() {
         val ids = snapshot.getLongArray("ids") ?: return
         val outputs = adjacentOutputs ?: return
         val decorations = snapshot.getIntArray("decorations")
+        val sizes = snapshot.getLongArray("sizes") ?: return
         for ((index, id) in ids.withIndex()) {
-            val host = adjacentHosts.getOrPut(id) { createAdjacentHost(outputs, id) }
-            host.flags = decorations?.getOrNull(index) ?: 0
-            updateHostButtons(id, host)
+            val flags = decorations?.getOrNull(index) ?: 0
+            val host = adjacentHosts[id]
+            if (host == null || host.window.needsNewOutput(flags)) {
+                if (host != null) outputs.removeView(host.tile)
+                adjacentHosts[id] = createAdjacentHost(outputs, windowSize(id, sizes[index], flags))
+                continue
+            }
+            if (host.window.flags != flags) {
+                host.window.flags = flags
+                host.view.setZOrderMediaOverlay(host.window.dialog)
+            }
         }
         val entries = adjacentHosts.iterator()
         while (entries.hasNext()) {
@@ -753,17 +870,25 @@ open class FusionActivity : WaylandActivity() {
                 entries.remove()
             }
         }
-        if (adjacentHost !in adjacentHosts) adjacentHost = ids.lastOrNull() ?: 0L
+        adjacentPane.sync(adjacentHosts.values.map { it.window })
+        adjacentHosts.forEach { (id, host) -> updateHostButtons(id, host) }
+        adjacentBootstrap?.alpha = if (ids.isEmpty() && snapshot.getBoolean("scene")) 1f else 0f
         layoutAdjacentHosts()
     }
 
-    private fun createAdjacentHost(outputs: FrameLayout, id: Long): AdjacentWindow {
+    private fun createAdjacentHost(outputs: FrameLayout, window: X11Pane.Window): AdjacentWindow {
+        val id = window.id
         val tile = FrameLayout(this)
-        val view = displaySettings.newSurface(this)
+        val view = displaySettings.newSurface(this, window.margin)
+        view.setZOrderMediaOverlay(window.dialog)
         tile.addView(view, FrameLayout.LayoutParams(-1, -1))
         val controls = FusionChrome.controls(this)
-        tile.addView(controls, FrameLayout.LayoutParams(-2, -2, Gravity.TOP or Gravity.RIGHT))
-        view.setOnTouchListener { target, event -> sendAdjacentPointer(target, event, id) }
+        val inset = displaySettings.viewPixels(window.margin)
+        tile.addView(controls, FrameLayout.LayoutParams(-2, -2, Gravity.TOP or Gravity.RIGHT).apply {
+            rightMargin = inset
+            topMargin = inset
+        })
+        view.bindPointer(id, adjacent = true)
         view.holder.addCallback(object : SurfaceHolder.Callback {
             private fun current() = adjacentHosts[id]?.tile === tile
             override fun surfaceCreated(holder: SurfaceHolder) = Unit
@@ -775,27 +900,24 @@ open class FusionActivity : WaylandActivity() {
             }
         })
         outputs.addView(tile)
-        adjacentHost = id
-        return AdjacentWindow(tile, controls)
+        return AdjacentWindow(tile, controls, view, window)
+    }
+
+    private fun X11Pane.Bounds.params() = FrameLayout.LayoutParams(width, height).also {
+        it.leftMargin = left
+        it.topMargin = top
     }
 
     private fun layoutAdjacentHosts() {
         val outputs = adjacentOutputs ?: return
         val width = outputs.width
         val height = outputs.height
-        if (adjacentHosts.isEmpty() || width <= 0 || height <= 0) return
-        val columns = if (width >= dp(760) && adjacentHosts.size > 1) 2 else 1
-        val rows = (adjacentHosts.size + columns - 1) / columns
-        val cellWidth = width / columns
-        val cellHeight = height / rows
-        adjacentHosts.values.forEachIndexed { index, host ->
-            val dialog = host.flags and 2 != 0
-            val tileWidth = if (dialog) minOf(cellWidth, dp(360)) else cellWidth
-            val tileHeight = if (dialog) minOf(cellHeight, dp(256)) else cellHeight
-            host.tile.layoutParams = FrameLayout.LayoutParams(tileWidth, tileHeight).apply {
-                leftMargin = index % columns * cellWidth + (cellWidth - tileWidth) / 2
-                topMargin = index / columns * cellHeight + (cellHeight - tileHeight) / 2
-            }
+        if (width <= 0 || height <= 0) return
+        adjacentBootstrap?.let { layoutScene(it, width, height, it.alpha != 0f) }
+        val frames = adjacentPane.layout(width, height, width >= dp(760))
+        for ((id, bounds) in frames) {
+            val host = adjacentHosts[id] ?: continue
+            host.tile.layoutParams = bounds.output(displaySettings.viewPixels(host.window.margin)).params()
         }
     }
 
@@ -849,7 +971,7 @@ open class FusionActivity : WaylandActivity() {
         adjacentSurface = null
         adjacentBootstrap = null
         adjacentOutputs = null
-        adjacentHost = 0
+        adjacentPane.sync(emptyList())
         adjacentHosts.clear()
         adjacentConnection?.let(::unbindService)
         adjacentConnection = null
@@ -865,7 +987,7 @@ open class FusionActivity : WaylandActivity() {
     private val monitorWindows = object : Runnable {
         override fun run() {
             if (!running || stopped || primaryEnded || isFinishing || isDestroyed) return
-            val mapped = if (x11) x11Windows.isNotEmpty() else Compositor.nativeHasMappedToplevels()
+            val mapped = if (x11) x11Scene || x11Windows.isNotEmpty() else Compositor.nativeHasMappedToplevels()
             val now = SystemClock.uptimeMillis()
             if (lifetime.ended(mapped, now, closing)) {
                 val desktopId = intent.getStringExtra("desktopId")
@@ -915,8 +1037,7 @@ open class FusionActivity : WaylandActivity() {
     }
 
     private fun layoutWindow() {
-        if (!::operations.isInitialized) return
-        operations.visibility = if (this is KdeDesktopActivity) View.GONE else View.VISIBLE
+        if (!::bar.isInitialized) return
         val w = stage.width
         val h = stage.height
         if (w == 0 || h == 0) return
@@ -924,46 +1045,53 @@ open class FusionActivity : WaylandActivity() {
             layoutX11Windows(w, h)
             return
         }
-        val bounds = FrameLayout.LayoutParams(w, h)
+        // glmark2 的 Wayland 最大化会覆盖 --size。验收窗口按目标宽高比居中。
+        val bounds = if (acceptance && intent.getBooleanExtra("qaBenchmarkOutput", false)) {
+            val small = intent.getBooleanExtra("qaBenchmark800", false)
+            val dx = if (small) 4 else 16
+            val dy = if (small) 3 else 9
+            val unit = minOf(w / dx, h / dy).coerceAtLeast(1)
+            FrameLayout.LayoutParams(unit * dx, unit * dy, Gravity.CENTER)
+        } else FrameLayout.LayoutParams(w, h)
         surface.layoutParams = bounds
         surface.visibility = View.VISIBLE
         positionPrimaryControls(bounds, this !is KdeDesktopActivity && appButtons.visible(serverFrame, globalButtons), false)
     }
 
+    // Startup dialogs without an independent host window use this output.
+    // 1920×1080 is only the pointer coordinate range. Stretching a buffer
+    // of that size to the panel would apply a second scale after Xft.dpi.
+    private fun layoutScene(view: SurfaceView, width: Int, height: Int, visible: Boolean) {
+        displaySettings.sizeOutput(view, width, height)
+        val w = if (visible) width else 16
+        val h = if (visible) height else 16
+        view.alpha = if (visible) 1f else 0f
+        if (view.layoutParams.width != w || view.layoutParams.height != h)
+            view.layoutParams = FrameLayout.LayoutParams(w, h, Gravity.CENTER)
+        view.visibility = View.VISIBLE
+    }
+
     private fun layoutX11Windows(width: Int, height: Int) {
-        if (surface.visibility != View.VISIBLE) {
-            surface.holder.setFixedSize(1920, 1080)
-            surface.layoutParams = FrameLayout.LayoutParams(16, 16)
-            surface.alpha = 0f
-            surface.visibility = View.VISIBLE
-        }
+        layoutScene(surface, width, height, x11Scene && x11Windows.isEmpty())
         if (x11Windows.isEmpty()) {
             bar.visibility = View.GONE
             return
         }
-        val columns = if (width >= height && x11Windows.size > 1) 2 else 1
-        val rows = (x11Windows.size + columns - 1) / columns
-        val tileWidth = width / columns
-        val tileHeight = height / rows
-        x11Windows.values.forEachIndexed { index, peer ->
-            val active = peer.id == x11Window
-            val auxiliary = peer.decorations and 2 != 0
-            val w = if (auxiliary) minOf(tileWidth, peer.width) else tileWidth
-            val h = if (auxiliary) minOf(tileHeight, peer.height) else tileHeight
-            val bounds = FrameLayout.LayoutParams(w, h).apply {
-                leftMargin = index % columns * tileWidth + (tileWidth - w) / 2
-                topMargin = index / columns * tileHeight + (tileHeight - h) / 2
-            }
-            peer.view.layoutParams = bounds
+        val frames = primaryPane.layout(width, height, width >= height)
+        for ((id, frame) in frames) {
+            val peer = x11Windows[id] ?: continue
+            peer.view.layoutParams = frame.output(displaySettings.viewPixels(peer.window.margin)).params()
             peer.view.visibility = View.VISIBLE
-            if (active) {
-                positionPrimaryControls(bounds, auxiliary || appButtons.visible(peer.decorations and 1 != 0, globalButtons), auxiliary)
+            if (id == x11Window) {
+                val auxiliary = peer.window.dialog
+                positionPrimaryControls(frame.params(), appButtons.visible(peer.window.serverFrame, globalButtons), auxiliary)
             }
         }
     }
 
     override fun connected(dir: File) {
         compositorSession = dir
+        if (x11) Compositor.nativeDialogBackground(FusionAppearance.chromeColor(FusionAppearance.isDark(this)))
         val command = intent.getStringArrayExtra("args")?.toList() ?: return
         if (x11) {
             stage.removeCallbacks(syncX11Windows)
@@ -989,14 +1117,18 @@ open class FusionActivity : WaylandActivity() {
             guestSlot.withLock {
                 try {
                     if (stopped) return@withLock
-                    val distro = clipboardQaDistro
-                    val space = if (distro == null || x11) LinuxSpace(this, intent.getIntExtra("space", -1))
-                        else LinuxSpace.distribution(this, distro)
+                    val distro = desktopDistro ?: clipboardQaDistro
+                    val number = intent.getIntExtra("space", -1)
+                    val space = when {
+                        desktopDistro != null -> LinuxSpace.distribution(this, checkNotNull(distro), number)
+                        distro == null || distro == "ubuntu" || x11 -> LinuxSpace(this, number)
+                        else -> LinuxSpace.distribution(this, distro)
+                    }
                     val runtime = if (acceptance && intent.getBooleanExtra("qaUseSpaceDriver", false))
                         Fusion(space, dev.asl.ng.runtime.ComponentVersions.DriverPolicy.SPACE_SELECTION)
-                    else Fusion(space, SpaceInitialization.driverPolicy, selectedGraphics(space) == "manet")
-                    val token = if (this is KdeDesktopActivity) KdeBrowser.prepare(space, dir) else null
-                    runtime.start(command, dir, acceptance, x11, inputSocket, sessionDpi(),
+                    else Fusion(space, SpaceInitialization.driverPolicy, selectedGraphics(space))
+                    val token = if (this is KdeDesktopActivity && intent.getBooleanExtra("plasma", true)) KdeBrowser.prepare(space, dir) else null
+                    runtime.start(command, dir, acceptance, x11 || desktopX11, inputSocket, sessionDpi(),
                         intent.getLongExtra("accountUid", -1)) {
                         sessionEnvironment(space, dir, it)
                     }.use { child ->
@@ -1048,8 +1180,31 @@ open class FusionActivity : WaylandActivity() {
     }
 
     protected open fun handleSessionBack() {
-        if (adjacentFocused || lifetime.seen) editKey(EvdevKeys.fromKeyCode(KeyEvent.KEYCODE_BACK))
-        else closeWithConfirmation(false, x11Window)
+        if (stopped || isFinishing || isDestroyed) return
+        input?.cancelKeyboardRequest()
+        if (stage.rootWindowInsets?.isVisible(WindowInsets.Type.ime()) == true) {
+            pendingBack = null
+            window.insetsController?.hide(WindowInsets.Type.ime())
+            return
+        }
+        val target = BackTarget(adjacentFocused, if (adjacentFocused) adjacentHost else x11Window)
+        val now = SystemClock.elapsedRealtime()
+        // 第一次仍传给客体（例如浏览器后退）。弹窗或焦点变化后不能误关另一窗口。
+        if (pendingBack != target || now >= backDeadline) {
+            pendingBack = target
+            backDeadline = now + 1500L
+            editKey(EvdevKeys.fromKeyCode(KeyEvent.KEYCODE_BACK))
+            return
+        }
+        pendingBack = null
+        // 只请求关闭当前顶层，由应用决定是否先保存。启动中或暂时没有窗口时
+        // 也不能把双返回当成停止整个进程树的指令。
+        when {
+            target.adjacent -> sendAdjacent(FusionAdjacentService.CLOSE_WINDOW, 0, 0, adjacentTarget(target.id))
+            !running || primaryEnded -> return
+            target.id != 0L -> Compositor.nativeCloseToplevel(target.id)
+            Compositor.nativeHasMappedToplevels() -> Compositor.nativeCloseFocusedToplevel()
+        }
     }
 
     override fun onConfigurationChanged(newConfig: Configuration) {
@@ -1058,9 +1213,9 @@ open class FusionActivity : WaylandActivity() {
         updateSystemBars()
         val dark = FusionAppearance.isDark(this)
         stage.setBackgroundColor(FusionAppearance.chromeColor(dark))
+        if (x11 && compositorSession != null) Compositor.nativeDialogBackground(FusionAppearance.chromeColor(dark))
         adjacentPanel?.setBackgroundColor(FusionAppearance.chromeColor(dark))
         adjacentDivider?.setBackgroundColor(dividerColor(dark))
-        operations.setImageDrawable(FusionChrome.icon(this, 3))
         updateAdjacentControls()
         adjacentHosts.values.forEach { FusionChrome.refresh(this, it.controls) }
         layoutWindow()
@@ -1074,6 +1229,8 @@ open class FusionActivity : WaylandActivity() {
         private set
 
     override fun dispatchTouchEvent(event: MotionEvent): Boolean {
+        // 系统边缘返回手势可能先下发 DOWN 再 CANCEL，只在真正完成点按后取消连按。
+        if (event.actionMasked == MotionEvent.ACTION_UP) pendingBack = null
         if (event.actionMasked == MotionEvent.ACTION_DOWN)
             menuPoint = androidx.compose.ui.unit.IntOffset(event.x.toInt(), event.y.toInt())
         return super.dispatchTouchEvent(event)
@@ -1085,6 +1242,7 @@ open class FusionActivity : WaylandActivity() {
                 else -> false
             }) return super.dispatchKeyEvent(key)
         if (key.keyCode == KeyEvent.KEYCODE_BACK) return super.dispatchKeyEvent(key)
+        if (key.action == KeyEvent.ACTION_DOWN) pendingBack = null
         if (key.keyCode == KeyEvent.KEYCODE_MENU && key.action == KeyEvent.ACTION_UP) {
             showOperations()
             return true
@@ -1106,21 +1264,73 @@ open class FusionActivity : WaylandActivity() {
         input?.focusChanged()
     }
 
+    private fun checkEditableTap(adjacent: Boolean, x: Float, y: Float) {
+        val usesX11 = if (adjacent) adjacentX11 else x11
+        if (!usesX11) {
+            showKeyboardAutomatically(adjacent)
+            return
+        }
+        val serial = tapSerial
+        editableUntil = SystemClock.uptimeMillis() + 750
+        // 等客户处理指针移动后再查命中。弹窗关闭、分屏切焦点和下一次
+        // 手势都会使老结果失效，不能拿激活窗口的 XIM 焦点代替文本焦点。
+        stage.postDelayed({
+            if (stopped || serial != tapSerial || adjacentFocused != adjacent ||
+                !hasWindowFocus() || SystemClock.uptimeMillis() > editableUntil) return@postDelayed
+            if (adjacent) sendAdjacent(FusionAdjacentService.EDITABLE_HIT, serial, 0,
+                Bundle().apply { putFloat("x", x); putFloat("y", y) })
+            else x11Input?.hit(serial, x, y) { editableResult(false, serial, it) }
+        }, 85)
+    }
+
+    private fun editableResult(adjacent: Boolean, serial: Int, result: String) {
+        if (serial != tapSerial || adjacent != adjacentFocused || stopped || !hasWindowFocus() ||
+            SystemClock.uptimeMillis() > editableUntil) return
+        if (acceptance) Log.d("NGInput", "X11 tap $serial hit=$result focus=${textTargetReady()}")
+        editableHit = result == "yes"
+        if (editableHit) showKeyboardAutomatically(adjacent)
+        else input?.hideAutomaticKeyboard()
+    }
+
+    private fun showKeyboardAutomatically(adjacent: Boolean) {
+        if (adjacent != adjacentFocused) return
+        if ((if (adjacent) adjacentX11 else x11) &&
+            (!editableHit || SystemClock.uptimeMillis() > editableUntil)) return
+        // XIM 在只有启动弹窗时也会取得窗口焦点。此时没有可独立定位的
+        // 编辑器，不能把窗口激活、点按只读正文或勾选框当作输入请求。
+        // 主副窗独立判断。保留输入连接，菜单唤起和实体键盘仍可用。
+        val sceneOnly = if (adjacent) adjacentX11 && adjacentHosts.isEmpty()
+                        else x11 && x11Windows.isEmpty()
+        if (!sceneOnly && textTargetReady()) {
+            editableHit = false
+            input?.showKeyboard(automatic = true)
+        }
+    }
+
     private fun onTextFocus(adjacent: Boolean, active: Boolean) {
         if (stopped) return
         val changed = active != if (adjacent) adjacentTextFocus else primaryTextFocus
         if (adjacent) adjacentTextFocus = active else primaryTextFocus = active
         if (changed && adjacent == adjacentFocused) {
             input?.focusChanged()
-            if (active) input?.showKeyboard()
+            if (active) showKeyboardAutomatically(adjacent)
         }
     }
 
     override fun onWindowFocusChanged(focused: Boolean) {
         super.onWindowFocusChanged(focused)
-        if (!focused) return
+        if (!focused) {
+            // 切出应用后 Android 可能不再投递本轮抬起事件，不能把拖动留给客体。
+            for (index in 0 until gestures.size()) gestures.valueAt(index).cancel()
+            pendingBack = null
+            tapSerial++
+            editableHit = false
+            editableUntil = 0
+            return
+        }
         if (!displayOnlyQa && running) clipboardQaDistro?.let { input?.startClipboardRegression(it, x11) }
-        input?.syncClipboard()
+        input?.resumeKeyboardRequest()
+        input?.refreshClipboard()
     }
 
     fun textTargetReady(): Boolean =
@@ -1187,6 +1397,8 @@ open class FusionActivity : WaylandActivity() {
     }
 
     override fun onDestroy() {
+        performance?.remove()
+        performance = null
         stopped = true
         closeAdjacent()
         input?.close()

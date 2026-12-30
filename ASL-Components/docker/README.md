@@ -1,5 +1,19 @@
 # ASL 的本机 Docker 组件
 
+## 空间中的快捷安装
+
+在 Ubuntu 26.04、Debian 13 或 Fedora 43 完成初始化后，打开该空间的 Docker 页，点击「安装 Docker」。下载、校验、解包和检测进度按空间保存，切换页面或空间不改变目标。检测通过后可手动启动引擎。安装不会自动启动服务，也不修改已有镜像、卷或发行版的软件包数据库。仅用于可信的本机工作负载。
+
+`ASL2/stage.py` 会调用本组件的 `stage.py`，从 NG 源码交叉编译 `ng-oci`、`ng-network` 和 `ng-compose`。也可单独执行 `python ASL-Components/docker/stage.py --go <Go 可执行文件路径>`。使用支持 Linux ARM64 的 Go SDK，构建过程不下载 Docker。本次生成的 `assets/docker/ng-tools.zip` 约 5.8 MB，随 APK 分发，生成文件不提交。
+
+首次安装从 Docker 官方源或镜像站下载 [ARM64 锁文件](arm64.lock.json) 中的 CLI、引擎、containerd、Compose 和 Buildx 五个包，共 79,130,132 字节。按长度和 SHA-256 验证缓存及每次下载，失败后点击「重试安装」可复用校验通过的包。沿用 `prepare.py` 的可执行文件白名单及 `ui-install` 的目录布局，通过管道发送约 353 MB 文件到客体，预留至少 480 MB 可用存储。与现有文件冲突时保留原件，不接管现有引擎。
+
+NG 通过 ELF 的 `PT_NOTE` 识别 Go 程序。旧打包参数 `-buildid=` 会抹去该标识，导致普通用户调用 CLI 适配器时存在兼容风险。现在构建会检查三个入口均含 ARM64 Go 标识，防止外层解包及摘要核对成功、内层 CLI 执行却未经过预期的兼容路径。安装时仅对新建目录及本次发布的文件显式设置 0755，保留已有文件访问策略。
+
+离线回归可将 `android/dev/asl/components/docker/DockerBundle.kt` 与 `qa/DockerBundleCheck.kt` 一起编译，在 JVM 上使用项目已有的 Commons Compress、XZ 和所需传递依赖。向 `dev.asl.components.docker.DockerBundleCheckKt` 传入适配器 ZIP、`prepare.py` 的 deb 缓存目录及尚不存在的临时 tar 路径。随后执行 `python ASL-Components/docker/qa/install-check.py <临时 tar 路径>`。Windows 可加 `--bash <Git Bash 路径>`。脚本在临时目录检查新装、重复安装、补齐缺失文件和冲突保护，不运行 ARM64 文件。
+
+独立验收包可用 `adb shell am start -W -n dev.asl.ng.acceptance/dev.asl.ng.DockerInstallTrialActivity --es distro ubuntu` 在随机编号的新空间验证快捷安装。Debian 和 Fedora 分别传入 `debian`、`fedora`。通过 `adb logcat -v brief -s NGDockerInstall:I ASLDocker:W` 查看进度。失败时 `CHECK` 输出该临时空间中的权限和插件探测结果。验收流程在普通用户查询版本后主动启动引擎，读取本地 API 的版本和存储驱动，再停止并复查。只有安装结束、引擎已停止、空间标记匹配才清理本轮空间。用户点击页面的「安装 Docker」只完成安装，启动服务另有按钮。
+
 ## 双后端 BuildKit 对照
 
 独立验收包使用匹配版本的 NG 与 ng-oci。在 image 验收入口的临时探针中执行 Bash 脚本 `verify-storage-build.sh`，由外层输出 QA-RESULT 返回码。仅在独立验收空间运行。启动 Activity 后立即执行 `./verify-storage-build.ps1 -Serial 设备序列号 -Distro ubuntu -Logs 日志目录`，另两个空间用 debian 和 fedora。采样器每次完成 du 后通知脚本继续，每个检查点最长等约 45 秒。执行 `python verify.py 日志目录 build-storage` 核对两端 RUN 缓存状态和镜像输出。脚本退出时清理临时 native 引擎，VFS 用例结束后在独立空间执行 `docker builder prune -af`。Android 侧 overlay-probe.go 单文件交叉编译为 linux/arm64，仅在独立包 cache 目录运行。

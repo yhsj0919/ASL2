@@ -157,10 +157,28 @@ static int ng_caps(void *header, void *data, int set) {
         struct __user_cap_data_struct empty[2] = {0};
         if (call_orig_syscall(SYS_capset, (unsigned long)&self, (unsigned long)empty, 0, 0, 0, 0))
             return -1;
-        return ng_fs_op(NG_FS_DROP_CAPS, d[0].permitted, d[0].effective);
+        int rc = ng_fs_op(NG_FS_DROP_CAPS, d[0].permitted, d[0].effective);
+        if (!rc) ng_empty_caps_owner = d[0].permitted ? 0 : ng_native_pid();
+        return rc;
+    }
+    /* A guest process can restrict its own syscall set after dropping all
+     * capabilities. Honor the kernel check (including any denial) before
+     * consulting the guest domain. Never issue an unrelated private prctl
+     * just to re-read a known empty set. No snapshot grants authority. */
+    struct __user_cap_header_struct self = {.version = h->version};
+    struct __user_cap_data_struct native[2] = {0};
+    if (call_orig_syscall(SYS_capget, (unsigned long)&self, (unsigned long)native, 0, 0, 0, 0))
+        return -1;
+    pid_t owner = ng_native_pid();
+    if (owner > 0 && (owner == ng_empty_caps_owner ||
+        (owner == ng_current_owner && !ng_current.user_scope) ||
+        (owner == __atomic_load_n(&ng_process_owner, __ATOMIC_ACQUIRE) && !ng_process_view.user_scope))) {
+        memset(d, 0, sizeof(*d) * 2);
+        return 0;
     }
     long value = ng_fs_op(NG_FS_GET_CAPS, 0, 0);
     if (value < 0) return -1;
+    if (!value && owner > 0) ng_empty_caps_owner = owner;
     memset(d, 0, sizeof(*d) * 2);
     d[0].permitted = (uint64_t)value >> 32;
     d[0].effective = (unsigned)value;

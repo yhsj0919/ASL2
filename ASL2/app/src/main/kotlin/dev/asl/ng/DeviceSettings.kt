@@ -19,6 +19,10 @@ import top.yukonga.miuix.kmp.basic.Card
 import top.yukonga.miuix.kmp.extra.SuperSwitch
 import java.io.File
 
+// 调试构建也可能使用正式包名。只有独立验收包提供设备测试终端。
+internal val Context.isAcceptancePackage get() = packageName == "dev.asl.ng.acceptance"
+internal val LinuxSpace.supportsFusionApps get() = id().distribution() == "ubuntu"
+
 internal fun Context.devicePrefs(space: LinuxSpace) =
     getSharedPreferences("devices-${space.id().distribution()}-${space.id().number()}", Context.MODE_PRIVATE)
 
@@ -87,7 +91,11 @@ internal fun DeviceSettings(space: LinuxSpace) = key(space.id()) {
                 })
         }
     }
-    CameraSetting(space)
+    // 摄像头由可见的图形会话按需采集。只有终端的空间没有消费端，验收包保留跨发行版测试入口。
+    if (context.isAcceptancePackage || ((space.supportsFusionApps || KdeInstallation.supports(space.id().distribution())) &&
+            context.packageManager.hasSystemFeature(PackageManager.FEATURE_CAMERA_ANY))) {
+        CameraSetting(space)
+    }
     var showSensors by remember { mutableStateOf(false) }
     val sensors = remember(showSensors) {
         if (showSensors) context.getSystemService(android.hardware.SensorManager::class.java)
@@ -97,8 +105,10 @@ internal fun DeviceSettings(space: LinuxSpace) = key(space.id()) {
         Column {
             AssociationRow("Android 传感器", if (showSensors) "${sensors.size} 项" else "›",
                 subtitle = "查看设备可枚举的传感器。") { showSensors = !showSensors }
-            Toggle("传感器采样", "允许当前空间的加速度计终端读取加速度，离开即停止。", prefs.getBoolean("sensor", false)) {
-                prefs.edit().putBoolean("sensor", it).apply()
+            if (context.isAcceptancePackage) {
+                Toggle("传感器采样", "允许当前空间的加速度计终端读取加速度，离开即停止。", prefs.getBoolean("sensor", false)) {
+                    prefs.edit().putBoolean("sensor", it).apply()
+                }
             }
             sensors.forEach { sensor -> AssociationRow(sensor.name, subtitle = sensor.stringType, enabled = false) {} }
         }
@@ -109,7 +119,7 @@ internal fun DeviceSettings(space: LinuxSpace) = key(space.id()) {
 internal fun HostSetting(space: LinuxSpace) = key(space.id()) {
     HostDevelopmentSetting(space)
     val host = LocalContext.current
-    Card(Modifier.fillMaxWidth()) {
+    if (host.isAcceptancePackage) Card(Modifier.fillMaxWidth()) {
         Toggle("软件 TPM 2.0", "用于开发和测试。首次开启会按需安装组件，重开 Linux 终端或图形会话后生效。",
             host.devicePrefs(space).getBoolean("tpm", false)) {
             SoftwareTpm.configure(host, space, it)
@@ -140,7 +150,7 @@ internal fun GraphicsSetting(space: LinuxSpace, onAppGraphics: () -> Unit) = key
             }
         }
     }
-    if (space.id().distribution() == "ubuntu") Card(Modifier.fillMaxWidth()) {
+    if (space.supportsFusionApps) Card(Modifier.fillMaxWidth()) {
         AssociationRow("按应用选择渲染方式", "›") { onAppGraphics() }
     }
 }
@@ -185,6 +195,9 @@ internal fun WindowButtonsSetting(space: LinuxSpace, modifier: Modifier) {
 @Composable
 private fun ApplicationOptions(space: LinuxSpace, modifier: Modifier,
                                option: @Composable (dev.asl.ng.runtime.Fusion.App) -> Unit) {
+    // 桌面和融合应用采用不同的窗口管理方式。按应用按钮只存 Ubuntu 的空间编号，
+    // 旧页面重组时不能借用同号 Debian 或 Fedora 空间继续写这些偏好。
+    if (!space.supportsFusionApps) return
     val apps by produceState<Result<List<dev.asl.ng.runtime.Fusion.App>>?>(null, space) {
         value = withContext(Dispatchers.IO) { runCatching { dev.asl.ng.runtime.Fusion(space).apps() } }
     }

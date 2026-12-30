@@ -59,11 +59,20 @@ internal val AddIcon = navigationIcon("Add") {
     moveTo(4f, 12f); lineTo(20f, 12f)
 }
 
-internal val MoreIcon = navigationIcon("More") {
-    for (x in listOf(5f, 12f, 19f)) {
-        moveTo(x - .65f, 12f); lineTo(x + .65f, 12f)
-    }
+internal val StopSpaceIcon = navigationIcon("Stop space") {
+    moveTo(5f, 5f); lineTo(19f, 5f); lineTo(19f, 19f); lineTo(5f, 19f); close()
 }
+
+internal val MoreIcon = ImageVector.Builder("More", 24.dp, 24.dp, 24f, 24f).apply {
+    path(fill = SolidColor(Color.Black)) {
+        for (x in listOf(5f, 12f, 19f)) {
+            moveTo(x - 2f, 12f)
+            arcToRelative(2f, 2f, 0f, false, true, 4f, 0f)
+            arcToRelative(2f, 2f, 0f, false, true, -4f, 0f)
+            close()
+        }
+    }
+}.build()
 
 internal val SwitchIcon = navigationIcon("Switch space") {
     moveTo(6f, 9f); lineTo(12f, 15f); lineTo(18f, 9f)

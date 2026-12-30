@@ -25,7 +25,7 @@ The archived terminal compatibility library handles tty and termios calls after 
 
 ### App terminal acceptance after loader fix
 
-The old ASL import path invokes ElfSeccompPatch before installing its guest. NG originally copied the loader and hook while omitting that import step. NG now validates both pinned ARM64 ELF files by SHA-256 and changes only the six known early-loader and libc sites for set_robust_list, rseq and clone3. The sites return ENOSYS, and Android's existing process restrictions stay installed. Installation applies the fix to the temporary root before publishing it. An existing test root receives the same idempotent fix before opening the terminal.
+早期 Ubuntu 26.04 通过校验固定版本并改写加载器和 libc 的指令启动。这是历史方案。当前十二个 glibc 镜像共用 NG 启动器和进程私有兼容页，保留包管理器安装的原版文件。旧空间仅还原能核对完整原版 SHA-256 的历史补丁。新增 glibc 镜像无需把新版 ELF 或固定偏移加入迁移表。运行期按宿主实际能力和客体 ABI 判断。参见[真机升级和回归记录](inode/三发行版回归.md)。
 
 On the Xuanjie tablet, the test APK dev.asl.ng.phase1 reopened its existing Ubuntu 26.04.1 instance. In the app terminal, echo wrote ASL-NG-phase1-ok into /root/phase1-check.txt. exit returned 0. After reopening, cat copied the existing file to /root/phase1-readback.txt, and the readback content matched. The second exit also returned 0. The prior shell benchmark is unchanged and does not measure this app terminal.
 

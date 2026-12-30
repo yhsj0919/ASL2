@@ -38,6 +38,7 @@ class FusionAdjacentService : Service(), Choreographer.VsyncCallback {
         const val SERVER_FRAME = 13
         const val MINIMIZE = 14
         const val SCENE = 15
+        const val EDITABLE_HIT = 16
         private val guestSlot = ReentrantLock()
     }
 
@@ -54,8 +55,10 @@ class FusionAdjacentService : Service(), Choreographer.VsyncCallback {
     private var worker: Thread? = null
     private var child: GuestExecution.Command? = null
     private var x11 = false
+    private var graphicsOverride: String? = null
     private var dpi = 0
     private var hostIds = LongArray(0)
+    private var sceneVisible = false
     private var hostDecorations = IntArray(0)
     private var lastHostPoll = 0L
     private var lastWindowPoll = 0L
@@ -84,6 +87,7 @@ class FusionAdjacentService : Service(), Choreographer.VsyncCallback {
                     client = message.replyTo
                     space = data.getInt("space")
                     args = data.getStringArray("args")
+                    graphicsOverride = data.getString("graphicsOverride")
                     x11 = data.getBoolean("x11")
                     dpi = data.getInt("dpi", 96)
                 }
@@ -97,7 +101,7 @@ class FusionAdjacentService : Service(), Choreographer.VsyncCallback {
                 }
                 CLOSE_WINDOW -> {
                     if (x11 && id != 0L) Compositor.nativeCloseToplevel(id)
-                    else if (!x11 && started) Compositor.nativeCloseFocusedToplevel()
+                    else if (started && (!x11 || sceneVisible)) Compositor.nativeCloseFocusedToplevel()
                 }
                 SCENE -> if (drawing) {
                     if (message.arg1 == 0) Compositor.nativeSetCursorComposite(message.arg2 != 0)
@@ -106,11 +110,18 @@ class FusionAdjacentService : Service(), Choreographer.VsyncCallback {
                 POINTER -> {
                     if (drawing && x11 && id != 0L)
                         Compositor.nativeHostInput(id, 0, message.arg1, data.getInt("x"), data.getInt("y"))
-                    else if (drawing && !x11) Compositor.nativeSendPointer(message.arg1, data.getInt("x"), data.getInt("y"))
+                    else if (drawing && (!x11 || sceneVisible)) Compositor.nativeSendPointer(message.arg1, data.getInt("x"), data.getInt("y"))
+                }
+                EDITABLE_HIT -> if (drawing && x11) {
+                    val token = generation
+                    val serial = message.arg1
+                    x11Input?.hit(serial, data.getFloat("x"), data.getFloat("y")) { result ->
+                        publishInput(token, EDITABLE_HIT, serial, result)
+                    }
                 }
                 KEY -> {
                     if (drawing && x11 && id != 0L) Compositor.nativeHostInput(id, 1, message.arg1, message.arg2, 0)
-                    else if (drawing && !x11) Compositor.nativeSendKey(message.arg1, message.arg2)
+                    else if (drawing && (!x11 || sceneVisible)) Compositor.nativeSendKey(message.arg1, message.arg2)
                 }
                 CLIPBOARD -> if (started) {
                     val text = data.getString("text", "")
@@ -152,6 +163,7 @@ class FusionAdjacentService : Service(), Choreographer.VsyncCallback {
                 val libraries = applicationInfo.nativeLibraryDir
                 System.load("$libraries/libwayland-server.so")
                 Compositor.load("$libraries/libdroiddeckwayland.so")
+                Compositor.nativeDialogBackground(FusionAppearance.chromeColor(FusionAppearance.isDark(this)))
                 Compositor.nativeResizeOutput(width, height)
                 Compositor.nativeSetSessionDpi(dpi)
                 Compositor.nativeSetOutputRefreshRate(data.getFloat("refresh"))
@@ -186,6 +198,7 @@ class FusionAdjacentService : Service(), Choreographer.VsyncCallback {
         val token = generation
         val selected = space
         val useX11 = x11
+        val override = graphicsOverride
         val density = dpi
         Compositor.setServerFrameListener { visible -> if (!useX11) publishInput(token, SERVER_FRAME, if (visible) 1 else 0) }
         Compositor.setMinimizeListener { publishInput(token, MINIMIZE, 0) }
@@ -212,7 +225,9 @@ class FusionAdjacentService : Service(), Choreographer.VsyncCallback {
                         val bridge = OpenTargetBridge(this, guest, directory)
                         val events = SpaceEvents(this, guest, false)
                         try {
-                            Fusion(guest, SpaceInitialization.driverPolicy).start(command, directory, false, useX11, inputSocket, density) {
+                            val graphics = override?.takeIf { it in setOf("g2", "manet", "software") }
+                                ?: graphicsMode(this, guest)
+                            Fusion(guest, SpaceInitialization.driverPolicy, graphics).start(command, directory, false, useX11, inputSocket, density) {
                                 FusionAppearance.environment(this, guest, directory).toMutableMap().apply {
                                     putAll(bridge.start())
                                     putAll(events.start())
@@ -264,21 +279,29 @@ class FusionAdjacentService : Service(), Choreographer.VsyncCallback {
             lastHostPoll = frame.frameTimeNanos
             val current = Compositor.nativeHostIds()
             val decorations = IntArray(current.size) {
-                (if (Compositor.nativeHostNeedsControls(current[it])) 1 else 0) or
-                    (if (Compositor.nativeHostIsDialog(current[it])) 2 else 0)
+                Compositor.nativeHostFlags(current[it]) and X11Pane.LAYOUT_FLAGS
             }
-            if (!hostIds.contentEquals(current) || !hostDecorations.contentEquals(decorations)) {
-                hostIds = current
-                hostDecorations = decorations
-                val message = Message.obtain(null, WINDOWS)
-                message.data.putLongArray("ids", current)
-                message.data.putIntArray("decorations", decorations)
-                send(client, message)
+            val scene = current.isEmpty() && Compositor.nativeHasMappedToplevels()
+            if (!hostIds.contentEquals(current) || !hostDecorations.contentEquals(decorations) || scene != sceneVisible) {
+                // 只在窗口列表变化时取尺寸。首帧还没映射的窗口留到下一轮，
+                // 避免把 0 或分屏后反向配置的尺寸缓存为对话框原始大小。
+                val sizes = LongArray(current.size) { Compositor.nativeHostSize(current[it], false) }
+                if (sizes.all { (it shr 32) > 0 && it.toInt() > 0 }) {
+                    hostIds = current
+                    sceneVisible = scene
+                    hostDecorations = decorations
+                    val message = Message.obtain(null, WINDOWS)
+                    message.data.putLongArray("ids", current)
+                    message.data.putLongArray("sizes", sizes)
+                    message.data.putBoolean("scene", scene)
+                    message.data.putIntArray("decorations", decorations)
+                    send(client, message)
+                }
             }
         }
         if (child != null && frame.frameTimeNanos - lastWindowPoll >= 120_000_000L) {
             lastWindowPoll = frame.frameTimeNanos
-            val mapped = if (x11) hostIds.isNotEmpty() else Compositor.nativeHasMappedToplevels()
+            val mapped = if (x11) sceneVisible || hostIds.isNotEmpty() else Compositor.nativeHasMappedToplevels()
             if (lifetime.ended(mapped, frame.frameTimeNanos / 1_000_000L, false)) {
                 notifyExit(null)
                 return
@@ -304,6 +327,7 @@ class FusionAdjacentService : Service(), Choreographer.VsyncCallback {
     override fun onConfigurationChanged(newConfig: Configuration) {
         super.onConfigurationChanged(newConfig)
         val directory = socketDirectory ?: return
+        if (started) Compositor.nativeDialogBackground(FusionAppearance.chromeColor(FusionAppearance.isDark(this)))
         try { FusionAppearance.update(this, directory) }
         catch (error: IOException) { Log.w("NGFusion", "Could not update adjacent appearance", error) }
     }
@@ -327,6 +351,7 @@ class FusionAdjacentService : Service(), Choreographer.VsyncCallback {
         client = null
         for (id in hostIds) Compositor.nativeHostWindow(id, null, 0, 0)
         hostIds = LongArray(0)
+        sceneVisible = false
         hostDecorations = IntArray(0)
         detach()
         child?.stop()

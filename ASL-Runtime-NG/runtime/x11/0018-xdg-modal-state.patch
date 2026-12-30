@@ -1,0 +1,25 @@
+--- a/hw/xwayland/xwayland-window.c
++++ b/hw/xwayland/xwayland-window.c
+@@ -927,6 +927,22 @@ asl_startup_dialog(struct xwl_window *xwl_window)
+     if (!screen->rootless || !getenv("ASL_XWAYLAND_ROOTLESS_XDG"))
+         return FALSE;
+     WindowPtr window = xwl_window->toplevel;
++    /* Some independent helpers set only EWMH MODAL before mapping, with
++     * NORMAL type and no WM_TRANSIENT_FOR. Report their modality through
++     * the existing XDG dialog path, without inventing an owner or treating
++     * every undecorated document as a dialog. Ignore malformed hints. */
++    Atom state = MakeAtom("_NET_WM_STATE", strlen("_NET_WM_STATE"), FALSE);
++    Atom modal = MakeAtom("_NET_WM_STATE_MODAL", strlen("_NET_WM_STATE_MODAL"), FALSE);
++    PropertyPtr states = NULL;
++    if (state && modal &&
++        dixLookupProperty(&states, window, state, serverClient, DixReadAccess) == Success &&
++        states && states->type == XA_ATOM && states->format == 32) {
++        const CARD32 *atoms = states->data;
++        for (unsigned i = 0; i < states->size; i++)
++            if (atoms[i] == modal)
++                return TRUE;
++    }
++
+     if (asl_x11_fixed_size(window, NULL, NULL))
+         return TRUE;
+     Atom type = MakeAtom("_NET_WM_WINDOW_TYPE", strlen("_NET_WM_WINDOW_TYPE"), TRUE);

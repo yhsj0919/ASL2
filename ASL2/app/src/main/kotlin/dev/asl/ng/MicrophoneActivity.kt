@@ -11,9 +11,9 @@ import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.setValue
+import dev.asl.ng.runtime.GuestAudio
 import dev.asl.ng.runtime.GuestExecution
 import dev.asl.ng.runtime.LinuxSpace
-import dev.asl.ng.runtime.SpaceAccounts
 import java.io.IOException
 
 class MicrophoneActivity : ComponentActivity() {
@@ -36,7 +36,7 @@ class MicrophoneActivity : ComponentActivity() {
     override fun onCreate(state: Bundle?) {
         super.onCreate(state)
         val acceptance = packageName == "dev.asl.ng.acceptance"
-        val distro = intent.getStringExtra("distribution")?.takeIf { it == "debian" || it == "fedora" }
+        val distro = intent.getStringExtra("distribution")?.takeIf { it != "ubuntu" }
             ?: if (acceptance) intent.getStringExtra("distro") else null
         qa = acceptance && intent.getBooleanExtra("audioTrial", false)
         space = if (distro == null) LinuxSpace(this, intent.getIntExtra("space", 1)) else LinuxSpace.distribution(this, distro)
@@ -57,7 +57,7 @@ class MicrophoneActivity : ComponentActivity() {
         try {
             space.prepare()
             val endpoint = audio.start()
-            val launch = if (qa) null else GuestExecution.prepare(this, withAudio(endpoint))
+            val launch = if (qa) null else GuestExecution.prepare(this, GuestAudio.terminal(space, endpoint))
             runOnUiThread {
                 if (destroyed) {
                     launch?.discard()
@@ -74,24 +74,6 @@ class MicrophoneActivity : ComponentActivity() {
         } catch (failure: Exception) {
             runOnUiThread { status = "音频启动失败 · ${failure.message}" }
         }
-    }
-
-    private fun withAudio(endpoint: String): LinuxSpace.Launch {
-        val launch = SpaceAccounts(space).launch()
-        val environment = launch.environment().associateTo(linkedMapOf()) {
-            val split = it.indexOf('=')
-            it.substring(0, split) to it.substring(split + 1)
-        }
-        environment["PULSE_SERVER"] = endpoint
-        LinuxSpace.mapAudioEndpoint(environment)
-        val args = launch.arguments().clone()
-        val pulse = space.guestPath("/usr/lib/aarch64-linux-gnu/pulseaudio")
-        if (pulse.isDirectory) {
-            args[4] += ":${pulse.path}"
-            environment["LD_LIBRARY_PATH"] = args[4]
-        }
-        return LinuxSpace.Launch(launch.executable(), launch.cwd(), args,
-            environment.map { (key, value) -> "$key=$value" }.toTypedArray())
     }
 
     private fun changeGrant(enable: Boolean) {

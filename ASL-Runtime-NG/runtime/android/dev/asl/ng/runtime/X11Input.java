@@ -24,6 +24,8 @@ public final class X11Input implements AutoCloseable {
     private final Handler main = new Handler(Looper.getMainLooper());
     private volatile LocalSocket socket;
     private volatile boolean closed;
+    private int pendingHit;
+    private Consumer<String> hitResult;
 
     public X11Input(Consumer<Boolean> focus, Consumer<String> clipboard) throws IOException {
         server = new LocalServerSocket(socketName);
@@ -40,6 +42,18 @@ public final class X11Input implements AutoCloseable {
                 if (line.equals("focus") || line.equals("blur") || line.equals("native-focus")) {
                     boolean active = !line.equals("blur");
                     main.post(() -> { if (!closed) focus.accept(active); });
+                } else if (line.startsWith("hit ")) {
+                    String[] fields = line.split(" ", 3);
+                    if (fields.length != 3) continue;
+                    int serial;
+                    try { serial = Integer.parseInt(fields[1]); }
+                    catch (NumberFormatException malformed) { continue; }
+                    main.post(() -> {
+                        if (closed || serial != pendingHit || hitResult == null) return;
+                        var result = hitResult;
+                        hitResult = null;
+                        result.accept(fields[2]);
+                    });
                 } else if (line.startsWith("clipboard ") && line.length() <= 393226) {
                     String text = new String(java.util.HexFormat.of().parseHex(line.substring(10)),
                             StandardCharsets.UTF_8);
@@ -56,11 +70,29 @@ public final class X11Input implements AutoCloseable {
 
     public boolean sendClipboard(String text) { return send("clipboard", text); }
 
+    // XIM 的焦点属于整个窗口。客体侧另行查询这次点按是否落在编辑区。
+    public void hit(int serial, float x, float y, Consumer<String> result) {
+        // 重绘后的光标可能稍晚到达，主副窗都只重试一次，过期结果交给宿主丢弃。
+        queryHit(serial, x, y, first -> {
+            if (!"unknown".equals(first)) result.accept(first);
+            else main.postDelayed(() -> {
+                if (!closed && serial == pendingHit) queryHit(serial, x, y, result);
+            }, 120);
+        });
+    }
+
+    private void queryHit(int serial, float x, float y, Consumer<String> result) {
+        pendingHit = serial;
+        hitResult = result;
+        if (!write("hit " + serial + " " + x + " " + y + "\n")) {
+            hitResult = null;
+            result.accept("unknown");
+        }
+    }
+
     public void send(String text, boolean preedit) { send(preedit ? "preedit" : "commit", text); }
 
     private boolean send(String action, String text) {
-        LocalSocket target = socket;
-        if (closed || target == null) return false;
         byte[] utf8 = text.getBytes(StandardCharsets.UTF_8);
         if (utf8.length > 65536) return false;
         var line = new StringBuilder(action).append(' ');
@@ -68,9 +100,14 @@ public final class X11Input implements AutoCloseable {
             line.append(Character.forDigit((value & 255) >> 4, 16));
             line.append(Character.forDigit(value & 15, 16));
         }
-        line.append('\n');
+        return write(line.append('\n').toString());
+    }
+
+    private boolean write(String line) {
+        LocalSocket target = socket;
+        if (closed || target == null) return false;
         writer.execute(() -> {
-            try { target.getOutputStream().write(line.toString().getBytes(StandardCharsets.US_ASCII)); }
+            try { target.getOutputStream().write(line.getBytes(StandardCharsets.US_ASCII)); }
             catch (IOException error) { if (!closed) Log.w("NGInput", "IBus write failed", error); }
         });
         return true;
@@ -78,6 +115,7 @@ public final class X11Input implements AutoCloseable {
 
     @Override public void close() {
         closed = true;
+        hitResult = null;
         writer.shutdownNow();
         try { Os.shutdown(server.getFileDescriptor(), OsConstants.SHUT_RDWR); }
         catch (android.system.ErrnoException ignored) {}

@@ -6,6 +6,12 @@ import android.graphics.drawable.ColorDrawable
 import android.view.WindowManager
 import androidx.activity.ComponentDialog
 import androidx.compose.foundation.border
+import androidx.compose.foundation.background
+import androidx.compose.ui.focus.onFocusChanged
+import androidx.compose.ui.graphics.SolidColor
+import androidx.compose.ui.text.input.ImeAction
+import androidx.compose.ui.text.input.VisualTransformation
+import top.yukonga.miuix.kmp.basic.ButtonDefaults
 import androidx.compose.ui.draw.shadow
 import androidx.compose.foundation.text.KeyboardOptions
 import androidx.compose.ui.text.input.KeyboardType
@@ -41,6 +47,8 @@ internal data class SpaceDialog(
     val account: ((String, String) -> Unit)? = null,
     val dismissLabel: String = "返回",
     val anchor: androidx.compose.ui.unit.IntOffset? = null,
+    val setup: Boolean = false,
+    val luci: Boolean = false,
     val resumeName: String? = null,
 ) {
     data class Input(val hint: String, val value: String, val confirm: String, val submit: (String) -> Unit)
@@ -139,35 +147,7 @@ internal fun SpaceDialogContent(model: SpaceDialog, dismiss: () -> Unit) {
                         }
                     }
                 }
-                model.account?.let { submit ->
-                    var name by remember(model) { mutableStateOf(model.resumeName.orEmpty()) }
-                    var password by remember(model) { mutableStateOf("") }
-                    var confirmation by remember(model) { mutableStateOf("") }
-                    val valid = name.matches(Regex("[a-z_][a-z0-9_-]{0,31}")) && name != "root"
-                    val match = password.isNotBlank() && password == confirmation
-                    val colors = MiuixTheme.colorScheme
-                    val field = Modifier.fillMaxWidth().border(1.dp, colors.onSurface.copy(alpha=.25f),
-                        RoundedCornerShape(14.dp)).padding(14.dp)
-                    val style = MiuixTheme.textStyles.body1.copy(color = colors.onSurface)
-                    Text("账号")
-                    BasicTextField(name, { name = it }, field, singleLine = true, textStyle = style,
-                        readOnly = model.resumeName != null)
-                    if (name.isNotEmpty() && !valid) Text("请用小写字母或下划线开头，可含数字和短横线，不能使用 root")
-                    for (repeat in listOf(false, true)) {
-                        Text(if (repeat) "确认密码" else "密码")
-                        BasicTextField(if (repeat) confirmation else password, { value ->
-                            if (value.none { it.code in listOf(0, 10, 13) })
-                                if (repeat) confirmation = value else password = value
-                        }, field, singleLine = true, textStyle = style,
-                            visualTransformation = PasswordVisualTransformation(),
-                            keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Password))
-                    }
-                    if (confirmation.isNotEmpty() && !match) Text("请确认密码非空且两次输入一致")
-                    Button(onClick = { dismiss(); submit(name, password) }, enabled = valid && match,
-                        modifier = Modifier.fillMaxWidth()) {
-                        Text(if (model.resumeName == null) "创建用户并继续" else "设置密码并继续")
-                    }
-                }
+                AccountFields(model, dismiss)
                 val input = model.input
                 if (input != null) {
                     var value by remember(input) {
@@ -191,4 +171,91 @@ internal fun SpaceDialogContent(model: SpaceDialog, dismiss: () -> Unit) {
                 Button(onClick = dismiss) { Text(model.dismissLabel) }
             }
         }
+}
+
+@Composable
+internal fun AccountFields(model: SpaceDialog, dismiss: () -> Unit) {
+    model.account?.let { submit ->
+        var name by remember(model) { mutableStateOf(model.resumeName.orEmpty()) }
+        var password by remember(model) { mutableStateOf("") }
+        var confirmation by remember(model) { mutableStateOf("") }
+        val valid = name.matches(Regex("[a-z_][a-z0-9_-]{0,31}")) && (name != "root" || (model.luci && model.resumeName == "root"))
+        val match = password.isNotBlank() && password == confirmation
+        val colors = MiuixTheme.colorScheme
+        val hintColor = colors.onSurface.copy(alpha = .62f)
+        val ready = valid && match && (!model.luci || password.length >= 12)
+        val accept = { dismiss(); submit(name, password) }
+        val fields: @Composable () -> Unit = {
+            AccountInput("账号", name, "例如 linux", readOnly = model.resumeName != null) { name = it }
+            if (name.isNotEmpty() && !valid) {
+                Text("使用 1–32 个小写字母、数字、短横线或下划线，以字母或下划线开头，不能使用 root。",
+                    style = MiuixTheme.textStyles.body2, color = colors.onSurface)
+            }
+            AccountInput("密码", password, "设置登录密码", secret = true) { password = it }
+            AccountInput("确认密码", confirmation, "再次输入密码", secret = true, last = true) { confirmation = it }
+            if ((password.isNotEmpty() && password.isBlank()) || (confirmation.isNotEmpty() && !match)) {
+                Text(if (password.isBlank()) "请输入非空密码，不能只包含空格" else "两次输入的密码不一致",
+                    style = MiuixTheme.textStyles.body2)
+            }
+        }
+        if (model.setup) {
+            Card(Modifier.fillMaxWidth()) {
+                Column(Modifier.fillMaxWidth().padding(18.dp), verticalArrangement = Arrangement.spacedBy(16.dp)) {
+                    fields()
+                }
+            }
+            Text(if (model.resumeName != null) model.message.orEmpty()
+                else "终端和应用默认使用此账号。若系统已配置 sudo，请使用此密码。",
+                Modifier.padding(horizontal = 6.dp), style = MiuixTheme.textStyles.body2, color = hintColor)
+            Row(Modifier.fillMaxWidth().padding(top = 4.dp), horizontalArrangement = Arrangement.spacedBy(12.dp)) {
+                Button(onClick = dismiss, modifier = Modifier.weight(1f)) { Text("上一步") }
+                Button(onClick = accept, enabled = ready, modifier = Modifier.weight(1.6f),
+                    colors = ButtonDefaults.buttonColors(color = colors.primary)) {
+                    Text(if (model.resumeName == null) "开始安装" else "继续安装",
+                        color = if (ready) colors.onPrimary else colors.onSurface.copy(alpha = .36f))
+                }
+            }
+        } else {
+            fields()
+            Button(onClick = accept, enabled = ready, modifier = Modifier.fillMaxWidth()) {
+                Text(if (model.luci) "设置密码并启动 LuCI" else if (model.resumeName == null) "创建用户并继续" else "设置密码并继续")
+            }
+        }
+    }
+}
+
+@Composable
+private fun AccountInput(
+    label: String, value: String, hint: String, secret: Boolean = false, last: Boolean = false,
+    readOnly: Boolean = false, change: (String) -> Unit,
+) {
+    val colors = MiuixTheme.colorScheme
+    val shape = RoundedCornerShape(12.dp)
+    var focused by remember { mutableStateOf(false) }
+    Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
+        Text(label, Modifier.padding(start = 4.dp), style = MiuixTheme.textStyles.body2)
+        BasicTextField(
+            value = value,
+            onValueChange = { if (it.none { c -> c == '\u0000' || c == '\n' || c == '\r' }) change(it) },
+            modifier = Modifier.fillMaxWidth().onFocusChanged { focused = it.isFocused }
+                .background(colors.onSurface.copy(alpha = .055f), shape)
+                .then(if (focused && !readOnly) Modifier.border(1.dp, colors.primary, shape) else Modifier),
+            singleLine = true, readOnly = readOnly,
+            textStyle = MiuixTheme.textStyles.body1.copy(color = colors.onSurface),
+            cursorBrush = SolidColor(colors.primary),
+            visualTransformation = if (secret) PasswordVisualTransformation() else VisualTransformation.None,
+            keyboardOptions = KeyboardOptions(
+                keyboardType = if (secret) KeyboardType.Password else KeyboardType.Ascii,
+                imeAction = if (last) ImeAction.Done else ImeAction.Next,
+                autoCorrectEnabled = false,
+            ),
+            decorationBox = { input ->
+                Box(Modifier.fillMaxWidth().heightIn(min = 48.dp).padding(horizontal = 14.dp, vertical = 10.dp),
+                    contentAlignment = androidx.compose.ui.Alignment.CenterStart) {
+                    if (value.isEmpty()) Text(hint, color = colors.onSurface.copy(alpha = .48f))
+                    input()
+                }
+            },
+        )
+    }
 }

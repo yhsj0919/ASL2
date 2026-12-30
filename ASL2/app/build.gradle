@@ -15,21 +15,22 @@ android {
  namespace 'dev.asl.ng'
  compileSdk { version = release(37) { minorApiLevel = 2 } }
  defaultConfig {
-  applicationId providers.gradleProperty('ngApplicationId').getOrElse('dev.asl.ng.phase1')
+  applicationId providers.gradleProperty('ngApplicationId').getOrElse('dev.asl2')
   manifestPlaceholders.terminalQaExported = (providers.gradleProperty("ngApplicationId").orNull == "dev.asl.ng.acceptance").toString()
   minSdk 35
   targetSdk 35
   versionCode 1
   versionName '0.1'
+  resValue 'string', 'image_catalog_url', providers.gradleProperty('ngImageCatalogUrl').getOrElse('')
  }
  compileOptions {
   sourceCompatibility JavaVersion.VERSION_17
   targetCompatibility JavaVersion.VERSION_17
  }
- buildFeatures { compose true }
+ buildFeatures { compose true; resValues true }
  packaging { jniLibs {
   useLegacyPackaging = true
-  keepDebugSymbols += ['**/libng-hook.so', '**/libng-scoped.so']
+  keepDebugSymbols += ['**/libng-hook.so', '**/libng-scoped.so', '**/libng-musl.so', '**/libng-sysv.so']
  } }
  sourceSets.main.java.srcDir('../../ASL-Runtime-NG/runtime/android')
  sourceSets.main.kotlin.srcDir('../../ASL-Runtime-NG/runtime/android')
@@ -38,11 +39,13 @@ android {
  sourceSets.main.assets.srcDir('../../ASL-Drivers/g2/assets')
  sourceSets.main.kotlin.srcDir('../../ASL-Drivers/video/android')
  sourceSets.main.kotlin.srcDir('../../ASL-Components/docker/android')
+ sourceSets.main.assets.srcDir('../../ASL-Components/docker/assets')
  sourceSets.main.assets.srcDir('../../ASL-Drivers/video/assets')
  sourceSets.main.jniLibs.srcDir('../../ASL-Drivers/video/jniLibs')
  if (providers.gradleProperty('ngApplicationId').orNull == 'dev.asl.ng.acceptance') {
   sourceSets.debug.manifest.srcFile 'src/acceptance/AndroidManifest.xml'
   sourceSets.debug.kotlin.srcDir('src/acceptance/kotlin')
+  sourceSets.debug.assets.srcDir('src/acceptance/assets')
   sourceSets.debug.assets.srcDir('../../ASL-Components/docker/qa-assets')
   sourceSets.debug.jniLibs.srcDir('../../ASL-Drivers/npu/jniLibs')
   sourceSets.main.assets.srcDir('../../ASL-Runtime-NG/runtime/inode/qa-assets')
@@ -55,17 +58,68 @@ android {
  sourceSets.main.assets.srcDir('../../ASL-Drivers/audio/assets')
  sourceSets.main.jniLibs.srcDir('../../ASL-Drivers/audio/jniLibs')
  sourceSets.main.jniLibs.srcDir('../.stage/jniLibs')
- sourceSets.main.assets.srcDir('../.stage/distribution-assets')
+ androidResources.ignoreAssetsPattern = 'ubuntu.tar.bundle:debian-oci.bundle:fedora-oci.bundle'
  sourceSets.main.jniLibs.srcDir('../.stage/wayland-qa-jni')
 }
 // Promote an exact set of device-tested artifacts together. Independent debug
 // packages can test candidates, but a release must never bundle a candidate.
 def approved = [
- '../.stage/assets/asl-components/g2-mesa.bundle': 'c2ab70358c788c08297b4f5e16981aa953f9aa89da62f598308a4d085b49fb1f',
- '../../ASL-Runtime-NG/runtime/inode/jniLibs/arm64-v8a/libng-hook.so': '0fe350b7a706afd6701477144076524736847037ef5c470eb9e6fbddc30a6e06',
- '../../ASL-Runtime-NG/runtime/inode/jniLibs/arm64-v8a/libng-scoped.so': '5895d809a01cc63b026f965bfd6f157f4a1aa479d09b488a02f24034223cb520',
+ '../.stage/assets/asl-components/g2-mesa.bundle': '5decbe9002e9759c9f0cf18fd36e3cf0912e2e41666bd9e433c1ef899c0f9a6c',
+ '../../ASL-Runtime-NG/runtime/inode/jniLibs/arm64-v8a/libng-hook.so': 'e305767f83dc3a9e165437883b53f14ebfe8400be1f0dc8d95349c175a6c623b',
+ '../../ASL-Runtime-NG/runtime/inode/jniLibs/arm64-v8a/libng-sysv.so': 'e0df5e2b59173593dbe13ee75c28c57995dacb8716b72ce2316d0a57092a8ff6',
+ '../../ASL-Runtime-NG/runtime/inode/jniLibs/arm64-v8a/libng-scoped.so': 'e80aa543f3e0145325020b8eda313d2c75534c11bf4a97bf3adb6392f81cf149',
+ // MUSL-04: 进程内模块与同批 NG hook 一起验收，缺失或替换时阻止发布。
+ '../../ASL-Runtime-NG/runtime/inode/jniLibs/arm64-v8a/libng-musl.so': 'dc21909a9b273c519d72abc085164af8f19054c482af1d570499d69d23dfe84e',
 ].collectEntries { path, digest -> [(file(path)):digest] }
+// 缺少新接口时首个融合窗口会崩溃。调试包也要检查主进程和分屏共用的 JNI。
+def fusionCompositor = file('../.stage/wayland-qa-jni/arm64-v8a/libdroiddeckwayland.so')
+def guestRenderNode = file('../.stage/jniLibs/arm64-v8a/libngrendernode.so')
+def guestGbm = file('../.stage/jniLibs/arm64-v8a/libnggbm.so')
+def verifyCompositor = tasks.register('verifyFusionCompositor') {
+ inputs.files(fusionCompositor, guestRenderNode, guestGbm)
+ doLast {
+  if (!guestGbm.isFile() || !guestGbm.getText('ISO-8859-1').contains('gbm_bo_create_with_modifiers2')) {
+   throw new GradleException('缺少 NG GBM 接口，请先执行 ASL2/stage.py')
+  }
+  if (!guestRenderNode.isFile() || !guestRenderNode.getText('ISO-8859-1').contains('NG_WAYLAND_RENDER_DEVICE')) {
+   throw new GradleException('缺少 NG 渲染节点接口，请先执行 ASL2/stage.py')
+  }
+  def binary = fusionCompositor.isFile() ? fusionCompositor.getText('ISO-8859-1') : ''
+  for (def method in ['nativeHostFlags', 'nativeDialogBackground', 'nativeHudFrameTimes', 'nativeSetDesktopDirect']) {
+   if (!binary.contains('Java_com_droiddeck_launcher_wayland_WaylandCompositor_' + method)) {
+    throw new GradleException('缺少合成器接口 ' + method + '，请先执行 ASL-Drivers/g2/build-wayland-qa.ps1')
+   }
+  }
+ }
+}
+// 原版 glibc 在加载 preload 组件前即开始注册线程。禁止旧启动器与
+// 已解除版本固定的客体混装，否则升级后会在首个程序进入 main 前退出。
+def guestLauncher = file('../.stage/jniLibs/arm64-v8a/libddexec.so')
+def verifyLauncher = tasks.register('verifyGuestLauncher') {
+ inputs.files(guestLauncher)
+ doLast {
+  if (!guestLauncher.isFile() ||
+      !guestLauncher.getText('ISO-8859-1').contains('cannot initialize glibc signal ABI')) {
+   throw new GradleException('缺少 NG glibc 启动接口，请先执行 ASL2/stage.py')
+  }
+ }
+}
+// 生成的适配器 ZIP 不入库。漏跑组件准备时必须在构建机发现，避免用户点击安装才报错。
+def dockerBundle = file('../../ASL-Components/docker/assets/docker/ng-tools.zip')
+def verifyDocker = tasks.register('verifyDockerBundle') {
+ inputs.files(dockerBundle)
+ doLast {
+  if (!dockerBundle.isFile()) throw new GradleException('缺少 Docker 适配器，请先执行 ASL-Components/docker/stage.py')
+  new java.util.zip.ZipFile(dockerBundle).withCloseable { bundle ->
+   ['packages.tsv', 'ng-oci', 'ng-network', 'ng-compose'].each { name ->
+    if ((bundle.getEntry(name)?.size ?: 0) <= 0) throw new GradleException("Docker 组件缺少 ${name}")
+   }
+  }
+ }
+}
+tasks.matching { it.name == 'preBuild' }.configureEach { dependsOn verifyCompositor, verifyLauncher, verifyDocker }
 def verifyComponents = tasks.register("verifyReleaseComponents") {
+ dependsOn verifyCompositor, verifyLauncher, verifyDocker
  inputs.files(approved.keySet())
  doLast {
   approved.each { artifact, expected ->
@@ -84,6 +138,7 @@ dependencies {
  implementation 'androidx.compose.foundation:foundation'
  implementation 'top.yukonga.miuix.kmp:miuix:0.8.8'
  implementation 'org.apache.commons:commons-compress:1.28.0'
+ implementation 'org.tukaani:xz:1.10'
  implementation 'com.caverock:androidsvg-aar:1.4'
  implementation fileTree(dir: 'libs', include: ['*.aar'])
 }

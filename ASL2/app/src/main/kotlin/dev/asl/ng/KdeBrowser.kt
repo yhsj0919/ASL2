@@ -14,8 +14,15 @@ internal class KdeBrowser(private val dir: File, private val runtime: Fusion, pr
                          private val video: Map<String, String>, private val token: String) : AutoCloseable {
     companion object {
         fun prepare(space: LinuxSpace, dir: File): String? {
-            val desktop = space.guestPath("/usr/share/applications/google-chrome.desktop")
-            if (!desktop.isFile || !space.guestPath("/usr/bin/google-chrome-stable").exists()) return null
+            // 旧空间副本可能留下指向原空间的绝对链接。可选的浏览器启动器不能
+            // 跨根目录读取，也不能因为文件缺失或不可读而中断整个桌面登录。
+            if (!space.hasExecutable("/usr/bin/google-chrome-stable")) return null
+            val desktop = "google-chrome.desktop"
+            val entry = try {
+                space.readTextLines("/usr/share/applications/$desktop", 262144).joinToString("\n", postfix = "\n")
+            } catch (_: java.io.IOException) {
+                return null
+            }
             val token = java.util.UUID.randomUUID().toString()
             File(dir, "kde-browser").writeText("""
                 set -eu
@@ -23,7 +30,7 @@ internal class KdeBrowser(private val dir: File, private val runtime: Fusion, pr
             """.trimIndent())
             val apps = File(dir, "kde-data/applications")
             apps.mkdirs()
-            File(apps, desktop.name).writeText(desktop.readText().replace(
+            File(apps, desktop).writeText(entry.replace(
                 "Exec=/usr/bin/google-chrome-stable", "Exec=/bin/bash /run/ng-display/kde-browser"))
             return token
         }
@@ -66,7 +73,12 @@ internal class KdeBrowser(private val dir: File, private val runtime: Fusion, pr
         Thread({
             try {
                 child.use {
-                    it.output().bufferedReader().useLines { lines -> lines.forEach { line -> if (line.contains("FATAL:")) Log.e("NGKde", line.take(256)) } }
+                    it.output().bufferedReader().useLines { lines -> lines.forEach { line ->
+                        // 动态加载器可在浏览器创建窗口前直接退出，单记 127 看不到缺失的依赖。
+                        if ("FATAL:" in line || "error while loading shared libraries:" in line ||
+                            "vkCreateInstance failed" in line || "EGL_NOT_INITIALIZED" in line)
+                            Log.e("NGKde", line.take(256))
+                    } }
                     Log.i("NGKde", it.await().toString())
                 }
             } catch (e: Exception) { Log.w("NGKde", "Browser stopped", e) }

@@ -7,7 +7,7 @@
     <uses-permission android:name="android.permission.CAMERA" />
     <uses-feature android:name="android.hardware.camera.any" android:required="false" />
     <uses-permission android:name="android.permission.POST_NOTIFICATIONS" />
-    <application android:label="ASL NG Phase 1" android:theme="@android:style/Theme.Material.NoActionBar"
+    <application android:label="ASL2" android:theme="@android:style/Theme.Material.NoActionBar"
         android:allowBackup="false">
         <service android:name=".CameraSessionService" android:exported="false" />
         <activity android:name=".OpenFileActivity" android:label="用 ASL2 打开"
@@ -44,6 +44,8 @@
             </intent-filter>
         </activity>
         <provider android:name=".EventsProvider" android:authorities="${applicationId}.events" android:exported="false"/>
+        <provider android:name="dev.asl.ng.runtime.SpaceTunProvider"
+            android:authorities="${applicationId}.ng-tun" android:exported="false"/>
         <receiver android:name=".NotificationActionReceiver" android:exported="false"/>
         <activity android:name=".NotificationOpenActivity" android:theme="@android:style/Theme.NoDisplay" android:exported="false"/>
         <provider android:name=".SpaceAudioProvider" android:authorities="${applicationId}.space-audio"
@@ -56,15 +58,15 @@
             android:process=":wayland_qa" />
         <service android:name=".FusionAdjacentService" android:exported="false" android:process=":fusion_adjacent" />
         <activity android:name=".KdeDesktopActivity" android:exported="false" android:process=":kde_desktop"
-            android:taskAffinity="dev.asl.ng.kde_desktop" android:launchMode="singleTask"
+            android:taskAffinity="${applicationId}.kde_desktop" android:launchMode="singleTask"
             android:resizeableActivity="true"
             android:configChanges="orientation|screenSize|smallestScreenSize|screenLayout|keyboardHidden|uiMode" />
         <activity android:name=".FusionActivity" android:exported="false" android:process=":fusion"
-            android:taskAffinity="dev.asl.ng.fusion.first" android:launchMode="singleTask"
+            android:taskAffinity="${applicationId}.fusion.first" android:launchMode="singleTask"
             android:resizeableActivity="true"
             android:configChanges="orientation|screenSize|smallestScreenSize|screenLayout|keyboardHidden|uiMode" />
         <activity android:name=".FusionActivity$SecondWindow" android:exported="false" android:process=":fusion_second"
-            android:taskAffinity="dev.asl.ng.fusion.second" android:launchMode="singleTask"
+            android:taskAffinity="${applicationId}.fusion.second" android:launchMode="singleTask"
             android:resizeableActivity="true"
             android:configChanges="orientation|screenSize|smallestScreenSize|screenLayout|keyboardHidden|uiMode" />
         <activity android:name=".MainActivity" android:exported="true"

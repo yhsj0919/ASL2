@@ -1,0 +1,20 @@
+--- a/hw/xwayland/xwayland-window.c
++++ b/hw/xwayland/xwayland-window.c
+@@ -1000,8 +1000,13 @@
+ xwl_window_rootful_set_app_id(struct xwl_window *xwl_window)
+ {
+-    const char *app_id = asl_startup_dialog(xwl_window) ?
+-        "org.asl.Xwayland.dialog" : asl_x11_needs_frame(xwl_window) ?
+-        "org.asl.Xwayland.server-frame" : "org.freedesktop.Xwayland";
+-
++    /* Dialog placement and decoration are independent. Retain the X11
++     * client's request for a frame even when it is hosted as a dialog. */
++    Bool frame = asl_x11_needs_frame(xwl_window);
++    const char *app_id;
++    if (asl_startup_dialog(xwl_window))
++        app_id = frame ? "org.asl.Xwayland.dialog.server-frame" : "org.asl.Xwayland.dialog";
++    else
++        app_id = frame ? "org.asl.Xwayland.server-frame" : "org.freedesktop.Xwayland";
++
+ #ifdef XWL_HAS_LIBDECOR
+     if (xwl_window->libdecor_frame)

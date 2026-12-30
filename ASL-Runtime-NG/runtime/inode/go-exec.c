@@ -760,22 +760,57 @@ static int ng_translate_go_exec(pid_t pid,struct user_pt_regs *regs) {
             regs->regs[0]=0;task->path_errno=EACCES;return 1;
         }
     }
-    if(program[0]!='/' || !strcmp(program,g_exec_loader) || !strncmp(program,"/proc/",6)) return 0;
+    if(!program[0]) return 0;
+    if(program[0]!='/') {
+        char proc[64],cwd[PATH_MAX],rel[PATH_MAX];
+        snprintf(proc,sizeof(proc),"/proc/%d/cwd",pid);
+        ssize_t len=readlink(proc,cwd,sizeof(cwd)-1);
+        if(len<=0 || len>=sizeof(cwd)-1 || cwd[0]!='/') return 0;
+        cwd[len]=0;
+        strcpy(rel,program);
+        if(snprintf(program,sizeof(program),"%s%s%s",cwd,len==1?"":"/",rel)>=(int)sizeof(program))return 0;
+    }
+    if(!strcmp(program,g_exec_loader) || !strncmp(program,"/proc/",6)) return 0;
+    // MUSL-02: 包安装器通过相对路径启动带参数的 shebang 脚本；
+    // 在客体内解析解释器，保留原脚本名及参数，不交给 Android shell。
+    char script_name[PATH_MAX]={0}, shebang[257]={0};
+    const char *option=NULL;
+check_guest_program:
+    ;
     struct stat st;
     if(ng_search(AT_FDCWD,program,0) || stat(program,&st) || !S_ISREG(st.st_mode)
        || (st.st_mode&(S_ISUID|S_ISGID)) || !(st.st_mode&0111)
        || faccessat(AT_FDCWD,program,X_OK,AT_EACCESS)) return 0;
     int file=open(program,O_RDONLY|O_CLOEXEC);
     if(file<0) return 0;
+    if(!script_name[0] && pread(file,shebang,256,0)>2 && !strncmp(shebang,"#!",2)) {
+        close(file);
+        char *end=strchr(shebang,'\n');
+        if(!end)return 0;
+        *end=0;
+        char *name=shebang+2+strspn(shebang+2," \t");
+        if(*name!='/')return 0;
+        char *split=name+strcspn(name," \t");
+        if(*split) {
+            *split++=0;
+            split+=strspn(split," \t");
+            if(*split) option=split;
+        }
+        strcpy(script_name,program);
+        strcpy(program,name);
+        goto check_guest_program;
+    }
     struct ddnatv_phdr segments[64];
     uint16_t arch=0;
     int count=read_elf_phdrs(file,&arch,segments,64);
+    int musl=ng_musl_interpreter(file,segments,count);
     close(file);
     if(count<=0 || arch!=EM_AARCH64) return 0;
     int dynamic=0;
     for(int i=0;i<count;i++) if(segments[i].type==PT_INTERP) dynamic=1;
     char interpreter[PATH_MAX], ld_guest[PATH_MAX];
-    if(dynamic && (!find_dynamic_linker_for_machine(g_ddnatv_root,arch,interpreter,sizeof(interpreter))
+    if(musl) strcpy(ld_guest,NG_MUSL_INTERP);
+    else if(dynamic && (!find_dynamic_linker_for_machine(g_ddnatv_root,arch,interpreter,sizeof(interpreter))
        || !guest_path_of_host_dir(interpreter,ld_guest,sizeof(ld_guest)))) return 0;
 
     /* Reuse the guest's strings, including argv[0]. Only a small aligned
@@ -787,6 +822,33 @@ static int ng_translate_go_exec(pid_t pid,struct user_pt_regs *regs) {
     size_t n=0;
     while(n<(size_t)bytes/sizeof(*argv) && argv[n]) n++;
     if(!n || n==(size_t)bytes/sizeof(*argv)) return 0;
+    // MUSL-09: BusyBox、脚本解释器再次 exec 时不继承上次加载器的 --preload。
+    // 只在普通 musl 会话重传网络模块，直接运行时必须保留原 argv[0]（含 applet 名）。
+    int tun=musl && ng_musl_tun_session && !task->job_root;
+    if(script_name[0] || tun) {
+        if(!musl || regs->sp<16384) return 0;
+        const char *words[]={g_exec_loader,ld_guest,ld_guest,tun?"--preload":NULL,
+            tun?NG_MUSL_TUN:NULL,"--argv0",script_name[0]?program:NULL,program,
+            option,script_name[0]?script_name:NULL};
+        uintptr_t out[522],at=regs->sp-128;
+        int used=0;
+        for(size_t i=0;i<sizeof(words)/sizeof(*words);i++){
+            if(i==6 && !script_name[0]){out[used++]=argv[0];continue;}
+            if(!words[i])continue;
+            size_t len=strlen(words[i])+1;
+            at-=len;
+            if(ng_guest_copy(pid,(void*)words[i],at,len,1)!=(ssize_t)len)return 0;
+            out[used++]=at;
+        }
+        memcpy(out+used,argv+1,n*sizeof(*argv));
+        size_t len=(used+n)*sizeof(*argv);
+        at=(at-len)&~(uintptr_t)15;
+        if(ng_guest_copy(pid,out,at,len,1)!=(ssize_t)len)return 0;
+        task->pending=strdup(program);
+        if(!task->pending)return -1;
+        regs->regs[0]=out[0]; regs->regs[1]=at;
+        return 1;
+    }
     const size_t prefix=dynamic?5:2;
     size_t size=(n+prefix+1)*sizeof(uintptr_t);
     size_t launcher_len=strlen(g_exec_loader)+1;
@@ -895,6 +957,23 @@ static int ng_go_events(pid_t root,int *status,int *done,int draining) {
          * All unrelated SIGSYS (including user signals) are delivered. */
         if(current && signal==SIGSYS) {
             siginfo_t info={0};
+            // Plain static guests inherit a fixed guest identity. A request
+            // to drop to the existing real ID is valid only if the effective
+            // ID already matches too. Never change the Android credentials.
+            if(!current->job_root && !ptrace(PTRACE_GETSIGINFO,tid,NULL,&info) &&
+               info.si_code==1 && (info.si_syscall==SYS_setgid || info.si_syscall==SYS_setuid)) {
+                struct user_pt_regs regs;
+                struct iovec view={&regs,sizeof(regs)};
+                if(!ptrace(PTRACE_GETREGSET,tid,(void*)NT_PRSTATUS,&view) &&
+                   view.iov_len==sizeof(regs) && regs.regs[8]==(unsigned)info.si_syscall) {
+                    int uid=info.si_syscall==SYS_setuid;
+                    unsigned real=uid?getuid():getgid(), effective=uid?geteuid():getegid();
+                    unsigned requested=regs.regs[0];
+                    regs.regs[0]=(real==effective && requested==real && requested!=UINT_MAX)
+                        ? 0 : -(long)EPERM;
+                    if(!ptrace(PTRACE_SETREGSET,tid,(void*)NT_PRSTATUS,&view)) signal=0;
+                }
+            }
             /* Credential changes are scoped to the guest task. */
             if(current->job_root && current->mounts.rooted &&
                !ptrace(PTRACE_GETSIGINFO,tid,NULL,&info) && info.si_code==1 &&
