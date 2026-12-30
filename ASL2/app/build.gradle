@@ -19,8 +19,8 @@ android {
   manifestPlaceholders.terminalQaExported = (providers.gradleProperty("ngApplicationId").orNull == "dev.asl.ng.acceptance").toString()
   minSdk 35
   targetSdk 35
-  versionCode 2
-  versionName '0.2'
+  versionCode 3
+  versionName '0.2.1'
   manifestPlaceholders.aslLabel = 'ASL2'
   resValue 'string', 'image_catalog_url', providers.gradleProperty('ngImageCatalogUrl').getOrElse('')
  }
