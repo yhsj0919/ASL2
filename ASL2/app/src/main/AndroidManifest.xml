@@ -7,10 +7,10 @@
     <uses-permission android:name="android.permission.CAMERA" />
     <uses-feature android:name="android.hardware.camera.any" android:required="false" />
     <uses-permission android:name="android.permission.POST_NOTIFICATIONS" />
-    <application android:label="ASL2" android:theme="@android:style/Theme.Material.NoActionBar"
+    <application android:label="${aslLabel}" android:theme="@android:style/Theme.Material.NoActionBar"
         android:allowBackup="false">
         <service android:name=".CameraSessionService" android:exported="false" />
-        <activity android:name=".OpenFileActivity" android:label="用 ASL2 打开"
+        <activity android:name=".OpenFileActivity" android:label="用 ${aslLabel} 打开"
             android:exported="true" android:excludeFromRecents="true" android:taskAffinity=""
             android:theme="@android:style/Theme.Translucent.NoTitleBar">
             <intent-filter>

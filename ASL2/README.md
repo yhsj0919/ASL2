@@ -99,7 +99,9 @@ Ubuntu 24.04 与 Debian 12 的加载器和 libc 按镜像内文件摘要适配�
 
 ## 正式包与第二批镜像
 
-默认应用 ID 为 dev.asl2，显示名称 ASL2。正式构建执行 :app:assembleRelease，G2、NG hook、scoped 与 musl 模块按摘要校验。构建通过后在当前 Windows 账户运行 sign-release.ps1，生成 app/build/outputs/apk/release/ASL2-release.apk 并检查证书。私钥及 DPAPI 密码文件位于用户目录的 .android/asl2-release，仅本机签名，私钥及密码材料不得放入仓库。签名证书 SHA-256 为 e6d9ff1163f68ff7e8f385befa76d964af95902a7871e282833552b81640e14c。升级应保留相同证书并递增 versionCode。旧版同名包不能直接接管空间。
+从 0.2（versionCode 2）起，只有 `dev.asl2` 的 Release 构建在桌面显示「ASL2 正式版」，文件选择器显示「用 ASL2 正式版 打开」。调试包和独立测试包仍显示「ASL2」。
+
+正式构建执行 :app:assembleRelease，G2、NG hook、scoped 与 musl 模块按摘要校验。构建通过后在当前 Windows 账户运行 sign-release.ps1，生成 app/build/outputs/apk/release/ASL2-release.apk 并检查证书。私钥及 DPAPI 密码文件位于用户目录的 .android/asl2-release，仅本机签名，私钥及密码材料不得放入仓库。签名证书 SHA-256 为 e6d9ff1163f68ff7e8f385befa76d964af95902a7871e282833552b81640e14c。升级应保留相同证书并递增 versionCode。旧版同名包不能直接接管空间。
 
 Chimera Linux、Gentoo、OpenWrt 已开放实验性导入，NixOS 目前仅预览。见 [真机结果与限制](../ASL-Runtime-NG/runtime/inode/musl兼容记录.md)。图标来源为 Chimera Linux 官网 assets/chimera-logo.png 及 Simple Icons 的 Gentoo、OpenWrt、NixOS 矢量图。
 
