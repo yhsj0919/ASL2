@@ -111,6 +111,21 @@ public final class Fusion {
                 && GuestFiles.lookup(space, dir + "chrome-sandbox", true) != null;
     }
 
+    // 桌面菜单也必须经过与融合入口相同的受监督启动。只交接系统安装的
+    // 单一可执行文件，不解释脚本、附加开关或从桌面日志传入的任意命令。
+    public Map<String,String> embeddedLaunchers() throws IOException {
+        Map<String,String> result = new java.util.HashMap<>();
+        for (App app : apps()) {
+            if (app.args().size() != 1 || !app.id().matches("[A-Za-z0-9._+-]+[.]desktop")) continue;
+            String name = app.args().get(0);
+            if (!name.matches("/(opt|usr)/[A-Za-z0-9._+/-]+") || name.contains("/../")) continue;
+            try {
+                if (isElectronRuntime(resolve(name))) result.put(app.id(), name);
+            } catch (IOException ignored) { /* 安装事务中可能暂时没有程序文件。 */ }
+        }
+        return result;
+    }
+
     public void invalidateApps() {
         synchronized (CATALOGS) {
             Catalog removed = CATALOGS.remove(root.getPath());
@@ -550,7 +565,7 @@ public final class Fusion {
         var render = RenderLaunch.forCommand(args, driverLease, !x11);
         if (!render.scoped() && !x11 && isElectronRuntime(program)
                 && new File(driver, "lib/libng-render.so.1").isFile())
-            render = new RenderLaunch(true, true);
+            render = new RenderLaunch(true, true, true);
         if (render.scoped()) space.recoverBeforeScopedLaunch(expectedUid);
         int optionIndex = cmd.size();
         cmd.addAll(args.subList(1,args.size()));

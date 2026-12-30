@@ -1203,7 +1203,7 @@ open class FusionActivity : WaylandActivity() {
                     else Fusion(space, SpaceInitialization.driverPolicy, selectedGraphics(space))
                     val token = if (this is KdeDesktopActivity && intent.getBooleanExtra("plasma", true)) {
                         KdeDesktopActivity.prepareSessionTools(this, space, dir)
-                        KdeBrowser.prepare(this, dir)
+                        KdeBrowser.prepare(this, dir, runtime)
                     } else null
                     runtime.start(command, dir, acceptance, x11 || desktopX11, inputSocket, sessionDpi(),
                         intent.getLongExtra("accountUid", -1)) {

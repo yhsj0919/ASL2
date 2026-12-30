@@ -39,6 +39,26 @@ def refresh():
 
 if __name__ == "__main__":
     if sys.argv[1:] != ["watch"]:
+        # NG 提供已识别的入口。仅替换无附加选项的主 Exec，保留原文件和其他动作。
+        for line in Path(__file__).with_name("embedded.list").read_text().splitlines():
+            name, executable = line.split("\t")
+            # 带独立安装监听的入口仍由 refresh 维护，避免重复写入。
+            if name == source.name or not re.fullmatch(r"[A-Za-z0-9._+-]+\.desktop", name):
+                continue
+            try:
+                with source.with_name(name).open("rb") as stream:
+                    original = stream.read(262145)
+                if len(original) > 262144:
+                    continue
+                pattern = rb"(?m)^Exec=" + re.escape(os.fsencode(executable)) + rb"([ \t]+%[uU])?$"
+                updated, count = re.subn(pattern, rb"Exec=/bin/bash /run/ng-display/kde-browser desktop:" +
+                                         name.encode() + rb"\1", original, count=1)
+                if count:
+                    with tempfile.NamedTemporaryFile(dir=target.parent, delete=False) as tmp:
+                        tmp.write(updated)
+                    os.replace(tmp.name, target.with_name(name))
+            except OSError:
+                continue
         refresh()
         sys.exit()
     # 订阅后再核对一次，补足首次扫描与开始监听之间的安装。无事件时阻塞。

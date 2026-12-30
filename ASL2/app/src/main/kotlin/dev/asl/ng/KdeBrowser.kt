@@ -5,6 +5,7 @@ import dev.asl.ng.runtime.Fusion
 import dev.asl.ng.runtime.GuestExecution
 
 import java.io.File
+import java.io.IOException
 import java.util.concurrent.Executors
 import java.util.concurrent.ConcurrentHashMap
 
@@ -14,7 +15,9 @@ internal class KdeBrowser(private val dir: File, private val runtime: Fusion, pr
                          private val video: Map<String, String>, private val token: String,
                          private val trace: Boolean) : AutoCloseable {
     companion object {
-        fun prepare(context: android.content.Context, dir: File): String? {
+        fun prepare(context: android.content.Context, dir: File, runtime: Fusion): String? {
+            val entries = try { runtime.embeddedLaunchers() } catch (_: IOException) { emptyMap() }
+            File(dir, "embedded.list").writeText(entries.entries.joinToString("\n") { "${it.key}\t${it.value}" })
             // 桌面启动后才安装浏览器也要走同一条受监督启动路径。
             context.assets.open("kde/browser-entry.py").use { input ->
                 File(dir, "browser-entry.py").outputStream().use { input.copyTo(it) }
@@ -51,7 +54,10 @@ internal class KdeBrowser(private val dir: File, private val runtime: Fusion, pr
         if (closed) return
         val display = lines.firstOrNull() ?: return
         if (!display.matches(Regex("/tmp/asl-kde\\.[a-zA-Z0-9]{8}/wayland-[0-9]+"))) return
-        val args = listOf("/usr/bin/google-chrome-stable") + lines.drop(1).filter {
+        val entry = lines.getOrNull(1)?.takeIf { it.startsWith("desktop:") }
+        val binary = if (entry == null) "/usr/bin/google-chrome-stable"
+            else runtime.embeddedLaunchers()[entry.removePrefix("desktop:")] ?: return
+        val args = listOf(binary) + lines.drop(if (entry == null) 1 else 2).filter {
             it == "--incognito" || it.startsWith("https://") || it.startsWith("http://") || it.startsWith("file://")
         }
         val child = runtime.start(args, dir, trace, false, null, dpi, uid) {

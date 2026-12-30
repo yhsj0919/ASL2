@@ -614,7 +614,9 @@ static int ng_go_attach(pid_t child) {
 static int ng_go_path(pid_t tid, struct user_pt_regs *regs, int *path_errno) {
     char path[PATH_MAX], resolved[PATH_MAX];
     int cd=regs->regs[8]==SYS_chdir, index=cd?0:1;
-    if ((!cd && !(regs->regs[2]&O_PATH)) || ng_string(tid,regs->regs[index],path,sizeof(path))) return 0;
+    // inotify 的第一个参数是监听实例，不能当作 openat 的目录描述符。
+    int watch=regs->regs[8]==SYS_inotify_add_watch;
+    if ((!cd && !watch && !(regs->regs[2]&O_PATH)) || ng_string(tid,regs->regs[index],path,sizeof(path))) return 0;
     if (!path[0]) return 0;
     struct ng_guest_mount *view=ng_go_mount(tid);
     if(view && view->rooted) {
@@ -650,9 +652,11 @@ static int ng_go_path(pid_t tid, struct user_pt_regs *regs, int *path_errno) {
         regs->regs[index]=at;
         return 1;
     }
-    if(ng_snapshot_path(tid,cd?AT_FDCWD:(int)regs->regs[0],path,0)<0){*path_errno=errno;regs->regs[index]=0;return 1;}
-    int dir=ng_child_base(tid,cd?AT_FDCWD:(int)regs->regs[0],path);
-    int denied=dir==-1 || ng_search(dir,path,0) || (cd && ng_native_access(dir,path,X_OK));
+    int base=(cd||watch)?AT_FDCWD:(int)regs->regs[0];
+    if(ng_snapshot_path(tid,base,path,0)<0){*path_errno=errno;regs->regs[index]=0;return 1;}
+    int dir=ng_child_base(tid,base,path);
+    int denied=dir==-1 || ng_search(dir,path,0) || (cd && ng_native_access(dir,path,X_OK)) ||
+        (watch && ng_native_access(dir,path,R_OK));
     int saved=errno;
     if(dir>=0) close(dir);
     if (denied) {
@@ -1139,6 +1143,7 @@ static int ng_go_events(pid_t root,int *status,int *done,int draining) {
                 }else close(pin);
                 break;
             }
+            case SYS_inotify_add_watch:
             case SYS_openat: case SYS_chdir: changed=ng_go_path(tid,&regs,&current->path_errno);break;
             case SYS_sendto:
                 if(current->job_root && current->mounts.rooted && regs.regs[4] && regs.regs[5]==sizeof(struct sockaddr_in6)){

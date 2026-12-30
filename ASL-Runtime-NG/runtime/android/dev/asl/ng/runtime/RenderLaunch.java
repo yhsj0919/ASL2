@@ -7,7 +7,8 @@ import java.util.Map;
 
 /** Runtime-side negotiation of public Linux browser launch options.
  * Does not edit installed executables, profiles or desktop files. */
-record RenderLaunch(boolean scoped, boolean chromium) {
+record RenderLaunch(boolean scoped, boolean chromium, boolean embedded) {
+    RenderLaunch(boolean scoped, boolean chromium) { this(scoped, chromium, false); }
     static RenderLaunch forCommand(List<String> args, ComponentVersions.DriverLease driver,
                                    boolean supported) {
         if (!supported || !new File(driver.getDirectory(), "lib/libng-render.so.1").isFile())
@@ -44,6 +45,14 @@ record RenderLaunch(boolean scoped, boolean chromium) {
             env.putIfAbsent("MESA_SHADER_CACHE_DISABLE", "true");
         }
         List<String> options = new ArrayList<>();
+        // 非 DRM 的 Mali 节点上，部分 Electron 在 GBM 导出失败后自动加载
+        // SwiftShader。其工作线程早于沙箱初始化，导致 GPU 子进程反复退出。
+        // 仅避免自动回退，保留显式渲染选择、应用自己的 CPU 绘制和沙箱检查。
+        if (embedded && "/dev/mali0".equals(profile.getRenderDevice()) && !softwareGl
+                && !has(args, "--use-gl") && !has(args, "--use-angle") && !has(args, "--use-vulkan")
+                && !has(args, "--enable-unsafe-swiftshader") && !has(args, "--disable-software-rasterizer")) {
+            options.add("--disable-software-rasterizer");
+        }
         if (!has(args, "--ozone-platform")) options.add("--ozone-platform=wayland");
         if (!has(args, "--disable-wayland-ime")) {
             if (!has(args, "--enable-wayland-ime")) options.add("--enable-wayland-ime");

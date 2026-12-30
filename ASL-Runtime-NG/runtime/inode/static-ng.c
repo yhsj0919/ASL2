@@ -137,7 +137,7 @@ static int ng_peer_view;
 #include "guest-netlink.c"
 #include "guest-mount.c"
 
-static int ng_listener(int trace_go) {
+static int ng_listener(int trace_go, int trace_paths) {
 #define WATCH(x) BPF_JUMP(BPF_JMP|BPF_JEQ|BPF_K,SYS_##x,0,1), BPF_STMT(BPF_RET|BPF_K,SECCOMP_RET_USER_NOTIF)
 #define GO_TRACE(x) BPF_JUMP(BPF_JMP|BPF_JEQ|BPF_K,SYS_##x,0,1), BPF_STMT(BPF_RET|BPF_K,trace_go?SECCOMP_RET_TRACE:SECCOMP_RET_ALLOW)
     struct sock_filter code[]={
@@ -176,6 +176,10 @@ static int ng_listener(int trace_go) {
 #ifndef NG_SCOPED_ABI
         BPF_JUMP(BPF_JMP|BPF_JEQ|BPF_K,SYS_getdents64,0,1),
         BPF_STMT(BPF_RET|BPF_K,(trace_go && ng_peer_view)?SECCOMP_RET_USER_NOTIF:SECCOMP_RET_ALLOW),
+        /* inotify 的 fd 属于调用进程。只转换路径，不能在监督器里重新打开 fd。 */
+        BPF_JUMP(BPF_JMP|BPF_JEQ|BPF_K,SYS_inotify_add_watch,0,1),
+        /* 私有挂载由容器监督器独立解析，不得把监听掩码当作 openat 标志。 */
+        BPF_STMT(BPF_RET|BPF_K,(trace_paths && !ng_mount_enabled && !ng_peer_view)?SECCOMP_RET_TRACE:SECCOMP_RET_ALLOW),
         GO_TRACE(execve), GO_TRACE(chdir), GO_TRACE(fchdir), GO_TRACE(bind), GO_TRACE(connect),
         GO_TRACE(getsockname), GO_TRACE(getpeername),
         BPF_JUMP(BPF_JMP|BPF_JEQ|BPF_K,SYS_setresuid,0,1),
@@ -1296,6 +1300,44 @@ fail:
     return -1;
 }
 #endif
+#ifndef NG_SCOPED_ABI
+#include <sys/inotify.h>
+/* Android 可允许 inotify 却拒绝读取 sysctl。仅在只读查询被拒绝时，
+ * 用客体已有的普通文件测一个保守下界。限制扫描量，不探到宿主耗尽；
+ * 不持有测试监听，不改变后续内核对每个 watch 的权限和配额判定。 */
+static int ng_watch_capacity(void) {
+    static int measured;
+    if(!measured) {
+        DIR *bin=opendir("/usr/bin");
+        if(!bin)return -1;
+        int fd=inotify_init1(IN_CLOEXEC|IN_NONBLOCK);
+        if(fd<0){closedir(bin);return -1;}
+        int count=0;
+        for(int i=0;i<4096;i++) {
+            struct dirent *e=readdir(bin);
+            if(!e)break;
+            if(e->d_type!=DT_REG)continue;
+            char name[320];
+            snprintf(name,sizeof(name),"/proc/self/fd/%d/%s",dirfd(bin),e->d_name);
+            int wd=ng_host_call(SYS_inotify_add_watch,fd,name,IN_ATTRIB|IN_DONT_FOLLOW|IN_MASK_CREATE,0,0);
+            if(wd>=0)count++;
+            else if(errno==ENOSPC)break;
+        }
+        close(fd);
+        closedir(bin);
+        if(!count){errno=EACCES;return -1;}
+        measured=count;
+    }
+    int fd=ng_host_call(SYS_memfd_create,"ng-watch-capacity",MFD_CLOEXEC|MFD_ALLOW_SEALING,0,0,0);
+    if(fd<0)return -1;
+    if(dprintf(fd,"%d\n",measured)<0 ||
+       fcntl(fd,F_ADD_SEALS,F_SEAL_WRITE|F_SEAL_GROW|F_SEAL_SHRINK|F_SEAL_SEAL))
+        return ng_finish(fd,-1);
+    char name[64];
+    snprintf(name,sizeof(name),"/proc/self/fd/%d",fd);
+    return ng_finish(fd,ng_store_open(AT_FDCWD,name,O_RDONLY|O_CLOEXEC));
+}
+#endif
 static long ng_static_request(int listener, struct seccomp_notif *q, unsigned *flags,const char *executable) {
     const int nr=q->data.nr;
     const __u64 *a=q->data.args;
@@ -2376,6 +2418,9 @@ static long ng_static_request(int listener, struct seccomp_notif *q, unsigned *f
                 data = openat(base, path, a[2]|(rooted?O_NOFOLLOW:0), a[3]);
         }
 #ifndef NG_SCOPED_ABI
+        if(data<0 && errno==EACCES && !rooted && !job &&
+           !strcmp(path,"/proc/sys/fs/inotify/max_user_watches") &&
+           !(a[2]&(O_ACCMODE|O_PATH|O_CREAT|O_TRUNC|O_DIRECTORY)))data=ng_watch_capacity();
         /* NG build jobs have no host cgroup. Its counters are absent. */
         if(data<0 && errno==EACCES && ng_mount_enabled && !rooted &&
            !strncmp(path,"/sys/fs/cgroup/docker/buildkit/",sizeof("/sys/fs/cgroup/docker/buildkit/")-1) &&
@@ -2616,15 +2661,23 @@ static int ng_static_start(const char *executable, int copy, const char *go_imag
     unsigned char traced=0;
     if(child) {
         close(pair[1]);
+#ifdef NG_SCOPED_ABI
         int events=direct_go?ng_go_signals():-1;
+#else
+        // 普通静态 ELF 也需要处理监听路径，但不启用 Go 的 exec 和网络分支。
+        int events=ng_go_signals();
+#endif
 #ifndef NG_SCOPED_ABI
         // 在监督器自己的进程中记录，避免多个并发 exec 互相改变预加载策略。
         ng_musl_tun_session=direct_go && ng_musl_tun_available(executable);
-        if(direct_go) ng_close_launch_channels(pair[0]);
+        // JVM 等启动器以 CLOEXEC 管道的 EOF 确认 exec 成功。监督器不执行
+        // exec，若保留写端，父进程会一直等到静态子程序退出才返回。
+        ng_close_launch_channels(pair[0]);
         if(events>=0 && ng_go_attach(child)==0) {
             char guest[PATH_MAX];
-            const char *path=guest_path_of_host_dir(go_image,guest,sizeof(guest));
-            if(ng_go_record(child,path?path:go_image)) _exit(125);
+            const char *image=direct_go?go_image:executable;
+            const char *path=guest_path_of_host_dir(image,guest,sizeof(guest));
+            if(ng_go_record(child,path?path:image)) _exit(125);
             traced=1;
         }
 #endif
@@ -2637,7 +2690,7 @@ static int ng_static_start(const char *executable, int copy, const char *go_imag
     if (copy >= 0) close(copy);
     prctl(PR_SET_PDEATHSIG,SIGKILL);
     if(recv(pair[1],&traced,1,0)!=1) _exit(125);
-    int fd=ng_listener(traced);
+    int fd=ng_listener(traced && direct_go,traced);
     if(fd<0 || ng_pass_listener(pair[1],fd)) { perror("NG static listener"); _exit(125); }
     close(fd);
     close(pair[1]);
