@@ -321,6 +321,14 @@ static int ng_follow(int dir, const char *path, char guest[32]) {
     return 0;
 }
 
+/* 2026-12：ng_native_access 已对同一路径做过 newfstatat。复用本次类型判断，
+ * 仍以 O_DIRECTORY 打开后 fstat 的对象、属主和 ACL 为准，避免目录被替换后沿用旧权限。 */
+static int ng_pin_directory(int dir,const char *host,int flags,struct stat *st) {
+    int fd=ng_store_open(dir,host,O_DIRECTORY|O_CLOEXEC|((flags & AT_SYMLINK_NOFOLLOW)?O_NOFOLLOW:0));
+    if (fd>=0 && (ng_host_call(SYS_fstat,fd,st,0,0,0) || ng_dir_meta(fd,st))) return ng_finish(fd,-1);
+    return fd;
+}
+
 /* -2 delegates a non-directory to the next resolver. Once a guest
  * directory was identified, errors must not expose host uid or mode. */
 static int ng_directory(int dir,const char *path,int flags,struct stat *st) {
@@ -328,12 +336,11 @@ static int ng_directory(int dir,const char *path,int flags,struct stat *st) {
     const char *host=ng_host(dir,path,buf);
     if (!host || ng_host_call(SYS_newfstatat,dir,host,st,flags & AT_SYMLINK_NOFOLLOW,0)
             || !S_ISDIR(st->st_mode)) return -2;
-    int fd=ng_store_open(dir,host,O_DIRECTORY|O_CLOEXEC|((flags & AT_SYMLINK_NOFOLLOW)?O_NOFOLLOW:0));
-    if (fd>=0 && (ng_host_call(SYS_fstat,fd,st,0,0,0) || ng_dir_meta(fd,st))) return ng_finish(fd,-1);
-    return fd;
+    return ng_pin_directory(dir,host,flags,st);
 }
 
-static int ng_native_access(int dir, const char *path, int mode) {
+/* 返回负值为失败，0 继续后续原生处理，1 表示本次 access 已得到最终结果。 */
+static int ng_native_access_result(int dir, const char *path, int mode, int query) {
     if (!geteuid() || !path || !*path) return 0;
     char buf[PATH_MAX];
     const char *host = ng_host(dir, path, buf);
@@ -342,13 +349,29 @@ static int ng_native_access(int dir, const char *path, int mode) {
     if (ng_host_call(SYS_newfstatat, dir, host, &st, 0, 0)) return 0;
     if (!S_ISREG(st.st_mode) && !S_ISDIR(st.st_mode)) return 0;
     if (S_ISDIR(st.st_mode)) {
-        int fd=ng_directory(dir,path,0,&st);
+        int fd=ng_pin_directory(dir,host,0,&st);
         if (fd<0) return -1;
-        return ng_finish(fd,ng_dir_permit(fd,&st,mode));
+        int rc=ng_finish(fd,ng_dir_permit(fd,&st,mode));
+#ifdef NG_SCOPED_ABI
+        /* 2026-12：GTK 会探测大批资源目录。access 对同一直接目录的 fstatat
+         * 只会再次经 ng_directory 打开它；此处已有本次调用的代理 stat、目录 FD
+         * 核实及 ACL 判定。仅结束无标志、绝对且未重映射的查询。非目录、命名空间
+         * 视图、重定向及实际 open 仍走完整路径，决不跨请求保留许可或返回缓存 FD。 */
+        if (!rc && query && !ng_status_origin && ng_display_session &&
+            (!strncmp(path,"/usr/share/",11) || !strncmp(path,"/usr/local/share/",17)) &&
+            !strstr(path,"/..") && !strcmp(host+g_ddnatv_root_len,path)) return 1;
+#else
+        (void)query;
+#endif
+        return rc;
     }
     st.st_uid = 0;
     st.st_gid = 0;
     return ng_permit(&st, mode);
+}
+
+static int ng_native_access(int dir, const char *path, int mode) {
+    return ng_native_access_result(dir,path,mode,0);
 }
 
 static int ng_parent_write(int dir, const char *path) {

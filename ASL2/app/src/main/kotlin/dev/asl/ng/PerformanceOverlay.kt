@@ -105,8 +105,10 @@ internal class PerformanceOverlay(
     }
 
     private fun render() {
-        info.text = if (compact) firstLine else firstLine + details
-        info.contentDescription = info.text.toString() + if (compact) "，点按展开" else "，点按收起"
+        val text = if (compact) firstLine else firstLine + details
+        if (text != info.text) info.text = text
+        val description = text + if (compact) "，点按展开" else "，点按收起"
+        if (description != info.contentDescription) info.contentDescription = description
     }
 
     fun start() {
@@ -124,17 +126,20 @@ internal class PerformanceOverlay(
         val meter = GuestPerformance()
         worker.post(object : Runnable {
             override fun run() {
-                val reading = meter.sample()
-                try {
-                    manager?.getMemoryInfo(memory)
-                } catch (_: RuntimeException) {
-                    memory.availMem = 0
+                val expanded = !compact
+                val reading = meter.sample(expanded)
+                if (expanded) {
+                    try {
+                        manager?.getMemoryInfo(memory)
+                    } catch (_: RuntimeException) {
+                        memory.availMem = 0
+                    }
                 }
-                val rss = if (reading.rssBytes() < 0) "—" else "${reading.rssBytes() / 1048576} MiB"
-                val free = if (memory.availMem <= 0) "—" else String.format(Locale.ROOT, "%.1f GiB", memory.availMem / 1073741824.0)
+                val pss = if (reading.pssBytes() < 0) "—" else "${reading.pssBytes() / 1048576} MiB"
+                val free = if (!expanded || memory.availMem <= 0) "—" else String.format(Locale.ROOT, "%.1f GiB", memory.availMem / 1073741824.0)
                 val cpu = if (reading.cpuPercent() < 0) "—" else "${reading.cpuPercent().roundToInt()}%"
                 // 图形内存由系统汇总。收起时或已有 GPU 百分比时避免不必要的进程内存查询。
-                val graphics = if (!compact && reading.gpuPercent() < 0)
+                val graphics = if (expanded && reading.gpuPercent() < 0)
                     meter.compositorGraphicsBytes(manager) else -1L
                 val gpu = when {
                     reading.gpuPercent() >= 0 -> "${reading.gpuPercent()}%"
@@ -151,7 +156,7 @@ internal class PerformanceOverlay(
                     lastTime = now
                     val model = WaylandCompositor.compositorGpu?.substringBefore(" MC")?.take(18)?.plus(" ") ?: ""
                     firstLine = "FPS $fps   CPU $cpu"
-                    details = "\nGPU $model$gpu\nRSS $rss  可用 $free"
+                    details = if (expanded) "\nGPU $model$gpu\nPSS $pss  可用 $free" else ""
                     render()
                     // 前一帧采样已经显示才继续，主线程繁忙时也不会积压刷新任务。
                     worker.postDelayed(this, 1000)

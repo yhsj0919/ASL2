@@ -948,10 +948,15 @@ fileops.write_text(source.replace(copy_link, """int link_error = errno;
             return ng_root_link(olddirfd, oldpath, newdirfd, newpath);
         errno = link_error;
         """ + copy_link))
+# 2026-12：上游 access 已委托 faccessat。两个入口都注入父目录搜索和 ACL
+# 会使 GTK 启动时对上千个资源目录重复做同一遍检查。统一在 faccessat 处理，
+# access 只保留命名空间观察。若上游改写委托，先停止生成，避免漏掉访问检查。
+if fileops.read_text().count("return faccessat(AT_FDCWD, pathname, mode, 0);") != 1:
+    raise ValueError("NativeGuest access delegation changed")
 for name in ["chmod", "fchmodat", "faccessat"]:
     directory = "AT_FDCWD" if name == "chmod" else "dirfd"
     socket_flags = "flags" if name == "fchmodat" else "0"
-    check = ("if (ng_native_access(dirfd, pathname, mode)) return -1;" if name == "faccessat"
+    check = ("int result=ng_native_access_result(dirfd, pathname, mode, !flags);\n    if (result) return result < 0 ? -1 : 0;" if name == "faccessat"
              else """struct stat ds={0};
     int dfd=ng_directory(""" + directory + """,pathname,0,&ds);
     if (dfd==-1) return -1;
@@ -976,28 +981,20 @@ for name in ["chmod", "fchmodat", "faccessat"]:
     inject("fileops", name, f"""if (ng_search({directory}, pathname, 0)) return -1;
     char guest[32];
     if (ng_follow({directory}, pathname, guest)) pathname = guest;
-    if (ng_path(pathname)) return """ + ("access(pathname, mode);" if name == "faccessat" else "ng_guest_mode(pathname, mode);") + "\n    " + check)
-inject("fileops", "access", """if (ng_search(AT_FDCWD, pathname, 0)) return -1;
-    char guest[32];
-    if (ng_follow(AT_FDCWD, pathname, guest)) pathname = guest;
-    if (ng_path(pathname)) return ng_guest_access(pathname, mode);
-    if (ng_native_access(AT_FDCWD, pathname, mode)) return -1;""")
-
-for name in ("access", "faccessat"):
-    directory, flags = ("AT_FDCWD", "0") if name == "access" else ("dirfd", "flags")
-    inject("fileops", name, f"""#ifdef NG_SCOPED_ABI
-    if (!ng_status_origin) {{
+    if (ng_path(pathname)) return """ + ("ng_guest_access(pathname, mode);" if name == "faccessat" else "ng_guest_mode(pathname, mode);") + "\n    " + check)
+inject("fileops", "faccessat", """#ifdef NG_SCOPED_ABI
+    if (!ng_status_origin) {
         char device_path[PATH_MAX];
         const char *node;
         int lease = ng_device_lookup(pathname, device_path, &node);
         if (lease == -1) return -1;
         if (!lease) return call_orig_syscall(SYS_faccessat2, AT_FDCWD, (unsigned long)node,
-                                             mode, {flags}, 0, 0);
-        int proc = ng_ns_access({directory}, pathname, mode, {flags});
+                                             mode, flags, 0, 0);
+        int proc = ng_ns_access(dirfd, pathname, mode, flags);
         if (proc != -2) return proc;
         proc = ng_map_access(pathname, mode);
         if (proc != -2) return proc;
-    }}
+    }
 #endif
 """)
 # Record the actual result returned by the scoped descriptor lookup.

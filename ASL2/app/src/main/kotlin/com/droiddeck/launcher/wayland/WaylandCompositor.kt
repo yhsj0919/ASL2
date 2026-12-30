@@ -47,8 +47,9 @@ object WaylandCompositor {
     @JvmStatic private fun onGameSurface(title: String?, gpu: String?) {
         compositorGpu = gpu?.takeIf { it.isNotBlank() }
     }
-    @JvmStatic private fun onGameFrame() = Unit
-    @JvmStatic private fun onCompositorFrame() = Unit
+    @Volatile internal var frameListener: Runnable? = null
+    @JvmStatic private fun onGameFrame() { frameListener?.run() }
+    @JvmStatic private fun onCompositorFrame() { frameListener?.run() }
     @JvmStatic private fun onGameProgram(pid: Int, name: String?) = Unit
     @JvmStatic private fun onPointerLock(locked: Boolean, x: Int, y: Int) = Unit
     @JvmStatic private external fun nativeSetClipboardText(utf8: ByteArray)

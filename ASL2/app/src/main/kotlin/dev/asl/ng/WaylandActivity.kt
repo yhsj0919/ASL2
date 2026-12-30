@@ -8,6 +8,7 @@ import android.view.Choreographer
 import android.view.SurfaceHolder
 import android.view.SurfaceView
 import com.droiddeck.launcher.wayland.WaylandCompositor
+import dev.asl.ng.runtime.GuestFramePacer
 import java.io.File
 import java.nio.file.Files
 import java.nio.file.StandardCopyOption
@@ -45,6 +46,7 @@ abstract class WaylandActivity : ComponentActivity(), SurfaceHolder.Callback, Ch
     }
 
     @JvmField protected var running = false
+    private var desktopPacer: GuestFramePacer? = null
 
     override fun onCreate(state: Bundle?) {
         super.onCreate(state)
@@ -87,6 +89,7 @@ abstract class WaylandActivity : ComponentActivity(), SurfaceHolder.Callback, Ch
     override fun surfaceCreated(holder: SurfaceHolder) = Unit
 
     override fun surfaceChanged(holder: SurfaceHolder, format: Int, width: Int, height: Int) {
+        desktopPacer?.onActivity()
         WaylandCompositor.nativeResizeOutput(width, height)
         if (running) return
         WaylandCompositor.nativeSetSessionDpi(sessionDpi())
@@ -102,6 +105,11 @@ abstract class WaylandActivity : ComponentActivity(), SurfaceHolder.Callback, Ch
             WaylandCompositor.nativeSetSurface(holder.surface)
         }
         owner = this
+        if (nestedOutput()) {
+            val clock = GuestFramePacer(this)
+            desktopPacer = clock
+            WaylandCompositor.frameListener = Runnable { clock.onActivity() }
+        }
         WaylandCompositor.nativeSetRenderOnCommit(true)
         running = true
         connected(socketDirectory)
@@ -109,18 +117,26 @@ abstract class WaylandActivity : ComponentActivity(), SurfaceHolder.Callback, Ch
         Choreographer.getInstance().postVsyncCallback(this)
     }
 
+    override fun onUserInteraction() {
+        super.onUserInteraction()
+        desktopPacer?.onActivity()
+    }
+
     override fun onVsync(data: Choreographer.FrameData) {
         if (!running || owner !== this) return
-        WaylandQaActivity.tagFrame(data.preferredFrameTimeline.vsyncId)
+        val clock = desktopPacer
+        WaylandQaActivity.tagFrame(if (clock?.scheduleNext() == true) 0L else data.preferredFrameTimeline.vsyncId)
         WaylandCompositor.nativeVsync(data.frameTimeNanos)
-        Choreographer.getInstance().postVsyncCallback(this)
+        if (clock == null) Choreographer.getInstance().postVsyncCallback(this)
     }
 
     override fun surfaceDestroyed(holder: SurfaceHolder) {
         if (!running) return
         running = false
-        Choreographer.getInstance().removeVsyncCallback(this)
+        desktopPacer?.stop() ?: Choreographer.getInstance().removeVsyncCallback(this)
+        desktopPacer = null
         if (owner === this) {
+            WaylandCompositor.frameListener = null
             owner = null
             WaylandCompositor.nativeSetSurface(null)
         }
