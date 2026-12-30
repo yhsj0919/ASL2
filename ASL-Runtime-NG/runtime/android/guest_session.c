@@ -114,6 +114,24 @@ static int terminate_children(int sig) {
     return 0;
 }
 
+// SO_PEERCRED 的普通用户映射必须有内核会话归属。不能接受调用方传来的
+// SID，也不能依赖发行版安装 setsid 或通过 Bash、X11、输入法入口启动。
+// 终端由 JNI 创建，保留其控制终端和作业控制。管道入口单独建立会话。
+static int prepare_unix_session(int ordinary) {
+    if (unsetenv("NG_UNIX_SESSION") < 0) return -1;
+    const char *uid = getenv("NG_UID");
+    if (!ordinary || !uid || !*uid || !strcmp(uid, "0")) return 0;
+    pid_t sid = getsid(0);
+    if (sid < 0) return -1;
+    if (sid != getppid() || !isatty(STDIN_FILENO)) {
+        sid = setsid();
+        if (sid < 0) return -1;
+    }
+    char value[32];
+    snprintf(value, sizeof(value), "%d", sid);
+    return setenv("NG_UNIX_SESSION", value, 1);
+}
+
 static int restore_guest_environment(void) {
     const char *preload = getenv("NG_SESSION_LD_PRELOAD");
     const char *libraries = getenv("NG_SESSION_LD_LIBRARY_PATH");
@@ -259,7 +277,8 @@ again:
         if (private_namespaces) close(lifetime[1]);
         signal(SIGINT, SIG_DFL);
         signal(SIGQUIT, SIG_DFL);
-        if ((private_namespaces || guard_host_broadcast() == 0) &&
+        if (prepare_unix_session(!restricted && !supervised && !service) == 0 &&
+            (private_namespaces || guard_host_broadcast() == 0) &&
             (!supervised || await_tree(ports[1]) == 0) &&
             (!private_namespaces || guard_namespace_init(lifetime[0]) == 0) &&
             sigprocmask(SIG_SETMASK, &previous, NULL) == 0 &&

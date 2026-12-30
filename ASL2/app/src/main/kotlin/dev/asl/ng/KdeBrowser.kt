@@ -3,7 +3,7 @@ package dev.asl.ng
 import android.util.Log
 import dev.asl.ng.runtime.Fusion
 import dev.asl.ng.runtime.GuestExecution
-import dev.asl.ng.runtime.LinuxSpace
+
 import java.io.File
 import java.util.concurrent.Executors
 import java.util.concurrent.ConcurrentHashMap
@@ -14,25 +14,16 @@ internal class KdeBrowser(private val dir: File, private val runtime: Fusion, pr
                          private val video: Map<String, String>, private val token: String,
                          private val trace: Boolean) : AutoCloseable {
     companion object {
-        fun prepare(space: LinuxSpace, dir: File): String? {
-            // 旧空间副本可能留下指向原空间的绝对链接。可选的浏览器启动器不能
-            // 跨根目录读取，也不能因为文件缺失或不可读而中断整个桌面登录。
-            if (!space.hasExecutable("/usr/bin/google-chrome-stable")) return null
-            val desktop = "google-chrome.desktop"
-            val entry = try {
-                space.readTextLines("/usr/share/applications/$desktop", 262144).joinToString("\n", postfix = "\n")
-            } catch (_: java.io.IOException) {
-                return null
+        fun prepare(context: android.content.Context, dir: File): String? {
+            // 桌面启动后才安装浏览器也要走同一条受监督启动路径。
+            context.assets.open("kde/browser-entry.py").use { input ->
+                File(dir, "browser-entry.py").outputStream().use { input.copyTo(it) }
             }
             val token = java.util.UUID.randomUUID().toString()
             File(dir, "kde-browser").writeText("""
                 set -eu
                 printf 'ASL_KDE_BROWSER_$token:%s\n' "$(printf '%s\n' "${'$'}XDG_RUNTIME_DIR/${'$'}WAYLAND_DISPLAY" "${'$'}@" | base64 -w 0)" >&2
             """.trimIndent())
-            val apps = File(dir, "kde-data/applications")
-            apps.mkdirs()
-            File(apps, desktop).writeText(entry.replace(
-                "Exec=/usr/bin/google-chrome-stable", "Exec=/bin/bash /run/ng-display/kde-browser"))
             return token
         }
     }

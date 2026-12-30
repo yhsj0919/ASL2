@@ -30,7 +30,7 @@ class OpenFileActivity : ComponentActivity() {
                     .shortClassName.removePrefix(".")
                 val prefs = getSharedPreferences(localName, MODE_PRIVATE)
                 check(prefs.getString("selectedDistribution", "ubuntu") == "ubuntu") {
-                    "请先在 ASL2 选择支持融合应用的 Ubuntu 空间"
+                    "请先在看板选择支持融合应用的 Ubuntu 空间"
                 }
                 val number = prefs.getInt("selectedUbuntuSpace", 1)
                 val space = LinuxSpace(this@OpenFileActivity, number)
@@ -83,7 +83,7 @@ class OpenFileActivity : ComponentActivity() {
             ?.takeUnless { it == "application/octet-stream" || it.endsWith("/*") }
             ?: mimeForExtension(name.substringAfterLast('.').lowercase()).orEmpty()
         val app = associations.resolve(apps, mime, name)
-            ?: error("没有可打开此文件的 Linux 应用，请先在 ASL 设置关联")
+            ?: error("没有可打开此文件的 Linux 应用，请先在设置中关联默认应用")
         val source = checkNotNull(contentResolver.openInputStream(uri)) { "无法读取 Android 文件" }
         val path = source.use { associations.importDocument(name, it) }
         return Target(app, if (app.uriTarget()) Uri.Builder().scheme("file").authority("").path(path).build().toString() else path)

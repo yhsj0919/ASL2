@@ -8,7 +8,9 @@
     <uses-feature android:name="android.hardware.camera.any" android:required="false" />
     <uses-permission android:name="android.permission.POST_NOTIFICATIONS" />
     <application android:label="${aslLabel}" android:theme="@android:style/Theme.Material.NoActionBar"
+        android:icon="@mipmap/ic_asl_launcher" android:roundIcon="@mipmap/ic_asl_launcher"
         android:allowBackup="false">
+        <service android:name=".BackgroundSessionService" android:exported="false" />
         <service android:name=".CameraSessionService" android:exported="false" />
         <activity android:name=".OpenFileActivity" android:label="用 ${aslLabel} 打开"
             android:exported="true" android:excludeFromRecents="true" android:taskAffinity=""

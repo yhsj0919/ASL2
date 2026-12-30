@@ -145,6 +145,8 @@ internal object HomeScreen {
         installation: () -> Installation?,
         resetInstallation: () -> Unit,
     ): ComposeView = pageView(activity) {
+        // 首次引导属于应用，不属于空间。切换发行版、删除最后一个空间或恢复备份都不重放。
+        if (FirstLaunchEnvironment(activity, spaces.isNotEmpty())) return@pageView
         var message by remember(status) { mutableStateOf(status.text.toString()) }
         DisposableEffect(status) {
             val watcher = status.doAfterTextChanged { message = it?.toString().orEmpty() }
@@ -210,7 +212,7 @@ internal object HomeScreen {
                             Text("新建空间", Modifier.padding(start = 4.dp), color = colors.primary)
                         }
                     }
-                    if (progress == null && account == null && current != null && page in setOf(HomePage.APPLICATIONS, HomePage.DOCKER, HomePage.SETTINGS)) {
+                    if (progress == null && account == null && current != null && section != "环境检测" && page in setOf(HomePage.APPLICATIONS, HomePage.DOCKER, HomePage.SETTINGS)) {
                         val width = androidx.compose.ui.platform.LocalConfiguration.current.screenWidthDp
                         SpaceSwitch(current.title, ::switch, Modifier.widthIn(max = (width - 232).coerceIn(78, 180).dp))
                     }
@@ -277,12 +279,21 @@ internal object HomeScreen {
                             }
                         page == HomePage.SETTINGS && section == "软件源管理" && current != null ->
                             AptSourceSettings(current.space, main)
+                        page == HomePage.SETTINGS && section == "环境检测" ->
+                            EnvironmentCheck(activity, main)
                         page == HomePage.SETTINGS -> LazyColumn(
                             main, state = settingsScroll, contentPadding = PaddingValues(start = 20.dp, end = 20.dp, bottom = 40.dp),
                             verticalArrangement = Arrangement.spacedBy(16.dp)
                         ) {
-                            settings.filter { it.actions.isNotEmpty() }.forEach { group ->
-                                item {
+                            // 宿主设置对所有空间生效，首次导入前也应能从设置里重新检测。
+                            item {
+                                Card(Modifier.fillMaxWidth()) {
+                                    AssociationRow("环境检测", "›") { section = "环境检测" }
+                                }
+                            }
+                            settings.filter { it.actions.isNotEmpty() || it.title == "图形渲染" }.forEach { group ->
+                                // 正式包不显示 XWayland 维护，仍保留渲染选择、窗口与触屏选项。
+                                if (current != null || group.actions.isNotEmpty()) item {
                                     SettingsGroup(group.title) {
                                         if (current != null && group.title == "设备互通") DeviceSettings(current.space)
                                         if (current != null && group.title == "图形渲染") GraphicsSetting(current.space) { section = "应用渲染" }
@@ -292,7 +303,7 @@ internal object HomeScreen {
                                                 AssociationRow("软件源管理", "›") { section = "软件源管理" }
                                             }
                                         }
-                                        ActionCard(group.actions)
+                                        if (group.actions.isNotEmpty()) ActionCard(group.actions)
                                     }
                                 }
                                 if (group.title == "设备互通") item { SettingsGroup("存储与 USB") {

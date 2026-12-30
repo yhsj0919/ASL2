@@ -28,10 +28,7 @@ static int ng_unix_descendant(pid_t child, pid_t supervisor) {
     return 0;
 }
 
-static int ng_unix_daemon_peer(pid_t sid, pid_t peer) {
-    if (!getuid() || geteuid() != getuid() || getegid() != getgid() ||
-            getsid(sid) != sid || !g_ddnatv_root_len) return 0;
-    pid_t supervisor = ng_unix_parent(sid);
+static int ng_unix_is_supervisor(pid_t supervisor) {
     if (supervisor <= 1) return 0;
     // 不凭相同的 Android UID、进程名或调用者提供的 SID 推断身份。
     // 必须能证明发起方和接收方均归属此包中同一个 libngsession 进程。
@@ -42,8 +39,19 @@ static int ng_unix_daemon_peer(pid_t sid, pid_t peer) {
     if (!base || n <= 0 || n >= (long)sizeof(exe)) return 0;
     exe[n] = 0;
     size_t dir = (size_t)(base - g_exec_loader) + 1;
-    if (strncmp(exe, g_exec_loader, dir) || strcmp(exe + dir, "libngsession.so") ||
-            !ng_unix_descendant(getpid(), supervisor) || !ng_unix_descendant(peer, supervisor)) return 0;
+    return (size_t)n > dir && !strncmp(exe, g_exec_loader, dir) &&
+            !strcmp(exe + dir, "libngsession.so");
+}
+
+static int ng_unix_daemon_peer(pid_t sid, pid_t peer) {
+    if (!getuid() || geteuid() != getuid() || getegid() != getgid() ||
+            getsid(sid) != sid || !g_ddnatv_root_len) return 0;
+    // PTY 的会话首进程就是监督器，管道入口则是其直接子进程。
+    // 保留控制终端，避免转交 PTY 被系统拒绝或中断前台作业。
+    pid_t supervisor = ng_unix_is_supervisor(sid) ? sid : ng_unix_parent(sid);
+    if (!ng_unix_is_supervisor(supervisor) || !ng_unix_descendant(getpid(), supervisor) ||
+            !ng_unix_descendant(peer, supervisor)) return 0;
+    char path[64];
     // 普通单账号图形树仅转换同空间、同批次、同非特权账户。缺少身份时
     // 保留内核结果。受监督进程树的身份仍由其专用后端负责。
     snprintf(path, sizeof(path), "/proc/%d/environ", peer);
@@ -67,7 +75,8 @@ static int ng_unix_daemon_peer(pid_t sid, pid_t peer) {
         if (!strncmp(s, "DDNATV_ROOT=", 12) && !strcmp(s + 12, g_ddnatv_root)) seen |= 32;
     }
     free(env);
-    return seen == 63 && ng_unix_parent(sid) == supervisor && ng_unix_descendant(peer, supervisor);
+    return seen == 63 && getsid(sid) == sid && (sid == supervisor || ng_unix_parent(sid) == supervisor)
+            && ng_unix_descendant(peer, supervisor);
 }
 #endif
 

@@ -48,15 +48,26 @@ class MainActivity : ComponentActivity() {
     }
 
     private class SpaceTerminal(val space: LinuxSpace.Id, context: MainActivity, launch: GuestExecution, events: SpaceEvents) {
+        // 终端可以跨页面重连。通知跟随 PTY 本身，不持有已断开的 Activity。
+        private val app = context.applicationContext
+        private val notice = BackgroundTask("终端")
         var onExit: ((GuestExecution.Outcome) -> Unit)? = null
         val terminal = UbuntuTerminal(context, launch) { outcome ->
+            notice.set(app, false)
             events.close()
             Log.i("NGGuest", "$space $outcome")
             if (sessions.exited(space, this)) onExit?.invoke(outcome)
         }
+
+        fun displayVisible(visible: Boolean) {
+            notice.set(app, !visible && sessions.find(space) === this && sessions.state(space) == SpaceSessions.State.ACTIVE)
+        }
     }
 
     private var attached: SpaceTerminal? = null
+    private var displayStarted = false
+    private val taskNotice = BackgroundTask("空间任务")
+    private var spaceWorker: Thread? = null
     private var installation by mutableStateOf<Installation?>(null)
 
     private fun installLine(line: String) {
@@ -186,6 +197,20 @@ class MainActivity : ComponentActivity() {
         }.apply()
     }
 
+    override fun onStart() {
+        super.onStart()
+        displayStarted = true
+        attached?.displayVisible(true)
+        taskNotice.set(this, false)
+    }
+
+    override fun onStop() {
+        displayStarted = false
+        attached?.displayVisible(false)
+        taskNotice.set(this, spaceWorker != null)
+        super.onStop()
+    }
+
     private fun begin(message: String, cancellable: Boolean = false, task: () -> Unit) {
         if (preparing) return
         preparing = true
@@ -213,10 +238,19 @@ class MainActivity : ComponentActivity() {
                 }
             } finally {
                 val finished = Thread.currentThread()
-                runOnUiThread { if (packageWorker.value === finished) packageWorker.value = null }
+                runOnUiThread {
+                    if (packageWorker.value === finished) packageWorker.value = null
+                    // 启动空间完成后可能立即接着准备终端，旧任务的回调不能撤销后一个任务。
+                    if (spaceWorker === finished) {
+                        spaceWorker = null
+                        taskNotice.set(this, false)
+                    }
+                }
             }
         }, "linux-space")
         if (cancellable) packageWorker.value = worker
+        spaceWorker = worker
+        taskNotice.set(this, !displayStarted)
         worker.start()
     }
 
@@ -310,6 +344,7 @@ class MainActivity : ComponentActivity() {
             .thenByDescending { it.state.isNotBlank() || SpaceEngine.owns(it.id) }
             .thenByDescending { it.id.distribution() != "ubuntu" }
             .thenByDescending { it.id.number() })
+        BackgroundTask.observeSpaces(applicationContext, currentCards.map { it.id }.toSet())
         val current = currentCards.firstOrNull { it.id == space?.id() }
         val workspaceSettings = space?.let { target ->
             listOf(action("初始化与修复") {
@@ -324,7 +359,8 @@ class MainActivity : ComponentActivity() {
             })
         }.orEmpty()
         val graphicsSettings = buildList {
-            add(action("XWayland 维护") { showXWaylandMaintenance() })
+            // NG 自动校验和准备共享组件，手动回退只用于独立验收。
+            if (isAcceptancePackage) add(action("XWayland 维护") { showXWaylandMaintenance() })
         }
         val deviceTests = space?.takeIf { isAcceptancePackage }?.let { target ->
             fun openDevice(type: Class<*>) {
@@ -977,6 +1013,7 @@ class MainActivity : ComponentActivity() {
 
     private fun attachTerminal(label: String, entry: SpaceTerminal, started: Long, reconnect: Boolean) {
         attached = entry
+        entry.displayVisible(displayStarted)
         entry.onExit = { outcome -> detachTerminal(); showHome("$label 终端${describeGuestOutcome(outcome)}") }
         entry.terminal.attach(this) {}
         val view = entry.terminal.view
@@ -1021,7 +1058,11 @@ class MainActivity : ComponentActivity() {
     }
 
     private fun detachTerminal() {
-        attached?.let { it.onExit = null; it.terminal.detach() }
+        attached?.let {
+            it.onExit = null
+            it.terminal.detach()
+            it.displayVisible(false)
+        }
         attached = null
     }
 

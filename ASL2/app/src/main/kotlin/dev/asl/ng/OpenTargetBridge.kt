@@ -41,7 +41,9 @@ internal class OpenTargetBridge(
             val listener = LocalServerSocket(socket)
             server = listener
             Thread({ receive(listener, uid) }, "fusion-open-target").start()
-            mapOf("ASL_OPEN_SOCKET" to socket, "XDG_CURRENT_DESKTOP" to "ASL")
+            // xdg-utils 不认识 ASL，每次查询会探测 D-Bus 和 X11。明确使用通用
+            // 后端，保留 ASL 的 MIME 优先级和原版工具的写入、回读、失败回滚。
+            mapOf("ASL_OPEN_SOCKET" to socket, "XDG_CURRENT_DESKTOP" to "ASL", "DE" to "generic")
         } catch (error: IOException) {
             Log.w("NGOpen", "跨窗口转发不可用", error)
             close()

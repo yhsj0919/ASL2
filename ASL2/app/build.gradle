@@ -19,16 +19,16 @@ android {
   manifestPlaceholders.terminalQaExported = (providers.gradleProperty("ngApplicationId").orNull == "dev.asl.ng.acceptance").toString()
   minSdk 35
   targetSdk 35
-  versionCode 3
-  versionName '0.2.1'
+  versionCode 8
+  versionName '0.2.6'
   manifestPlaceholders.aslLabel = 'ASL2'
   resValue 'string', 'image_catalog_url', providers.gradleProperty('ngImageCatalogUrl').getOrElse('')
  }
- // 验收包也使用同一个入口。只有正式 ID 的 Release 构建可以标为正式版。
+ // 仅正式包沿用旧版显示名，避免在桌面上与独立测试包混淆。
  buildTypes {
   release {
    if (providers.gradleProperty('ngApplicationId').getOrElse('dev.asl2') == 'dev.asl2') {
-    manifestPlaceholders.aslLabel = 'ASL2 正式版'
+    manifestPlaceholders.aslLabel = 'Linux 子系统'
    }
   }
  }
@@ -74,7 +74,9 @@ android {
 // packages can test candidates, but a release must never bundle a candidate.
 def approved = [
  '../.stage/assets/asl-components/g2-mesa.bundle': '7b6c0870d934240d93a8b5102d4c63b0203dfd04e40a0def65e8ac30edca7a2a',
- '../../ASL-Runtime-NG/runtime/inode/jniLibs/arm64-v8a/libng-hook.so': '35b65b3e1a769ecbceef0471ceaebbae2113ae81c1de3620fb760a677cb12694',
+ // 终端和图形会话的身份映射必须成对更新。这里校验 strip 前的输入。
+ '../.stage/jniLibs/arm64-v8a/libngsession.so': '6bd1010a3f9dff7e89cb5ab5e61e320bb81a910b0d75f3f0491dda18abc33e09',
+ '../../ASL-Runtime-NG/runtime/inode/jniLibs/arm64-v8a/libng-hook.so': '66f98cf6e556efb2b75745f20be9eef48b1406949e89cbd58ca1780b0a0f9b2c',
  '../../ASL-Runtime-NG/runtime/inode/jniLibs/arm64-v8a/libng-sysv.so': 'e0df5e2b59173593dbe13ee75c28c57995dacb8716b72ce2316d0a57092a8ff6',
  '../../ASL-Runtime-NG/runtime/inode/jniLibs/arm64-v8a/libng-scoped.so': 'de4cbcb0331b544160eb29c5ab1768b0273561ba51593c344edc8cb49f63854e',
  // MUSL-04: 进程内模块与同批 NG hook 一起验收，缺失或替换时阻止发布。

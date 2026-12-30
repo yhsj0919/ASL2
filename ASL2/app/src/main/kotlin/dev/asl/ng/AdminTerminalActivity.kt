@@ -19,6 +19,8 @@ import top.yukonga.miuix.kmp.theme.darkColorScheme
 import top.yukonga.miuix.kmp.theme.lightColorScheme
 
 class AdminTerminalActivity : ComponentActivity() {
+    private val notice = BackgroundTask("终端")
+    private var displayStarted = false
     private var terminal: UbuntuTerminal? = null
     private val terminalView = mutableStateOf<View?>(null)
     private val status = mutableStateOf("root 管理终端")
@@ -54,10 +56,15 @@ class AdminTerminalActivity : ComponentActivity() {
                 if (isDestroyed || isFinishing) {
                     launch.discard()
                 } else {
-                    terminal = UbuntuTerminal(this, launch) { finish() }.also {
+                    terminal = UbuntuTerminal(this, launch) {
+                        notice.set(this, false)
+                        finish()
+                    }.also {
                         it.attach(this) {}
                         terminalView.value = it.view
                     }
+                    // 准备用户环境时可能已按下 Home，不能只依赖 onStop。
+                    notice.set(this, !displayStarted)
                 }
             }
         } catch (failure: Exception) {
@@ -65,7 +72,20 @@ class AdminTerminalActivity : ComponentActivity() {
         }
     }
 
+    override fun onStart() {
+        super.onStart()
+        displayStarted = true
+        notice.set(this, false)
+    }
+
+    override fun onStop() {
+        displayStarted = false
+        notice.set(this, terminal != null && !isFinishing)
+        super.onStop()
+    }
+
     override fun onDestroy() {
+        notice.set(this, false)
         terminal?.close()
         super.onDestroy()
     }

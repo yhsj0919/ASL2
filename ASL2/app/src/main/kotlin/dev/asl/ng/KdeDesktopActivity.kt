@@ -93,14 +93,16 @@ class KdeDesktopActivity : FusionActivity() {
             export XDG_CONFIG_DIRS="/opt/asl-kde/defaults:${'$'}{XDG_CONFIG_DIRS:-/etc/xdg}"
             if [ -f /run/ng-display/kde-browser ]; then
                 mkdir -p "${'$'}XDG_RUNTIME_DIR/kde-data/applications"
-                cat /run/ng-display/kde-data/applications/google-chrome.desktop > "${'$'}XDG_RUNTIME_DIR/kde-data/applications/google-chrome.desktop"
                 export XDG_DATA_DIRS="${'$'}XDG_RUNTIME_DIR/kde-data:${'$'}XDG_DATA_DIRS"
+                # 安装后由监听进程重建菜单，必须继承与 Plasma 相同的搜索路径。
+                python3 /run/ng-display/browser-entry.py || true
+                python3 /run/ng-display/browser-entry.py watch &
             fi
             mkdir -p "${'$'}HOME/.local/share/asl-kde/konsole"
             printf '[General]\nName=ASL\nCommand=/bin/bash --rcfile /opt/asl-kde/bashrc -i\nDirectory=%s\n' "${'$'}HOME" > "${'$'}HOME/.local/share/asl-kde/konsole/ASL.profile"
             /bin/bash /opt/asl-kde/update-launchers.sh ||
                 printf '%s\n' 'ASL: could not update Plasma panel launchers' >&2
-            if [ -f /run/ng-display/kde-browser ]; then
+            if [ -f "${'$'}XDG_RUNTIME_DIR/kde-data/applications/google-chrome.desktop" ]; then
                 kbuildsycoca6 --noincremental || true
             fi
             if [ -z "${'$'}{ASL_SHARED_CAMERA:-}" ]; then

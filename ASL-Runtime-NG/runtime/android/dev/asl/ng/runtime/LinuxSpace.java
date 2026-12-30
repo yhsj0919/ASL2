@@ -843,6 +843,18 @@ public final class LinuxSpace {
         return withProcVersion(bindings + "|" + hostDiscoveryReport() + ":/run/asl-devices.json");
     }
 
+    // 直接调用加载器的工具也由 NG 绑定实际程序，避免验收入口自行维护内部变量。
+    // 独立音频探针只需要三个系统目录，不附带用户的共享存储授权。
+    public static void bindToolEnvironment(Map<String, String> environment, String executable) {
+        bindToolEnvironment(environment, executable, "/proc:/proc|/dev:/dev|/sys:/sys");
+    }
+
+    private static void bindToolEnvironment(Map<String, String> environment, String executable, String bindings) {
+        environment.put("DDNATV_REAL_EXE", executable);
+        environment.put("DDNATV_BINDS", bindings);
+        mapAudioEndpoint(environment);
+    }
+
     public static void mapAudioEndpoint(Map<String, String> environment) {
         String server = environment.get("PULSE_SERVER");
         if (server == null || !server.startsWith("unix:/")) return;
@@ -1244,9 +1256,7 @@ public final class LinuxSpace {
             environment.put(entry.substring(0, split), entry.substring(split + 1));
         }
         additions.forEach(environment::putIfAbsent);
-        environment.put("DDNATV_REAL_EXE", target.getPath());
-        environment.put("DDNATV_BINDS", withHostDiscovery(systemBinds()));
-        mapAudioEndpoint(environment);
+        bindToolEnvironment(environment, target.getPath(), withHostDiscovery(systemBinds()));
         environment.remove("NG_TUN_ENDPOINT");
         environment.remove("NG_TUN_AUTO");
         String network = "";

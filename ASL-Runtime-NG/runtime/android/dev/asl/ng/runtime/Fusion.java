@@ -249,7 +249,6 @@ public final class Fusion {
 
     private static final String X11_SESSION = """
         set -eu
-        if [[ "$0" == ng-x11-session ]]; then export NG_UNIX_SESSION=$$; fi
         export XAUTHORITY="$1/authority"
         export XENVIRONMENT="${XENVIRONMENT:-$1/xresources}"
         state="$1"
@@ -539,14 +538,7 @@ public final class Fusion {
                     "Xft.dpi: " + dpi + "\nXTerm*selectToClipboard: true\n"
                     + "XTerm*faceName: monospace:lang=zh-cn\n");
             cmd.addAll(List.of("--noprofile", "--norc", "-c"));
-            // A private kernel session identifies the ordinary-user X11
-            // clients and their IM daemon without trusting an Android UID alone.
-            if (inputSocket != null && inside("/usr/bin/setsid").canExecute()) {
-                cmd.addAll(List.of("exec /usr/bin/setsid /bin/bash --noprofile --norc -c \"$@\"",
-                        "ng-x11", X11_SESSION, "ng-x11-session"));
-            } else {
-                cmd.addAll(List.of(X11_SESSION, "ng-x11"));
-            }
+            cmd.addAll(List.of(X11_SESSION, "ng-x11"));
             cmd.add(GUEST_DISPLAY + "/" + authority.getName());
             cmd.add(target);
         } else if (interpreter.equals("/bin/bash") || interpreter.equals("/usr/bin/bash")) {
@@ -711,6 +703,20 @@ public final class Fusion {
         var request = !render.scoped() ? VideoRequest.AUTO
                 : render.chromium() ? VideoRequest.VA_API : VideoRequest.V4L2_M2M;
         var client = clientEnvironment.prepare(request);
+        // 嵌套桌面本身使用 Wayland，但会在桌面内再启动 XWayland 和依赖
+        // ftok/semop 的 Qt 辅助进程。它们绕过了上面的 X11 启动脚本。
+        // 与 X11 入口共用同空间同用户的 IPC 租约，不能让运行时目录和临时目录
+        // 共用生命周期。保留自定义临时目录和受监督树的 IPC 语义。
+        if (!x11 && !scoped && uid > 0 && resources.runtime != null
+                && "1".equals(client.get("NG_NESTED_OUTPUT"))
+                && !client.containsKey("TMPDIR") && "/tmp".equals(env.getOrDefault("TMPDIR", "/tmp"))
+                && !MuslBridge.required(space.guestRoot().toPath())) {
+            resources.ipc = GuestIpcDirectory.acquire(space, Math.toIntExact(uid), Integer.parseInt(env.get("NG_GID")));
+            env.put("TMPDIR", resources.ipc.path);
+            // 初始动态加载器早于路径钩子，不能在这里使用 /run 中的客体别名。
+            String sysv = space.context().getApplicationInfo().nativeLibraryDir + "/libng-sysv.so";
+            env.put("LD_PRELOAD", env.get("LD_PRELOAD") + ":" + sysv);
+        }
         // 嵌套合成器要从 linux-dmabuf 的 dev_t 反查可用节点。只有此类会话需要
         // kbase 设备发现，不能影响软件选择、隔离进程或 X11 客户端。
         if (!x11 && !scoped && !software && "1".equals(client.get("NG_NESTED_OUTPUT"))

@@ -30,6 +30,7 @@ open class FusionActivity : WaylandActivity() {
         private val guestSlot = ReentrantLock()
         private const val MIB = 1024L * 1024L
         private const val MICROPHONE_PERMISSION = 75
+        private const val HOST_PRESENTED = 4 // 同一次 nativeHostFlags 快照中，本轮独立输出已提交。
     }
 
     class SecondWindow : FusionActivity()
@@ -56,6 +57,7 @@ open class FusionActivity : WaylandActivity() {
     private val primaryPane = X11Pane()
     private val x11Window get() = primaryPane.active
     private var x11Scene = false
+    private var sceneSince = -1L
     private val x11Windows = linkedMapOf<Long, X11Window>()
     private var serverFrame = false
     private var showStatusBar = false
@@ -74,6 +76,7 @@ open class FusionActivity : WaylandActivity() {
     private var worker: Thread? = null
     private var firstFrameRecorded = false
     private var windowLease: AutoCloseable? = null
+    private val windowNotice = BackgroundTask(if (this is KdeDesktopActivity) "桌面" else "融合应用")
 
     private fun recordFirstFrame(source: String) {
         val requested = intent.getLongExtra("requestedAtNanos", 0)
@@ -146,38 +149,86 @@ open class FusionActivity : WaylandActivity() {
     private inner class X11Window(val window: X11Pane.Window) : SurfaceHolder.Callback {
         val id = window.id
         val view = displaySettings.newSurface(this@FusionActivity, window.margin)
-        // 仅验收包计时，区分客体窗口出现和独立输出首次提交，不记录窗口标题。
-        var awaitingFrame = acceptance
-        val createdAt = if (awaitingFrame) SystemClock.elapsedRealtime() else 0L
+        private val createdAt = SystemClock.uptimeMillis()
+        var awaitingFrame = true
+            private set
+        private var attachedAt = 0L
+        // 有的 X11 客户端先映射启动弹窗，主窗在弹窗退出时才完成最大化重绘。
+        private val launchDialog = !window.dialog && x11Windows.values.any {
+            it.window.dialog && it.awaitingFrame
+        }
 
         init {
-            if (awaitingFrame) Log.i("NGWindow", "host=$id dialog=${window.dialog} frame=${window.serverFrame} size=${window.width}x${window.height}")
-            view.setZOrderMediaOverlay(window.dialog)
+            if (acceptance) Log.i("NGWindow", "host=$id dialog=${window.dialog} frame=${window.serverFrame} size=${window.width}x${window.height}")
+            // X11 映射早于独立输出首帧。主窗先让主题背景可见，避免刚创建的黑色
+            // SurfaceView 穿透。保留 VISIBLE 和完整布局，合成器仍能拿到 Surface。
+            // 透明弹窗沿用自己的阴影及混合方式，不遮住已显示的文档。
+            if (!window.dialog) view.alpha = 0f
+            // 启动图的透明边缘需要合成到宿主窗口上。主窗尚无可见帧时，
+            // media overlay 会把宿主挖空，透明区域只能看到更底层的内容。
+            if (window.dialog && window.margin > 0 && !x11OutputShown)
+                view.setZOrderOnTop(true)
+            else view.setZOrderMediaOverlay(window.dialog)
             view.holder.addCallback(this)
-            view.bindPointer(id)
+            view.bindPointer(id) { view.alpha != 0f }
             stage.addView(view, stage.indexOfChild(bar))
         }
 
+        fun checkPresentation(flags: Int, now: Long) {
+            if (!awaitingFrame || attachedAt == 0L) return
+            val submitted = flags and HOST_PRESENTED != 0
+            // bit 4 是瞬时值。从后台恢复时可能漏读，沿用合成器弹窗回退的 1.4 秒
+            // 上限，仅撤掉遮挡，不把超时记作提交成功。后续缺帧、转屏改尺寸均不重新遮挡。
+            if (!submitted && now - attachedAt < 1400L) return
+            // 启动时客户端可先用欢迎页的小缓冲提交，最大化后才有完整内容。
+            // 给首次 configure 留出交接时间。固定尺寸应用也必须能自行显示。
+            if (!window.dialog && now - attachedAt < 550L &&
+                (window.width < view.width || window.height < view.height)) {
+                if (launchDialog && x11Windows.values.any { it.window.dialog }) return
+                val size = Compositor.nativeHostSize(id, false)
+                if (displaySettings.viewPixels((size ushr 32).toInt()) < view.width ||
+                    displaySettings.viewPixels(size.toInt()) < view.height) {
+                    if (now - attachedAt < 220L) return
+                }
+            }
+            awaitingFrame = false
+            view.alpha = 1f
+            // 同时保持 View 树中的启动图高于延迟出现的“正在打开”文字。
+            if (window.dialog && !x11OutputShown && opening != null) view.bringToFront()
+            if (acceptance && submitted) {
+                Log.i("NGWindow", "host=$id presentedMs=${now - createdAt}")
+                recordFirstFrame("x11-presented")
+            }
+        }
+
+        fun pollNextFrame(now: Long) = awaitingFrame && now - createdAt < 500L
+
         override fun surfaceCreated(holder: SurfaceHolder) = Unit
-        override fun surfaceChanged(holder: SurfaceHolder, format: Int, width: Int, height: Int) =
+        override fun surfaceChanged(holder: SurfaceHolder, format: Int, width: Int, height: Int) {
+            if (attachedAt == 0L) attachedAt = SystemClock.uptimeMillis()
             Compositor.nativeHostWindow(id, holder.surface, width, height)
-        override fun surfaceDestroyed(holder: SurfaceHolder) = Compositor.nativeHostWindow(id, null, 0, 0)
+        }
+        override fun surfaceDestroyed(holder: SurfaceHolder) {
+            attachedAt = 0L
+            Compositor.nativeHostWindow(id, null, 0, 0)
+        }
     }
 
+    // 映射事件可能早于启动图和主窗的 Surface，且二者顺序不固定。
+    // lifetime.seen 用于退出判断，不能代替首次可见帧，否则启动图周围会闪黑。
+    private var x11OutputShown = false
     private val syncX11Windows = object : Runnable {
         override fun run() {
             if (stopped || !running) return
             val live = Compositor.nativeHostIds()
+            val now = SystemClock.uptimeMillis()
             var changed = false
             for (id in live) {
-                if (!firstFrameRecorded && Compositor.nativeHostPresented(id)) recordFirstFrame("x11-presented")
-                val decorations = Compositor.nativeHostFlags(id) and X11Pane.LAYOUT_FLAGS
+                val flags = Compositor.nativeHostFlags(id)
+                val decorations = flags and X11Pane.LAYOUT_FLAGS
                 val known = x11Windows[id]
                 if (known != null && !known.window.needsNewOutput(decorations)) {
-                    if (known.awaitingFrame && Compositor.nativeHostPresented(id)) {
-                        known.awaitingFrame = false
-                        Log.i("NGWindow", "host=$id presentedMs=${SystemClock.elapsedRealtime() - known.createdAt}")
-                    }
+                    known.checkPresentation(flags, now)
                     if (known.window.flags != decorations) {
                         known.window.flags = decorations
                         known.view.setZOrderMediaOverlay(known.window.dialog)
@@ -202,9 +253,14 @@ open class FusionActivity : WaylandActivity() {
                 entries.remove()
                 changed = true
             }
-            // An unparented startup dialog may be drawn only in the compositor
-            // scene. Expose it until a window has its own Android output.
-            val scene = live.isEmpty() && Compositor.nativeHasMappedToplevels()
+            // map 时已有顶层，但独立窗口列表可能在多帧后才发布。只在首次等待，
+            // 避免把空场景从 16 像素放大到全屏。无父窗的启动弹窗仍走原场景。
+            val standalone = live.isEmpty() && Compositor.nativeHasMappedToplevels()
+            if (!standalone) sceneSince = -1L else if (sceneSince < 0) sceneSince = now
+            // 冷启动时启动页可能比独立输出早 350ms 以上。只给没有独立输出
+            // 的首个场景设置兜底期限，收到真实窗口立即交接，后续重映射不延时。
+            val scene = standalone && (x11OutputShown || now - sceneSince >= 750L)
+            val x11ScenePending = standalone && !scene
             if (x11Scene != scene) {
                 x11Scene = scene
                 changed = true
@@ -213,7 +269,13 @@ open class FusionActivity : WaylandActivity() {
                 primaryPane.sync(x11Windows.values.map { it.window })
                 layoutWindow()
             }
-            stage.postDelayed(this, 60)
+            if (!x11OutputShown && (scene || (x11Windows.values.any { !it.awaitingFrame } &&
+                    x11Windows.values.none { !it.window.dialog && it.awaitingFrame }))) {
+                x11OutputShown = true
+                hideOpening()
+            }
+            if (x11ScenePending || x11Windows.values.any { it.pollNextFrame(now) }) stage.postOnAnimation(this)
+            else stage.postDelayed(this, 60)
         }
     }
 
@@ -354,12 +416,15 @@ open class FusionActivity : WaylandActivity() {
 
     override fun onStart() {
         super.onStart()
+        windowNotice.set(this, false)
         audioVisible = true
         sessionAudio?.visible(true)
         LinuxCamera.enter(this, intent.getIntExtra("space", -1), desktopDistro ?: if (x11) "ubuntu" else clipboardQaDistro ?: "ubuntu")
     }
 
     override fun onStop() {
+        // 分屏失焦或重建 Surface 时窗口仍可见，等整个显示进入后台再提示。
+        windowNotice.set(this, windowLease != null && !isFinishing)
         audioVisible = false
         LinuxCamera.leave(this)
         sessionAudio?.visible(false)
@@ -1004,19 +1069,28 @@ open class FusionActivity : WaylandActivity() {
                 return
             }
             if (mapped) {
-                opening?.let(stage::removeView)
-                opening = null
-            } else if (!lifetime.seen && opening == null && !displayOnlyQa && lifetime.waiting(now)) {
+                // X11 的 ID 只表示映射，遮罩由 syncX11Windows 在输出可见时撤掉。
+                if (!x11) hideOpening()
+            } else if (!lifetime.seen && !x11OutputShown && opening == null && !displayOnlyQa && lifetime.waiting(now)) {
                 opening = TextView(this@FusionActivity).apply {
                     text = "正在打开 $title…"
-                    setTextColor(android.graphics.Color.WHITE)
-                    setBackgroundColor(android.graphics.Color.BLACK)
+                    applyOpeningColors(FusionAppearance.isDark(this@FusionActivity))
                     gravity = Gravity.CENTER
                     stage.addView(this, FrameLayout.LayoutParams(-1, -1))
                 }
             }
             stage.postDelayed(this, 120)
         }
+    }
+
+    private fun hideOpening() {
+        opening?.let(stage::removeView)
+        opening = null
+    }
+
+    private fun TextView.applyOpeningColors(dark: Boolean) {
+        setTextColor(if (dark) android.graphics.Color.WHITE else android.graphics.Color.BLACK)
+        setBackgroundColor(FusionAppearance.chromeColor(dark))
     }
 
     private fun primaryExited() {
@@ -1129,7 +1203,7 @@ open class FusionActivity : WaylandActivity() {
                     else Fusion(space, SpaceInitialization.driverPolicy, selectedGraphics(space))
                     val token = if (this is KdeDesktopActivity && intent.getBooleanExtra("plasma", true)) {
                         KdeDesktopActivity.prepareSessionTools(this, space, dir)
-                        KdeBrowser.prepare(space, dir)
+                        KdeBrowser.prepare(this, dir)
                     } else null
                     runtime.start(command, dir, acceptance, x11 || desktopX11, inputSocket, sessionDpi(),
                         intent.getLongExtra("accountUid", -1)) {
@@ -1217,6 +1291,7 @@ open class FusionActivity : WaylandActivity() {
         updateSystemBars()
         val dark = FusionAppearance.isDark(this)
         stage.setBackgroundColor(FusionAppearance.chromeColor(dark))
+        opening?.applyOpeningColors(dark)
         if (x11 && compositorSession != null) Compositor.nativeDialogBackground(FusionAppearance.chromeColor(dark))
         adjacentPanel?.setBackgroundColor(FusionAppearance.chromeColor(dark))
         adjacentDivider?.setBackgroundColor(dividerColor(dark))
@@ -1401,6 +1476,7 @@ open class FusionActivity : WaylandActivity() {
     }
 
     override fun onDestroy() {
+        windowNotice.set(this, false)
         performance?.remove()
         performance = null
         stopped = true

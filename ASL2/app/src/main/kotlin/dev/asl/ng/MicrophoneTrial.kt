@@ -137,9 +137,7 @@ internal object MicrophoneTrial {
             it.substringBefore('=') to it.substringAfter('=')
         }
         environment.putAll(settings)
-        environment["DDNATV_REAL_EXE"] = program
-        environment["DDNATV_BINDS"] = "/proc:/proc|/dev:/dev|/sys:/sys"
-        LinuxSpace.mapAudioEndpoint(environment)
+        LinuxSpace.bindToolEnvironment(environment, program)
         return GuestExecution.start(context, LinuxSpace.Launch(launch.executable(), launch.cwd(),
             args.toTypedArray(), environment.map { (key, value) -> "$key=$value" }.toTypedArray()))
     }
