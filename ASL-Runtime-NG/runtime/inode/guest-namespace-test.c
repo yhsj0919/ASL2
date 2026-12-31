@@ -734,6 +734,7 @@ static int check_empty_root(const struct root_test *t) {
         must_deny(fchdir(t->etc_fd), "root_old_cwd") ||
         must_deny(stat("/proc", &st), "root_proc_stat") ||
         must_deny(open("/proc/self/status", O_RDONLY), "root_proc_status") ||
+        must_deny(open("/proc/self/stat", O_RDONLY), "root_proc_self_stat") ||
         must_deny(openat(t->proc_fd, "self/status", O_RDONLY), "root_old_proc") ||
         must_deny(chroot(".."), "root_widen") ||
         must_deny(open("/etc/os-release", O_RDONLY), "root_after_widen")) return 1;
@@ -854,6 +855,14 @@ static int check_filter_errors(void) {
     struct stat before;
     if (fd < 0 || fstat(fd, &before)) return failure("mode_fd", errno);
     if (fchmod(-1, 0600) != -1 || errno != EBADF) return failure("mode_control", errno);
+    // 同一个普通用户 FD 在安装过滤器前可设普通模式。过滤器拒绝后，
+    // 即使只想重复设置原值，也必须返回拒绝且不得变更客体元数据。
+    char file[] = "/tmp/ng-mode-XXXXXX";
+    int owned = mkstemp(file);
+    struct stat initial;
+    if (owned < 0 || unlink(file) || fchmod(owned, 0644) || fstat(owned, &initial) ||
+        initial.st_uid != geteuid() || (initial.st_mode & 07777) != 0644)
+        return failure("owned_mode_control", errno);
     struct sock_filter code[] = {
         BPF_STMT(BPF_LD | BPF_W | BPF_ABS, offsetof(struct seccomp_data, nr)),
         BPF_JUMP(BPF_JMP | BPF_JEQ | BPF_K, SYS_fchmod, 0, 1),
@@ -865,8 +874,12 @@ static int check_filter_errors(void) {
     struct stat st;
     if (fchmod(fd, (before.st_mode & 0777) ^ 0100) != -1 || errno != EPERM ||
         fchmod(-1, 0600) != -1 || errno != EPERM ||
+        fchmod(owned, 0644) != -1 || errno != EPERM ||
+        fchmod(owned, 0700) != -1 || errno != EPERM ||
+        fstat(owned, &st) || st.st_mode != initial.st_mode ||
         fstat(fd, &st) || st.st_mode != before.st_mode)
         return failure("mode_denial", EPROTO);
+    close(owned);
     close(fd);
     puts("kernel_fchmod=EBADF/EPERM mode_unchanged=ok");
     return 0;
@@ -1027,6 +1040,35 @@ static int check_resource(const char *root, const char *item, int allowed) {
     return 0;
 }
 
+// 普通运行时按最后一个 ')' 定位 comm 的末尾。逐列检查 RSS、客体关系和
+// 被隐藏的尾部字段，避免误把宿主 stat 整行或 statm 代作进程视图。
+static int check_self_stat(pid_t *number, pid_t parent) {
+    char data[1024], *tail = NULL;
+    if (read_text("/proc/self/stat", data, sizeof(data))) return 1;
+    char *end = strrchr(data, ')');
+    long id = strtol(data, &tail, 10);
+    if (id < 1 || id > INT_MAX || !end || strncmp(tail, " (", 2) || end < tail + 2 ||
+        end[1] != ' ' || !end[2] || end[3] != ' ' || strchr(data, '/'))
+        return failure("self_stat_header", EPROTO);
+    long long values[53] = {0};
+    tail = end + 4;
+    for (int i = 4; i <= 52; i++) {
+        char *next;
+        values[i] = strtoll(tail, &next, 10);
+        if (next == tail || *next != (i < 52 ? ' ' : '\n') || (i >= 25 && values[i]))
+            return failure("self_stat_columns", EPROTO);
+        tail = next + 1;
+    }
+    if (*tail || values[20] < 1 || values[23] < 1 || values[24] < 1 ||
+        values[24] > values[23] / sysconf(_SC_PAGESIZE))
+        return failure("self_stat_rss", EPROTO);
+    if ((parent > 0 && (values[4] != parent || id == parent)) ||
+        (getpgrp() == getpid() && values[5] != id))
+        return failure("self_stat_identity", EPROTO);
+    *number = (pid_t)id;
+    return 0;
+}
+
 static int check_task_list(void) {
     char path[96], data[128];
     pid_t self = getpid();
@@ -1044,12 +1086,19 @@ static int check_task_list(void) {
     unsigned long total, resident, shared;
     if (sscanf(data, "%lu %lu %lu", &total, &resident, &shared) != 3 ||
         !total || !resident || resident > total || shared > resident) return failure("statm", EPROTO);
+    pid_t number;
+    if (check_self_stat(&number, 0) ||
+        must_deny(open("/proc/self/stat", O_WRONLY), "self_stat_write")) return 1;
     pid_t child = fork();
     if (!child) {
         snprintf(path,sizeof(path),"/proc/%d/task",self);
         if (opendir(path) || (errno != ENOENT && errno != EACCES)) _exit(1);
         snprintf(path,sizeof(path),"/proc/%d/statm",self);
         if (open(path,O_RDONLY) >= 0 || (errno != ENOENT && errno != EACCES)) _exit(2);
+        snprintf(path,sizeof(path),"/proc/%d/stat",self);
+        if (must_deny(open(path,O_RDONLY), "stat_parent_denied")) _exit(3);
+        pid_t own;
+        if (check_self_stat(&own, number)) _exit(4);
         _exit(0);
     }
     return child < 0 ? failure("task_fork", errno) : exited(child, 0, "task_parent_denied");
@@ -1112,6 +1161,7 @@ static int metadata_trial(void) {
 
 int main(int argc, char **argv) {
     setvbuf(stdout, NULL, _IONBF, 0);
+    if (argc == 2 && !strcmp(argv[1], "--mode-filter")) return check_filter_errors();
     if (argc == 2 && !strcmp(argv[1], "--metadata")) return metadata_trial();
     if (verify_main_stack()) return 1;
     puts("initial_stack=ok");

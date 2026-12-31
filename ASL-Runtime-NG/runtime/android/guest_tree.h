@@ -11,6 +11,7 @@
 #include <sys/socket.h>
 #include <sys/un.h>
 #include <time.h>
+#include "../inode/static-entries.h"
 
 #define TREE_LOG(...) __android_log_print(ANDROID_LOG_INFO, "NGTree", __VA_ARGS__)
 #define NG_MAX_PID_DEPTH 32
@@ -73,6 +74,7 @@ struct ng_task {
     uint64_t network, user;
     unsigned mapped;
     struct ng_transition transition;
+    struct ng_directory_read directory;
     struct ng_pid_domain *children;
     struct ng_task *next;
 };
@@ -82,11 +84,15 @@ struct ng_tree {
     unsigned ns_created, ns_released, ns_exports, ns_deferred;
     unsigned fs_created, fs_released, fs_denied;
     int fs_listener, fs_display, child_audit;
-    struct ng_alias_snapshot *aliases;
+    struct ng_alias_loader aliases;
+    struct ng_alias_cursor count_cursor;
     struct stat proc_anchor;
     int ns_enabled, ns_dirty, ns_wait;
     uint64_t sequence;
     struct ng_task *tasks;
+    /* 2026-12：图形程序冷启动的同一批线程会触发数万次监督事件。
+     * 仅缓存本树内的存活任务，不缓存身份或权限决定。冲突时仍查完整链表。 */
+    struct ng_task *recent[256];
     unsigned births, execs, retired, pending;
     unsigned awaiting_exit;
     unsigned requested, committed, rolled_back, access_denied;
@@ -95,9 +101,19 @@ struct ng_tree {
     int64_t deadline;
 };
 
+static struct ng_task **task_slot(struct ng_tree *tree, pid_t tid) {
+    return &tree->recent[(unsigned)tid % (sizeof(tree->recent) / sizeof(tree->recent[0]))];
+}
+
 static struct ng_task *find_task(struct ng_tree *tree, pid_t tid) {
-    for (struct ng_task *t = tree->tasks; t; t = t->next)
-        if (t->tid == tid) return t;
+    struct ng_task **slot = task_slot(tree, tid);
+    if (*slot && (*slot)->tid == tid) return *slot;
+    for (struct ng_task *t = tree->tasks; t; t = t->next) {
+        if (t->tid == tid) {
+            *slot = t;
+            return t;
+        }
+    }
     return NULL;
 }
 
@@ -107,6 +123,7 @@ static struct ng_task *register_task(struct ng_tree *tree, pid_t tid) {
     task->tid = tid;
     task->next = tree->tasks;
     tree->tasks = task;
+    *task_slot(tree, tid) = task;
     tree->pending++;
     return task;
 }
@@ -263,9 +280,13 @@ static void retire_task(struct ng_tree *tree, struct ng_task *task) {
     struct ng_task **link = &tree->tasks;
     while (*link != task) link = &(*link)->next;
     *link = task->next;
+    /* 包括非主线程 exec 合并 TID 的路径。回收前移除指针，不能清掉碰撞的其他任务。 */
+    struct ng_task **slot = task_slot(tree, task->tid);
+    if (*slot == task) *slot = NULL;
     struct ng_process *p = task->process;
     if (task->retire_by) tree->awaiting_exit--;
     if (task->transition.call) tree->rolled_back++;
+    if (tree->count_cursor.tid == task->tid) ng_alias_close_cursor(&tree->count_cursor);
     release_domain(task->transition.reservation);
     release_domain(task->children);
     ns_unbind(tree, &task->ns);
@@ -477,12 +498,68 @@ static struct ng_tree_reply tree_request(struct ng_tree *tree, pid_t sender,
 
 static int owned_descendant(struct ng_tree *, const struct ng_process *, const struct ng_process *);
 
+// stat 的进程组、会话可能由树外的宿主进程创建。只翻译当前域内仍存活且
+// 同身份的组长，映射不成立时返回不可见的 0，绝不把宿主编号带出监督器。
+static pid_t stat_visible_id(struct ng_tree *tree, const struct ng_task *caller, long id) {
+    if (id <= 0 || id > INT32_MAX) return 0;
+    struct ng_task *leader = find_task(tree, (pid_t)id);
+    if (!leader || !leader->process || leader->process->leader != id ||
+        leader->process->domain != caller->process->domain || leader->user != caller->user ||
+        leader->process->uid != caller->process->uid || fs_locked(leader)) return 0;
+    return leader->process->number[caller->process->domain->depth];
+}
+
+// libuv 等运行时从 /proc/self/stat 的第 24 列读取驻留页数。statm 无法替代。
+// 只保留统计字段，按 Linux 列序重新生成文本。原始地址、信号掩码和宿主编号
+// 不进入回复缓冲区（发送时会传整个结构体）。comm 允许包含空格和右括号。
+static int format_self_stat(struct ng_tree *tree, struct ng_task *caller, char *raw,
+                            struct ng_tree_status *out) {
+    struct ng_process *p = caller->process;
+    struct ng_pid_domain *view = p->domain;
+    char *begin = strchr(raw, '('), *end = strrchr(raw, ')');
+    if (!begin || !end || end <= begin || end[1] != ' ' || !end[2] || end[3] != ' ') return EIO;
+    *end = 0;
+    const char *comm = begin + 1;
+    if (strpbrk(comm, "/\\\r\n")) comm = "-";
+    char *field[25] = {0}, *save = NULL;
+    for (int i = 4; i <= 24; ++i) {
+        char *s = strtok_r(i == 4 ? end + 4 : NULL, " \n", &save);
+        if (!s) return EIO;
+        field[i] = s;
+        if (*s == '-') ++s;
+        if (!*s || s[strspn(s, "0123456789")]) return EIO;
+    }
+    struct ng_process *parent = p->parent ? visible_process(tree, view, 0, p->parent) : NULL;
+    pid_t ppid = parent ? stat_visible_id(tree, caller, parent->leader) : 0;
+    pid_t group = stat_visible_id(tree, caller, strtol(field[5], NULL, 10));
+    pid_t session = stat_visible_id(tree, caller, strtol(field[6], NULL, 10));
+    int n = snprintf(out->text, sizeof(out->text), "%d (%s) %c %d %d %d 0 -1 0",
+                     p->number[view->depth], comm, end[2], ppid, group, session);
+    if (n < 0 || (size_t)n >= sizeof(out->text)) return EOVERFLOW;
+    size_t used = (size_t)n;
+    // 10–24 为缺页、CPU 时间、优先级、线程数、启动时刻、虚拟内存和 RSS。
+    // 25–52 含代码、栈、参数、环境和等待地址，统一隐藏并保留字段位置。
+    for (int i = 10; i <= 52; ++i) {
+        const char *value = i <= 24 ? field[i] : "0";
+        size_t size = strlen(value);
+        if (used + size + 2 >= sizeof(out->text)) return EOVERFLOW;
+        out->text[used++] = ' ';
+        memcpy(out->text + used, value, size);
+        used += size;
+    }
+    out->text[used++] = '\n';
+    out->length = (uint32_t)used;
+    return 0;
+}
+
 /* Only the outer PID view currently has a complete TID mapping. Never
  * disclose native TIDs to a nested domain. Do not broaden Landlock access
  * to procfs or allow a request to carry an arbitrary path. */
 static int snapshot_process_info(struct ng_tree *tree, pid_t sender,
                                  const struct ng_tree_request *q,
                                  struct ng_tree_tasks *tasks, struct ng_tree_status *text) {
+    int self_stat = q->operation == NG_TREE_SELF_STAT;
+    if (self_stat && q->pid != 0) return ESRCH;
     struct ng_task *caller = find_task(tree, sender);
     struct ng_task *target = find_task(tree, q->pid ? q->pid : sender);
     if (!caller || !caller->process || !target || !target->process ||
@@ -517,15 +594,23 @@ static int snapshot_process_info(struct ng_tree *tree, pid_t sender,
         struct ng_task *thread = find_task(tree, q->subject_tid);
         if (!thread || thread->process != target->process || fs_locked(thread)) return ESRCH;
         snprintf(path, sizeof(path), "/proc/%d/task/%d/comm", target->tid, thread->tid);
+    } else if (self_stat) {
+        snprintf(path, sizeof(path), "/proc/%d/stat", sender);
     } else {
         snprintf(path, sizeof(path), "/proc/%d/statm", target->tid);
     }
     int fd = open(path, O_RDONLY | O_NOFOLLOW | O_CLOEXEC);
     if (fd < 0) return errno;
+    char raw[sizeof(text->text)];
+    char *buffer = self_stat ? raw : text->text;
     ssize_t n;
-    do { n = read(fd, text->text, sizeof(text->text)); } while (n < 0 && errno == EINTR);
+    do { n = read(fd, buffer, sizeof(text->text)); } while (n < 0 && errno == EINTR);
     int error = n < 0 ? errno : (!n || n == (ssize_t)sizeof(text->text)) ? EIO : 0;
     close(fd);
+    if (!error && self_stat) {
+        raw[n] = 0;
+        return format_self_stat(tree, caller, raw, text);
+    }
     if (!error) text->length = (uint32_t)n;
     return error;
 }
@@ -667,7 +752,8 @@ static void serve_tree_request(struct ng_tree *tree, int port, int identity_only
             struct ng_tree_tasks answer = {0};
             answer.error = snapshot_process_info(tree, sender, &request, &answer, NULL);
             send(endpoint, &answer, sizeof(answer), MSG_DONTWAIT | MSG_NOSIGNAL);
-        } else if (request.operation == NG_TREE_STATM || request.operation == NG_TREE_TASK_COMM) {
+        } else if (request.operation == NG_TREE_STATM || request.operation == NG_TREE_TASK_COMM ||
+                   request.operation == NG_TREE_SELF_STAT) {
             struct ng_tree_status answer = {0};
             answer.error = snapshot_process_info(tree, sender, &request, NULL, &answer);
             send(endpoint, &answer, sizeof(answer), MSG_DONTWAIT | MSG_NOSIGNAL);
@@ -696,7 +782,7 @@ static void serve_tree_request(struct ng_tree *tree, int port, int identity_only
 }
 
 static int resume_task(struct ng_task *task, int signal) {
-    int request = task->transition.call ? PTRACE_SYSCALL : PTRACE_CONT;
+    int request = (task->transition.call || task->directory.buffer) ? PTRACE_SYSCALL : PTRACE_CONT;
     if (ptrace(request, task->tid, NULL, (void *)(long)signal) == 0 || errno == ESRCH) return 0;
     return -1;
 }
@@ -871,8 +957,15 @@ static int dispatch_tree_call(struct ng_tree *tree, struct ng_task *task) {
             (unsigned)info.seccomp.args[0], (unsigned)info.seccomp.args[1], !!info.seccomp.args[2]);
         return 0;
     }
-    if (info.seccomp.ret_data == NG_PATH_EVENT) {
-        if (!fs_locked(task)) return 0;
+    if (info.seccomp.ret_data == NG_PATH_EVENT || info.seccomp.ret_data == NG_STATIC_DIRECTORY_EVENT) {
+        if (!fs_locked(task)) {
+            if (info.seccomp.ret_data == NG_STATIC_DIRECTORY_EVENT &&
+                info.seccomp.nr == SYS_getdents64 && !task->user && tree->ns_enabled)
+                task->directory = (struct ng_directory_read){
+                    .fd = (int)info.seccomp.args[0], .buffer = info.seccomp.args[1],
+                    .size = (unsigned)info.seccomp.args[2]};
+            return 0;
+        }
         if (info.seccomp.nr == SYS_getdents64 && fs_is_self_list(task, (int)info.seccomp.args[0]))
             return 0;
         tree->fs_denied++;
@@ -1002,6 +1095,8 @@ static int handle_tree_stop(struct ng_tree *tree, pid_t tid, int status) {
         break;
     case PTRACE_EVENT_EXEC: {
         if (ptrace(PTRACE_GETEVENTMSG, tid, NULL, &message) < 0) return -1;
+        if (tree->count_cursor.tid == tid || tree->count_cursor.tid == (pid_t)message)
+            ng_alias_close_cursor(&tree->count_cursor);
         struct ng_task *former = find_task(tree, (pid_t)message);
         if (former && former != task) {
             if (former->process != task->process) { errno = EPROTO; return -1; }
@@ -1070,6 +1165,15 @@ static int handle_tree_stop(struct ng_tree *tree, pid_t tid, int status) {
             }
         }
         if (sig != (SIGTRAP | 0x80)) return resume_task(task, sig);
+        if (task->directory.buffer) {
+            struct ptrace_syscall_info info = {0};
+            long n = ptrace(PTRACE_GET_SYSCALL_INFO, tid, sizeof(info), &info);
+            if (n >= (long)(offsetof(struct ptrace_syscall_info, exit.is_error) + 1) &&
+                info.op == PTRACE_SYSCALL_INFO_EXIT && !info.exit.is_error && !fs_locked(task))
+                ng_directory_return(tid, &task->directory, info.exit.rval);
+            task->directory.buffer = 0;
+            break;
+        }
         if (finish_transition(tree, task) < 0) return -1;
         if (task->ns.user && (task->user != task->ns.user->key || task->network != task->ns.net->key ||
                 task->children != (task->ns.future ? task->ns.future->domain : NULL))) {
@@ -1223,7 +1327,7 @@ static int watch_tree(pid_t root, int port, int identity, const sigset_t *watche
                    PTRACE_O_TRACESECCOMP | PTRACE_O_TRACESYSGOOD;
     if (ptrace(PTRACE_SEIZE, root, NULL, (void *)options) < 0) goto fail;
     attached = 1;
-    if (tree.fs_display) tree.aliases = ng_alias_snapshot_open(getenv("DDNATV_ROOT"));
+    if (tree.fs_display) ng_alias_prepare(&tree.aliases, getenv("DDNATV_ROOT"));
     char ready = 1;
     if (send(port, &ready, 1, MSG_NOSIGNAL) != 1) goto fail;
     struct pollfd events[] = {{signals, POLLIN, 0}, {control ? port : -1, POLLIN, 0},
@@ -1249,11 +1353,19 @@ static int watch_tree(pid_t root, int port, int identity, const sigset_t *watche
         if (count < 0) goto fail;
         if (events[3].revents) tree.ns_dirty = 1;
         if (events[0].revents & POLLIN) {
-            struct signalfd_siginfo info;
-            while (read(signals, &info, sizeof(info)) == sizeof(info)) {
-                if (info.ssi_signo != SIGTERM && info.ssi_signo != SIGHUP) continue;
-                if (!*stopped) *stopped = (int)info.ssi_signo;
-                terminate_domain(&tree, NULL);
+            /* 高频 SIGCHLD 通常只有一条，短读后不再空读一次。信号可以合并，
+             * 仍由下一轮 waitpid 排空所有线程，不能只等 ssi_pid 指向的进程。 */
+            struct signalfd_siginfo batch[4];
+            for (;;) {
+                ssize_t n = read(signals, batch, sizeof(batch));
+                if (n <= 0) break;
+                for (size_t i = 0; i < (size_t)n / sizeof(batch[0]); ++i) {
+                    int sig = (int)batch[i].ssi_signo;
+                    if (sig != SIGTERM && sig != SIGHUP) continue;
+                    if (!*stopped) *stopped = sig;
+                    terminate_domain(&tree, NULL);
+                }
+                if ((size_t)n < sizeof(batch)) break;
             }
         }
         if (events[1].revents & POLLIN) serve_tree_request(&tree, port, 0);
@@ -1266,7 +1378,8 @@ static int watch_tree(pid_t root, int port, int identity, const sigset_t *watche
         if (events[1].revents & (POLLHUP | POLLERR)) events[1].fd = -1;
     }
     close(signals);
-    ng_alias_snapshot_close(tree.aliases);
+    ng_alias_close_cursor(&tree.count_cursor);
+    ng_alias_stop(&tree.aliases);
     if (tree.fs_listener >= 0) close(tree.fs_listener);
     close(port);
     ns_finish(&tree);
@@ -1278,7 +1391,8 @@ static int watch_tree(pid_t root, int port, int identity, const sigset_t *watche
     return 0;
 fail: {
         int saved = errno;
-        ng_alias_snapshot_close(tree.aliases);
+        ng_alias_close_cursor(&tree.count_cursor);
+        ng_alias_stop(&tree.aliases);
         TREE_LOG("error root=%d attached=%d errno=%d", root, attached, saved);
         close(port);
         if (!attached) {

@@ -152,9 +152,16 @@ static long fs_request(struct ng_tree *tree, struct ng_task *task, const struct 
     switch (op) {
     case NG_FS_DISPLAY: return tree->fs_display;
     case NG_FS_CHILD_AUDIT: return tree->child_audit;
+    case NG_FS_STATIC_DIRENTS: return !task->user && !fs_locked(task);
+    case NG_FS_COUNT_NAMES: case NG_FS_COUNT_MORE:
+        if (!tree->fs_display || task->user || fs_locked(task)) return -EACCES;
+        if (op == NG_FS_COUNT_MORE && !i->seccomp.args[2]) return -EINVAL;
+        return ng_alias_step(&tree->count_cursor, task->tid, tree->aliases.base,
+                             i->seccomp.args[2], i->seccomp.args[3], i->seccomp.args[4],
+                             op == NG_FS_COUNT_MORE ? i->seccomp.args[2] : 0);
     case NG_FS_SINGLE_NAME:
         if (!tree->fs_display || task->user || fs_locked(task)) return -EACCES;
-        return ng_alias_unique(tree->aliases, i->seccomp.args[2],
+        return ng_alias_lookup(&tree->aliases, i->seccomp.args[2],
                                i->seccomp.args[3], i->seccomp.args[4]);
     case NG_FS_STACK_TOP:
     case NG_FS_STACK_LIMIT: {

@@ -538,6 +538,7 @@ public final class Fusion {
     private GuestExecution.Command start(List<String> args, File session, boolean trace, boolean x11,
             String inputSocket, int dpi, long expectedUid, SessionEnvironment clientEnvironment, long launchStarted,
             long spaceReady, RenderResources resources) throws Exception {
+        long driverReady = android.os.SystemClock.elapsedRealtimeNanos();
         var driverLease = resources.driver;
         File driver = driverLease.getDirectory();
         if (x11 && inputSocket != null) {
@@ -546,12 +547,13 @@ public final class Fusion {
         }
         var program = resolve(args.get(0));
         String target = program.resolvedPath();
-        String launcher=space.launch().executable();
+        String launcher = space.launchExecutable();
         String lib=driver+"/lib";
         String guestLibraries = root + "/usr/lib/aarch64-linux-gnu:" + root + "/usr/lib64:" + root + "/usr/lib";
         String libs = space.isUbuntu() ? lib + ":" + guestLibraries : guestLibraries + ":" + lib;
         var privateLibraries = GuestLibraries.discover(space);
         libs += privateLibraries.hostSuffix();
+        long pathsReady = android.os.SystemClock.elapsedRealtimeNanos();
         String gtkDirectory = null;
         for (String directory : List.of("/usr/lib/aarch64-linux-gnu", "/usr/lib64", "/usr/lib")) {
             if (inside(directory + "/libgtk-3.so.0").isFile()) {
@@ -597,6 +599,7 @@ public final class Fusion {
             render = new RenderLaunch(true, true, true);
         boolean nestedRuntime = !render.scoped() && !x11 && hasNestedRuntime(program);
         if (render.scoped() || nestedRuntime) space.recoverBeforeScopedLaunch(expectedUid);
+        long recoveryReady = android.os.SystemClock.elapsedRealtimeNanos();
         int optionIndex = cmd.size();
         cmd.addAll(args.subList(1,args.size()));
         long deadline=android.os.SystemClock.elapsedRealtime()+5000;
@@ -625,8 +628,9 @@ public final class Fusion {
                 && new File(space.context().getCacheDir(), "qa-scoped-" + suffix).isFile());
         boolean ordinaryNetwork = !scoped;
         if (scoped) binds = resources.scopedPciView(session) + binds;
-        if (ordinaryNetwork) env.put("NG_TUN_AUTO", SpaceTun.forSession(space.context(), space.id()));
-        else env.remove("NG_TUN_AUTO");
+        // accountLaunch 已按空间准备网络端点、语言和时区。沿用同一次启动的
+        // 结果，避免再做一次跨进程端点查询和语言目录扫描。隔离子树仍移除端点。
+        if (!ordinaryNetwork) env.remove("NG_TUN_AUTO");
         env.put("LD_PRELOAD", (ordinaryNetwork && !x11 ? space.networkLibraries() : "")
                 + space.sessionPreload(scoped));
         File driverWayland = new File(lib, "libwayland-client.so.0");
@@ -683,7 +687,6 @@ public final class Fusion {
         if (uid != 0)
             resources.runtime = GuestRuntimeDirectory.create(space, uid, Long.parseLong(env.get("NG_GID")));
         env.put("XDG_RUNTIME_DIR", resources.runtime == null ? GUEST_DISPLAY : resources.runtime.path);
-        space.applyLocale(env);
         env.put("WAYLAND_DISPLAY", resources.runtime == null ? "wayland-0" : GUEST_DISPLAY + "/wayland-0");
         env.put("XDG_SESSION_TYPE","wayland");
         if (hasGtk) {
@@ -861,6 +864,13 @@ public final class Fusion {
                         ? GUEST_DISPLAY + value.substring(session.getPath().length()) : value);
             }
         }
+        if (uid > 0 && "1".equals(client.get("NG_SESSION_BIN")) && client.containsKey("WAYLAND_DISPLAY")) {
+            String data = DesktopSession.dataDirs(client.get("WAYLAND_DISPLAY"), env.get("XDG_DATA_DIRS"));
+            if (data != null) env.put("XDG_DATA_DIRS", data);
+            if (Files.isExecutable(session.toPath().resolve("client-bin/xdg-open")) &&
+                    space.hasExecutable("/usr/bin/xdg-open"))
+                env.put("PATH", GUEST_DISPLAY + "/client-bin:" + env.get("PATH"));
+        }
         // 客体浏览器的子进程也要能解析原版驱动及发行版库。以前只有视频桥提供
         // LD_LIBRARY_PATH 时才生成客体搜索路径，未使用视频桥的启动会丢失它。
         // 保留有视频组件时协商的搜索顺序；此处绝不将宿主路径写进客体环境。
@@ -915,6 +925,10 @@ public final class Fusion {
                     + " driver=" + driver.getName()
                     + " spaceUs=" + (spaceReady - launchStarted) / 1000
                     + " librariesUs=" + (librariesReady - spaceReady) / 1000
+                    + " driverUs=" + (driverReady - spaceReady) / 1000
+                    + " pathsUs=" + (pathsReady - driverReady) / 1000
+                    + " gtkUs=" + (librariesReady - pathsReady) / 1000
+                    + " commandUs=" + (recoveryReady - librariesReady) / 1000
                     + " sessionUs=" + (launched - librariesReady) / 1000);
         }
         return guest;

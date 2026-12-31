@@ -50,31 +50,22 @@ static int ng_musl_inprocess(orig_execve_f_type execute,const char *loader,
 }
 #endif
 
-// MUSL-01: 只按 ARM64 PT_INTERP 选择监督路径。glibc 动态程序仍走原加载器。
-static int ng_dynamic_musl(const char *path) {
-    int saved=errno, fd=open(path,O_RDONLY|O_CLOEXEC), result=0;
-    if(fd>=0) {
-        struct ddnatv_phdr segments[64];
-        uint16_t arch=0;
-        int n=read_elf_phdrs(fd,&arch,segments,64);
-        result=arch==EM_AARCH64 && ng_musl_interpreter(fd,segments,n);
-        close(fd);
-    }
-    errno=saved;
-    return result;
-}
-
 /* NG-DIRECT：按 ELF 自描述识别运行时，不匹配进程名。Bun 与 Go 一样，
  * 直接用系统调用读文件。静态 Type 2 AppImage 从 /proc/self/exe 读取
  * 末尾的文件系统，必须让监督器记录原程序，否则读到的会是启动器。
  * 普通动态 ELF 仍使用进程内兼容。受限图形会话已有独立监督器。 */
-static int ng_direct_runtime(const char *path, int is_static) {
+static int ng_direct_runtime(const char *path, int is_static, int *musl) {
     int saved=errno, fd=open(path,O_RDONLY|O_CLOEXEC), result=0;
     if(fd>=0) {
         struct ddnatv_phdr segments[64];
         uint16_t arch=0;
         int count=read_elf_phdrs(fd,&arch,segments,64);
-        result=count>0 && arch==EM_AARCH64 && elf_is_go(fd,segments,count);
+        // 同一次动态 exec 曾为 PT_INTERP 和运行时标记分别打开 ELF。
+        // 两项探测共用一次读取，避免重复权限遍历，也不会混读两个版本。
+        // musl 优先，不改变静态 ELF、set-id 或其他运行时的监督策略。
+        if(musl && count>0 && arch==EM_AARCH64)
+            *musl=ng_musl_interpreter(fd,segments,count);
+        result=count>0 && arch==EM_AARCH64 && ((musl && *musl) || elf_is_go(fd,segments,count));
 #ifndef NG_SCOPED_ABI
         if(!result && count>0 && arch==EM_AARCH64) {
             if(is_static){

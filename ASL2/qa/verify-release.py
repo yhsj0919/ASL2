@@ -1,11 +1,27 @@
 """Compare shipped runtime files, including stripped ELF files, with the tested APK."""
 import hashlib
+import json
 from pathlib import Path
 from zipfile import ZipFile
 
 root = Path(__file__).resolve().parents[1] / "app/build/outputs/apk"
 required = {"libngsession.so", "libng-hook.so", "libng-scoped.so", "libng-musl.so",
-            "libng-sysv.so", "libdroiddeckwayland.so"}
+            "libng-sysv.so", "libdroiddeckwayland.so", "libddexec.so", "libngbackup.so",
+            "libngcamera.so", "libnggbm.so", "libnginterfaces.so", "libngisolation.so",
+            "libngrendernode.so", "libngtun.so"}
+
+
+def version(variant, package):
+    data = json.loads((root / variant / "output-metadata.json").read_bytes())
+    if data["applicationId"] != package or data["variantName"] != variant:
+        raise SystemExit(f"Unexpected {variant} package: {data['applicationId']}")
+    item, = data["elements"]
+    return item["versionCode"], item["versionName"]
+
+
+def qa_only(name):
+    return (name in {"lib/arm64-v8a/libng_npu_probe.so", "assets/guest-namespace-test"}
+            or name.startswith(("assets/qa-", "assets/container/")))
 
 
 def inventory(path):
@@ -24,14 +40,20 @@ def inventory(path):
     return files
 
 
+if version("release", "dev.asl2") != version("debug", "dev.asl.ng.acceptance"):
+    raise SystemExit("Release and acceptance versions differ")
 release = inventory(root / "release/ASL2-release.apk")
 tested = inventory(root / "debug/app-debug.apk")
 missing = required - {Path(name).name for name in release if name.startswith("lib/arm64-v8a/")}
-missing |= {"assets/asl-components/g2-mesa.bundle", "assets/asl-components/xwayland.sha256",
+missing |= {"assets/asl-components/g2-mesa.bundle", "assets/asl-components/g2.sha256",
+            "assets/kde/browser-entry.py", "assets/ng-video/libng-devices.so.1",
+            "assets/libng-gtk-session-theme.so", "assets/asl-components/xwayland.sha256",
             "assets/xwayland-24.1.15.bundle"} - release.keys()
-# 反向检查，避免新增的运行库只进入验收包。NPU 探针仅用于设备测试。
-missing |= {name for name in tested.keys() - release.keys()
-            if name.startswith("lib/") and name != "lib/arm64-v8a/libng_npu_probe.so"}
+# 入口脚本也能单独漏装。双向检查库与资源，并阻止测试探针误入正式包。
+missing |= {name for name in tested.keys() - release.keys() if not qa_only(name)}
+leaked = sorted(name for name in release if qa_only(name))
+if leaked:
+    raise SystemExit(f"QA files in release: {leaked}")
 changes = [name for name in release if release[name] != tested.get(name)]
 for name in sorted(release):
     if Path(name).name in required or "xwayland" in name.lower() or "g2-mesa" in name:

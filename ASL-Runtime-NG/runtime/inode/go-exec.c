@@ -8,12 +8,14 @@
 #include <sys/ptrace.h>
 #include <ctype.h>
 #include <asm/ptrace.h>
+#include "static-entries.h"
 
 /* The kernel sees ddexec. Go's os.Executable has to name the guest ELF,
  * including when a newly launched helper starts another copy of itself.
  * Only publish an exec change after PTRACE_EVENT_EXEC confirms success. */
 struct ng_go_task {
     struct ng_go_task *next;
+    struct ng_directory_read directory;
     pid_t tid;
     uid_t euid;
     gid_t egid;
@@ -1096,6 +1098,10 @@ static int ng_go_events(pid_t root,int *status,int *done,int draining) {
             int changed=0;
             if(returning) {
                 signal=0;
+                if (current->directory.buffer) {
+                    ng_directory_return(tid, &current->directory, (long)regs.regs[0]);
+                    current->directory.buffer = 0;
+                }
                 if(current->pending_port)ng_listener_result(current,(long)regs.regs[0]);
                 if(current->check_close){current->check_close=0;ng_listener_sweep(current->mounts.bridge,0);}
                 if(current->mounts.changing) ng_mount_started(&current->mounts,(long)regs.regs[0]);
@@ -1109,6 +1115,10 @@ static int ng_go_events(pid_t root,int *status,int *done,int draining) {
                 else if(current->socket_name.op) ng_socket_return(tid,&current->socket_name,regs.regs[0]);
                 if(current->netlink.op) ng_nl_output(tid,&current->netlink,regs.regs[0]);
             } else switch(regs.regs[8]) {
+            case SYS_getdents64:
+                current->directory = (struct ng_directory_read){
+                    .fd = (int)regs.regs[0], .buffer = regs.regs[1], .size = (unsigned)regs.regs[2]};
+                break;
             case SYS_close: case SYS_dup3:{
                 struct ng_bridge *b=current->mounts.bridge;
                 if(b && b->listeners){
@@ -1290,7 +1300,7 @@ static int ng_go_events(pid_t root,int *status,int *done,int draining) {
             }
         }
         int request=(reason==PTRACE_EVENT_STOP && WSTOPSIG(event)!=SIGTRAP)?PTRACE_LISTEN:PTRACE_CONT;
-        if(current && (current->check_close || current->pending_port || current->socket_name.op || current->path_errno || current->netlink.op ||
+        if(current && (current->directory.buffer || current->check_close || current->pending_port || current->socket_name.op || current->path_errno || current->netlink.op ||
                        current->mounts.changing) &&
            request==PTRACE_CONT) request=PTRACE_SYSCALL;
         if(ptrace(request,tid,NULL,(void*)(uintptr_t)signal)<0 && errno!=ESRCH) return -1;

@@ -189,6 +189,11 @@ static int ng_promote_checked(int dir, const char *path, char guest[32], const s
     // still verifies references against the live names directory.
     int one = 1;
     ng_attr_write(fd, pin, count_key, &one, sizeof(one), 0);
+#ifdef NG_SCOPED_ABI
+    // 普通文件首次 link 会先托管。等排他发布成功再记录唯一名字，
+    // 后续创建临时硬链接即可在锁内证明候选完整，无需扫描整个空间。
+    ng_note_new_name(store.names, id, token);
+#endif
     ng_remember_name(fd, pin, dir, host);
     snprintf(guest, 32, "/ng/%s", token);
     result = 1;
@@ -202,7 +207,7 @@ out:
         close(fd);
         errno = saved;
     }
-    if (lock >= 0) ng_finish(lock, result);
+    if (lock >= 0) ng_finish_lock(lock, result);
     ng_release(&store);
     return result;
 }
@@ -250,7 +255,8 @@ static int ng_replace(int src, const char *from, int dest, const char *to, unsig
     if (!source_managed && !target_managed) return 1;
     if (source_managed && target_managed) {
         struct stat a, b;
-        if (ng_guest_stat(source, &a) || ng_guest_stat(target, &b)) return -1;
+        if (ng_guest_lookup(source, &a, NG_LOOKUP_IDENTITY) ||
+            ng_guest_lookup(target, &b, NG_LOOKUP_IDENTITY)) return -1;
         if (a.st_ino == b.st_ino && a.st_dev == b.st_dev) return 0;
     }
     const char *a = ng_host(src, from, from_buf);
@@ -271,7 +277,8 @@ static void ng_dir_entry(DIR *dir, const char *name, unsigned char *type, uint64
     int saved = errno;
     char guest[32];
     struct stat st;
-    if (ng_reference(dirfd(dir), name, guest) && !ng_guest_stat(guest, &st)) {
+    if (ng_reference(dirfd(dir), name, guest) &&
+        !ng_guest_lookup(guest, &st, NG_LOOKUP_IDENTITY)) {
         *type = DT_REG;
         *ino = st.st_ino;
     }
@@ -299,6 +306,56 @@ struct dirent64 *readdir64(DIR *dir) {
     struct dirent64 *entry = next(dir);
     if (entry) ng_dir_entry(dir, entry->d_name, &entry->d_type, &entry->d_ino);
     return entry;
+}
+
+typedef int (*ng_dir_compare)(const struct dirent **, const struct dirent **);
+
+static int ng_compare_entries(const void *a, const void *b, void *context) {
+    const struct dirent *left = *(struct dirent *const *)a;
+    const struct dirent *right = *(struct dirent *const *)b;
+    return (*(ng_dir_compare *)context)(&left, &right);
+}
+
+// glibc 的 scandir 内部不经过可拦截的 readdir。若直接交给 libc，
+// 批量枚举会把托管普通文件当成软链，复制目录时甚至会跳过文件。
+// 过滤、排序和最终结果必须使用同一个客体视图，真实软链仍为 DT_LNK。
+// 上游在 LP64 上让 scandir64 与 scandir 共用入口。
+static int ng_scan_dir(const char *path, struct dirent ***list,
+                       int (*select_entry)(const struct dirent *), ng_dir_compare compare) {
+    int saved = errno;
+    DIR *dir = opendir(path);
+    if (!dir) return -1;
+    struct dirent **items = NULL;
+    size_t used = 0, capacity = 0;
+    for (;;) {
+        errno = 0;
+        struct dirent *entry = readdir(dir);
+        if (!entry) break;
+        if (select_entry && !select_entry(entry)) continue;
+        if (used == INT_MAX) { errno = EOVERFLOW; break; }
+        if (used == capacity) {
+            capacity = capacity ? capacity * 2 : 16;
+            struct dirent **more = realloc(items, capacity * sizeof(*items));
+            if (!more) break;
+            items = more;
+        }
+        items[used] = malloc(entry->d_reclen);
+        if (!items[used]) break;
+        memcpy(items[used++], entry, entry->d_reclen);
+    }
+    int error = errno;
+    closedir(dir);
+    if (error) {
+        while (used) free(items[--used]);
+        free(items);
+        errno = error;
+        return -1;
+    }
+    if (compare && used > 1)
+        qsort_r(items, used, sizeof(*items), ng_compare_entries, &compare);
+    *list = items;
+    errno = saved;
+    return (int)used;
 }
 
 // Resolve ordinary symlinks only for operations that follow the final component.
@@ -342,6 +399,33 @@ static int ng_pin_directory(int dir,const char *host,int flags,struct stat *st) 
     if (fd>=0 && (ng_host_call(SYS_fstat,fd,st,0,0,0) || ng_dir_meta(fd,st))) return ng_finish(fd,-1);
     return fd;
 }
+
+#ifdef NG_SCOPED_ABI
+// GTK 在主题查找中对同一目录先 readlinkat、再 stat、最后打开核对。
+// ng_search 已检查当前路径的父目录。仅对未重定向的只读资源查询，
+// 用 O_DIRECTORY|O_NOFOLLOW 在一次打开中确认末级，ACL 仍按实际 FD
+// 和本次身份计算。链接、普通文件和不确定的错误继续由原解析器处理。
+static int ng_resource_access(int dir, const char *path, int mode, int flags) {
+    if (flags || (mode & ~(R_OK|X_OK)) || ng_status_origin || !ng_display_session ||
+        !path || (strncmp(path,"/usr/share/",11) && strncmp(path,"/usr/local/share/",17)) ||
+        strstr(path,"/..") || !geteuid()) return 0;
+    int saved = errno;
+    char buf[PATH_MAX];
+    const char *host = ng_host(dir, path, buf);
+    if (host && !strcmp(host + g_ddnatv_root_len, path)) {
+        struct stat st;
+        int fd = ng_pin_directory(dir, host, AT_SYMLINK_NOFOLLOW, &st);
+        if (fd >= 0) {
+            if (ng_finish(fd, ng_dir_permit(fd, &st, mode))) return -1;
+            errno = saved;
+            return 1;
+        }
+        if (errno == ENOENT) return -1;
+    }
+    errno = saved;
+    return 0;
+}
+#endif
 
 /* -2 delegates a non-directory to the next resolver. Once a guest
  * directory was identified, errors must not expose host uid or mode. */

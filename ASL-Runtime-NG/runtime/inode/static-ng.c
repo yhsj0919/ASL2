@@ -10,6 +10,9 @@
 #include <stddef.h>
 #include <linux/memfd.h>
 #include <sys/vfs.h>
+#ifdef NG_SCOPED_ABI
+#include "tree_protocol.h"
+#endif
 
 /* 大型 ARM64 静态程序同样需要托管 inode 的执行权限和只读快照。
  * 原来一次 malloc 整个文件且只接受 16 MiB，较大的程序会误报上次
@@ -138,6 +141,12 @@ static int ng_peer_view;
 #include "guest-mount.c"
 
 static int ng_listener(int trace_go, int trace_paths) {
+#ifdef NG_SCOPED_ABI
+    // 静态 ELF 无法走 glibc readdir。只和支持目录返回事件的外层监督器
+    // 协商，旧监督器或没有监督器时不能让内核返回 ENOSYS。
+    int directory_view = call_orig_syscall(SYS_prctl, NG_FS_CONTROL,
+        NG_FS_STATIC_DIRENTS, 0, 0, 0, 0) == 1;
+#endif
 #define WATCH(x) BPF_JUMP(BPF_JMP|BPF_JEQ|BPF_K,SYS_##x,0,1), BPF_STMT(BPF_RET|BPF_K,SECCOMP_RET_USER_NOTIF)
 #define GO_TRACE(x) BPF_JUMP(BPF_JMP|BPF_JEQ|BPF_K,SYS_##x,0,1), BPF_STMT(BPF_RET|BPF_K,trace_go?SECCOMP_RET_TRACE:SECCOMP_RET_ALLOW)
     struct sock_filter code[]={
@@ -173,9 +182,15 @@ static int ng_listener(int trace_go, int trace_paths) {
         WATCH(mkdirat), WATCH(fchownat), WATCH(fchmodat),
         WATCH(renameat), WATCH(renameat2), WATCH(fchmod), WATCH(fchown), WATCH(getcwd),
         WATCH(mknodat), WATCH(utimensat), WATCH(symlinkat),
-#ifndef NG_SCOPED_ABI
+#ifdef NG_SCOPED_ABI
         BPF_JUMP(BPF_JMP|BPF_JEQ|BPF_K,SYS_getdents64,0,1),
-        BPF_STMT(BPF_RET|BPF_K,(trace_go && ng_peer_view)?SECCOMP_RET_USER_NOTIF:SECCOMP_RET_ALLOW),
+        BPF_STMT(BPF_RET|BPF_K,directory_view?(SECCOMP_RET_TRACE|NG_STATIC_DIRECTORY_EVENT):SECCOMP_RET_ALLOW),
+#else
+        BPF_JUMP(BPF_JMP|BPF_JEQ|BPF_K,SYS_getdents64,0,1),
+        // 私有挂载和容器视图仍由原来的监督器处理。普通静态程序
+        // 复用已有的路径跟踪，只在返回时订正托管文件的目录属性。
+        BPF_STMT(BPF_RET|BPF_K,(trace_go && ng_peer_view)?SECCOMP_RET_USER_NOTIF:
+            (trace_paths && !ng_mount_enabled && !ng_peer_view)?SECCOMP_RET_TRACE:SECCOMP_RET_ALLOW),
         /* inotify 的 fd 属于调用进程。只转换路径，不能在监督器里重新打开 fd。 */
         BPF_JUMP(BPF_JMP|BPF_JEQ|BPF_K,SYS_inotify_add_watch,0,1),
         /* 私有挂载由容器监督器独立解析，不得把监听掩码当作 openat 标志。 */

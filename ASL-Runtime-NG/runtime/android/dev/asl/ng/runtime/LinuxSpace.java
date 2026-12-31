@@ -1340,10 +1340,16 @@ public final class LinuxSpace {
         return id >= 0 && id < 0xffffffffL;
     }
 
-    public Launch launch() {
+    // 图形入口在构造命令行时只需要宿主启动器。不要为读取这个路径
+    // 提前申请网络端点、遍历语言归档和生成终端环境，稍后账号启动会做一次。
+    String launchExecutable() {
         if (!isReady()) throw new IllegalStateException("Linux space is not installed");
+        return new File(context.getApplicationInfo().nativeLibraryDir, "libddexec.so").getPath();
+    }
+
+    public Launch launch() {
+        String executable = launchExecutable();
         GuestNetwork.track(context, root.toPath());
-        String executable = new File(context.getApplicationInfo().nativeLibraryDir, "libddexec.so").getPath();
         String base = root.getPath();
         String shell = base + "/" + bootstrapShell();
         String bridge = MuslBridge.required(root.toPath()) ? base + "/.ng-bridge" : base;

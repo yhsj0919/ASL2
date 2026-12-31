@@ -17,16 +17,28 @@ internal class KdeBrowser(private val dir: File, private val runtime: Fusion, pr
                          private val trace: Boolean) : AutoCloseable {
     companion object {
         fun prepare(context: android.content.Context, dir: File, runtime: Fusion): String? {
+            val tools = File(dir, "client-bin")
+            check(tools.isDirectory || tools.mkdir())
+            check(tools.setExecutable(true, false))
+            File(tools, "xdg-open").apply {
+                writeText(DesktopSession.OPEN_URI)
+                check(setReadable(true, false))
+                check(setExecutable(true, false))
+            }
             val entries = try { runtime.embeddedLaunchers() } catch (_: IOException) { emptyMap() }
             File(dir, "embedded.list").writeText(entries.entries.joinToString("\n") { "${it.key}\t${it.value}" })
             // 桌面启动后才安装浏览器也要走同一条受监督启动路径。
-            context.assets.open("kde/browser-entry.py").use { input ->
-                File(dir, "browser-entry.py").outputStream().use { input.copyTo(it) }
-            }
             val token = java.util.UUID.randomUUID().toString()
+            context.assets.open("kde/browser-entry.py").use { input ->
+                File(dir, "browser-entry.py").outputStream().use { output ->
+                    // 会话标记只写入本次客体脚本，不放进桌面文件、参数或日志。
+                    output.write("SESSION_PREFIX = b'ASL_KDE_BROWSER_$token:'\n".toByteArray())
+                    input.copyTo(output)
+                }
+            }
+            // 旧 KIO 缓存仍可能通过 bash 调用这个入口。新条目直接执行同一发送器。
             File(dir, "kde-browser").writeText("""
-                set -eu
-                printf 'ASL_KDE_BROWSER_$token:%s\n' "$(printf '%s\n' "${'$'}XDG_RUNTIME_DIR/${'$'}WAYLAND_DISPLAY" "${'$'}{DBUS_SESSION_BUS_ADDRESS:-}" "${'$'}{DISPLAY:-}" "${'$'}{XAUTHORITY:-}" "${'$'}@" | base64 -w 0)" >&2
+                exec /usr/bin/python3 -I -S /run/ng-display/browser-entry.py send "${'$'}@"
             """.trimIndent())
             return token
         }
@@ -53,18 +65,22 @@ internal class KdeBrowser(private val dir: File, private val runtime: Fusion, pr
 
     private fun launch(lines: List<String>) {
         if (closed) return
-        if (lines.size < 4) return
+        if (lines.size < 5) return
         val desktop = DesktopSession.environment(lines[0], lines[1], lines[2], lines[3])
         if (desktop.isEmpty()) return
-        val entry = lines.getOrNull(4)?.takeIf { it.startsWith("desktop:") }
+        // KIO 为本次点击取得的令牌只随本次启动传递，前置决定仍交给 KWin。
+        val activation = lines[4].takeIf { it.length in 1..512 && it.all { c -> c in '!'..'~' } }
+        if (trace) Log.i("NGStartTiming", "KDE activation=${activation != null}")
+        val entry = lines.getOrNull(5)?.takeIf { it.startsWith("desktop:") }
         val binary = if (entry == null) "/usr/bin/google-chrome-stable"
             else runtime.embeddedLaunchers()[entry.removePrefix("desktop:")] ?: return
-        val args = listOf(binary) + lines.drop(if (entry == null) 4 else 5).filter {
+        val args = listOf(binary) + lines.drop(if (entry == null) 5 else 6).filter {
             it == "--incognito" || it.startsWith("https://") || it.startsWith("http://") || it.startsWith("file://")
         }
         val child = runtime.start(args, dir, trace, false, null, dpi, uid) {
             buildMap {
                 putAll(desktop)
+                activation?.let { put("XDG_ACTIVATION_TOKEN", it) }
                 put("NG_SESSION_BIN", "1")
                 put("XDG_CURRENT_DESKTOP", "KDE")
                 put("KDE_FULL_SESSION", "true")

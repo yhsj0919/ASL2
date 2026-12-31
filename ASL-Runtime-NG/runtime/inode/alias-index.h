@@ -1,7 +1,18 @@
 #pragma once
 
+#include <errno.h>
 #include <stdint.h>
+#include <sys/file.h>
 #include <sys/types.h>
+
+// 安装插件时，另一线程可能在目录 FD 等待 flock 期间 fork。即使父进程
+// 稍后才拿到锁，子进程也已共享同一个打开文件描述，单独 close 不会释放锁。
+// 仅用于本次已成功获取的内部目录锁，不能解开客体自行持有的文件锁。
+static inline void ng_directory_unlock(int fd) {
+    int saved = errno;
+    while (flock(fd, LOCK_UN) < 0 && errno == EINTR) {}
+    errno = saved;
+}
 
 static const char alias_key[] = "user.ng.alias.v1";
 enum { NG_ID_COLUMNS = 4, NG_ID_BYTES = 32768 };

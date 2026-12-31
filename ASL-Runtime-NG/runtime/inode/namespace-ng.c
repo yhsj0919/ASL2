@@ -602,6 +602,8 @@ static int ng_scoped_proc(const char *path, struct ng_tree_status *out) {
     long tid = 0;
     if (!strcmp(field, "status")) query = NG_TREE_GUEST_STATUS;
     else if (!strcmp(field, "statm")) query = NG_TREE_STATM;
+    // stat 的进程快照只接受固定的 self 路径。不能借数字 PID 或线程别名查询。
+    else if (!strcmp(path, "/proc/self/stat")) query = NG_TREE_SELF_STAT;
     else if (!strncmp(field, "task/", 5) && field[5] >= '1' && field[5] <= '9') {
         char *end;
         tid = strtol(field+5, &end, 10);

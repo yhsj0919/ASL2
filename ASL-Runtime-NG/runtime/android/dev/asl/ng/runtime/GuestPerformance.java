@@ -9,7 +9,9 @@ import java.io.File;
 import java.io.FileInputStream;
 import java.io.IOException;
 import java.nio.charset.StandardCharsets;
+import java.util.ArrayList;
 import java.util.HashMap;
+import java.util.List;
 import java.util.Map;
 
 /**
@@ -22,12 +24,17 @@ public final class GuestPerformance {
      * GPU 为设备整体忙碌率。负值表示不可用，首次采样尚无 CPU 时间差。
      */
     public record Snapshot(double cpuPercent, long pssBytes, int gpuPercent, int processCount) {}
+    public record ProcessRow(int pid, int parentPid, String name, double cpuPercent, long pssBytes, int threads) {}
 
     private final File proc;
     private final int root;
     private final long ticksPerSecond;
-    private final byte[] scratch = new byte[2048];
+    // NG 的加载器和库目录参数有时已超过 2 KiB。复用 4 KiB 读取首段，
+    // 截断时只解析完整字段，不为超长命令额外分配或保存原文。
+    private final byte[] scratch = new byte[4096];
     private Map<Integer, Stat> previous = Map.of();
+    private final Map<Integer, Long> processPss = new HashMap<>();
+    private List<ProcessRow> rows = List.of();
     private long lastTime;
     private long lastPssTime;
     private long pssBytes = -1;
@@ -72,6 +79,15 @@ public final class GuestPerformance {
     }
 
     public Snapshot sample(boolean includeMemory) {
+        return sample(includeMemory, false);
+    }
+
+    /** 最近一次采样的不可变明细。未请求明细时清空，不额外枚举进程。 */
+    public List<ProcessRow> processes() {
+        return rows;
+    }
+
+    public Snapshot sample(boolean includeMemory, boolean includeProcesses) {
         Map<Integer, Stat> visible = new HashMap<>();
         try {
             String[] names = proc.list();
@@ -96,19 +112,34 @@ public final class GuestPerformance {
         try {
             visible.put(root, parse(read(new File(proc, "self/stat"))));
         } catch (IOException | RuntimeException ignored) { }
-        return snapshot(visible, System.nanoTime(), gpuBusy(), includeMemory);
+        return snapshot(visible, System.nanoTime(), gpuBusy(), includeMemory, includeProcesses);
     }
 
-    record Stat(int parent, long ticks, long start, boolean zombie) {}
+    record Stat(int parent, long ticks, long start, boolean zombie, int threads, String comm) {
+        Stat(int parent, long ticks, long start, boolean zombie) {
+            this(parent, ticks, start, zombie, -1, "");
+        }
+
+        boolean sameProcess(Stat other) {
+            return other != null && !other.zombie && start == other.start && parent == other.parent;
+        }
+    }
 
     static Stat parse(String stat) {
         // comm 可包含空格、换行和右括号。以最后一个右括号为界，从第 3 字段 state 开始编号。
-        String[] fields = stat.substring(stat.lastIndexOf(')') + 2).split(" ", 21);
+        int end = stat.lastIndexOf(')');
+        String[] fields = stat.substring(end + 2).split(" ", 21);
         return new Stat(Integer.parseInt(fields[1]), Long.parseLong(fields[11]) + Long.parseLong(fields[12]),
-                Long.parseLong(fields[19]), fields[0].equals("Z"));
+                Long.parseLong(fields[19]), fields[0].equals("Z"), Integer.parseInt(fields[17]),
+                stat.substring(stat.indexOf('(') + 1, end));
     }
 
     Snapshot snapshot(Map<Integer, Stat> visible, long now, int busy, boolean includeMemory) {
+        return snapshot(visible, now, busy, includeMemory, false);
+    }
+
+    Snapshot snapshot(Map<Integer, Stat> visible, long now, int busy, boolean includeMemory,
+                      boolean includeProcesses) {
         long elapsed = now - lastTime;
         long ticks = 0;
         boolean changed = false;
@@ -127,7 +158,10 @@ public final class GuestPerformance {
             if (ancestor != root || !visible.containsKey(root) || stat.zombie) continue;
             current.put(pid, stat);
             Stat prior = previous.get(pid);
-            if (prior == null || prior.start != stat.start || prior.parent != stat.parent) changed = true;
+            if (!stat.sameProcess(prior)) {
+                changed = true;
+                processPss.remove(pid);
+            }
             if (prior != null && prior.start == stat.start && prior.ticks <= stat.ticks) {
                 ticks += stat.ticks - prior.ticks;
                 compared = true;
@@ -136,40 +170,138 @@ public final class GuestPerformance {
         // 2026-12：桌面和多进程应用共享大量库，逐进程 RSS 相加会严重高估。
         // smaps_rollup 会遍历页表，稳定时仅每 5 秒读一次。树变化时立即撤下旧总数，
         // 最多每 2 秒重采，避免高频创建子进程时每帧都扫。收起后停止读取。
-        if (changed || current.size() != previous.size()) pssBytes = -1;
+        if (changed || current.size() != previous.size()) {
+            pssBytes = -1;
+            processPss.keySet().retainAll(current.keySet());
+        }
         if (!includeMemory || current.isEmpty()) {
             pssBytes = -1;
+            processPss.clear();
             sampledPss = false;
         } else if (!sampledPss || now - lastPssTime >= (pssBytes < 0 ? 2_000_000_000L : 5_000_000_000L)) {
             pssBytes = treePss(current);
             lastPssTime = now;
             sampledPss = true;
         }
+        if (includeProcesses) {
+            var details = new ArrayList<ProcessRow>(current.size());
+            for (var entry : current.entrySet()) {
+                int pid = entry.getKey();
+                Stat stat = entry.getValue(), prior = previous.get(pid);
+                long delta = prior != null && stat.start == prior.start ? stat.ticks - prior.ticks : -1;
+                details.add(new ProcessRow(pid, stat.parent, processName(pid, stat), cpu(delta, elapsed),
+                        processPss.getOrDefault(pid, -1L), stat.threads));
+            }
+            rows = List.copyOf(details);
+        } else {
+            rows = List.of();
+        }
         previous = current;
         lastTime = now;
-        double cpu = compared && elapsed > 0 && ticksPerSecond > 0
+        return new Snapshot(compared ? cpu(ticks, elapsed) : -1, pssBytes, busy, current.size());
+    }
+
+    private double cpu(long ticks, long elapsed) {
+        return ticks >= 0 && elapsed > 0 && ticksPerSecond > 0
                 ? ticks * 100_000_000_000.0 / elapsed / ticksPerSecond : -1;
-        return new Snapshot(cpu, pssBytes, busy, current.size());
     }
 
     private long treePss(Map<Integer, Stat> current) {
         long sum = 0;
-        try {
-            for (var entry : current.entrySet()) {
+        // 明细与总数共用一次页表遍历。缺项时其余进程仍有参考价值，但不能发布部分总量。
+        processPss.clear();
+        for (var entry : current.entrySet()) {
+            try {
                 File dir = new File(proc, entry.getKey().toString());
                 long bytes = parsePss(read(new File(dir, "smaps_rollup")));
-                if (bytes < 0) return -1;
+                if (bytes < 0) continue;
                 // 读取期间可能退出、换父进程或复用 PID。只发布完整的一轮，
                 // 不将部分进程的 PSS 或 RSS 当作整棵树的 PSS。
                 Stat after = parse(read(new File(dir, "stat")));
                 Stat before = entry.getValue();
-                if (after.zombie || after.start != before.start || after.parent != before.parent) return -1;
+                if (!before.sameProcess(after)) continue;
                 sum = Math.addExact(sum, bytes);
+                processPss.put(entry.getKey(), bytes);
+            } catch (IOException | RuntimeException unavailable) {
+                // 无权读取、进程已退出或总量溢出时，本轮总数不可用。
             }
-            return sum;
-        } catch (IOException | RuntimeException unavailable) {
-            return -1;
         }
+        return processPss.size() == current.size() ? sum : -1;
+    }
+
+    private String processName(int pid, Stat stat) {
+        // Android 的独立窗口名含包名和冒号，不能把它当作客体可执行文件解析。
+        if (pid == root) return "ASL 宿主";
+        if ("libngsession.so".equals(stat.comm)) return "NG 监督器";
+        File dir = new File(proc, Integer.toString(pid));
+        try {
+            String command = read(new File(dir, "cmdline"));
+            // 进程可能在枚举后退出，复用同一 PID 的新进程名称不能贴到旧的采样上。
+            if (stat.sameProcess(parse(read(new File(dir, "stat"))))) return processLabel(command, stat.comm);
+        } catch (IOException | RuntimeException ignored) {
+            // 访问受限时只取本次 stat 里的短名。
+        }
+        return processLabel("", stat.comm);
+    }
+
+    private static String executable(String path) {
+        if (path.indexOf(':') >= 0 || path.indexOf('?') >= 0 || path.indexOf('=') >= 0) return "";
+        String name = path.substring(path.lastIndexOf('/') + 1);
+        if (name.isEmpty() || name.length() > 80 || name.startsWith("-") || name.startsWith(".")) return "";
+        for (int i = 0; i < name.length(); i++) {
+            char c = name.charAt(i);
+            if (!Character.isLetterOrDigit(c) && "._+-".indexOf(c) < 0) return "";
+        }
+        return name;
+    }
+
+    private static boolean loader(String name) {
+        return name.startsWith("ld-linux-") || name.startsWith("ld-musl-") || name.equals("ld.so");
+    }
+
+    static String processLabel(String command, String comm) {
+        // NG 动态入口依次传递启动器、加载器路径及其 argv[0]、选项、程序。
+        // 只解析完整的 NUL 分隔项。不能直接显示命令行，里面可能带登录链接或凭据。
+        int end = command.indexOf('\0');
+        String name = end > 0 ? executable(command.substring(0, end)) : "";
+        if (name.equals("libddexec.so") || loader(name)) {
+            while (end >= 0) {
+                int start = end + 1;
+                end = command.indexOf('\0', start);
+                if (end < 0) break;
+                String token = command.substring(start, end);
+                if (loader(executable(token))) continue;
+                if (token.equals("--library-path") || token.equals("--preload") || token.equals("--argv0")) {
+                    end = command.indexOf('\0', end + 1);
+                    continue;
+                }
+                String program = executable(token);
+                if (!program.isEmpty()) name = program;
+                break;
+            }
+        }
+        if (name.isEmpty()) name = executable(comm);
+        if (name.isEmpty()) name = "—";
+        // Chromium 系应用共用同一可执行文件，仅将已知角色转换为固定标签。
+        int role = command.indexOf("\0--type=");
+        if (role >= 0) {
+            int start = role + 8;
+            int stop = command.indexOf('\0', start);
+            if (stop >= 0) name += switch (command.substring(start, stop)) {
+                case "renderer" -> " · 渲染";
+                case "gpu-process" -> " · GPU";
+                case "utility" -> command.contains("\0--utility-sub-type=network.mojom.NetworkService\0")
+                        ? " · 网络" : " · 工具";
+                // fork 后子进程可能仍持有父进程的 --type，以已更新的线程名为准。
+                case "zygote" -> switch (comm) {
+                    case "CrRendererMain" -> " · 渲染";
+                    case "CrGpuMain" -> " · GPU";
+                    default -> " · 孵化";
+                };
+                default -> "";
+            };
+        }
+        return name;
     }
 
     static long parsePss(String rollup) {

@@ -956,10 +956,16 @@ if fileops.read_text().count("return faccessat(AT_FDCWD, pathname, mode, 0);") !
 for name in ["chmod", "fchmodat", "faccessat"]:
     directory = "AT_FDCWD" if name == "chmod" else "dirfd"
     socket_flags = "flags" if name == "fchmodat" else "0"
+    # GNU tar 在恢复权限时会对归档中的软链接请求 NOFOLLOW，链接目标
+    # 甚至可能尚未解包。普通链接不能跟到目标改权限，也不能按非属主
+    # 返回 EPERM。末级 .ng-ref 是普通文件的内部表示，仍须解析其元数据。
+    lookup = "(flags & AT_SYMLINK_NOFOLLOW ? ng_reference : ng_follow)" if name == "fchmodat" else "ng_follow"
+    nofollow = "flags & AT_SYMLINK_NOFOLLOW" if name == "fchmodat" else "0"
     check = ("int result=ng_native_access_result(dirfd, pathname, mode, !flags);\n    if (result) return result < 0 ? -1 : 0;" if name == "faccessat"
              else """struct stat ds={0};
-    int dfd=ng_directory(""" + directory + """,pathname,0,&ds);
+    int dfd=ng_directory(""" + directory + """,pathname,""" + nofollow + """,&ds);
     if (dfd==-1) return -1;
+    if ((""" + nofollow + """) && S_ISLNK(ds.st_mode)) { errno=EOPNOTSUPP; return -1; }
     if (dfd>=0) {
         if (geteuid() && geteuid()!=ds.st_uid) { errno=EPERM; return ng_finish(dfd,-1); }
         return ng_finish(dfd,fsetxattr(dfd,mode_key,&mode,sizeof(mode),0));
@@ -975,12 +981,20 @@ for name in ["chmod", "fchmodat", "faccessat"]:
 #endif
     if (geteuid()) {
         struct stat current;
-        if (!fstatat(""" + directory + """, pathname, &current, 0) && (current.st_mode & 07777) == mode) return 0;
+        if (fstatat(""" + directory + """, pathname, &current, """ + nofollow + """)) return -1;
+        if ((""" + nofollow + """) && S_ISLNK(current.st_mode)) { errno=EOPNOTSUPP; return -1; }
+        if ((current.st_mode & 07777) == mode) return 0;
         errno = EPERM; return -1;
     }""")
+    resource = """#ifdef NG_SCOPED_ABI
+    int resource_result = ng_resource_access(dirfd, pathname, mode, flags);
+    if (resource_result) return resource_result < 0 ? -1 : 0;
+#endif
+""" if name == "faccessat" else ""
     inject("fileops", name, f"""if (ng_search({directory}, pathname, 0)) return -1;
+    {resource}
     char guest[32];
-    if (ng_follow({directory}, pathname, guest)) pathname = guest;
+    if ({lookup}({directory}, pathname, guest)) pathname = guest;
     if (ng_path(pathname)) return """ + ("ng_guest_access(pathname, mode);" if name == "faccessat" else "ng_guest_mode(pathname, mode);") + "\n    " + check)
 inject("fileops", "faccessat", """#ifdef NG_SCOPED_ABI
     if (!ng_status_origin) {
@@ -1473,6 +1487,15 @@ inject("files", "freopen", """char guest[32];
         ng_finish(fd, 0);
         return result;
     }""")
+# scandir 的过滤器与比较器含内嵌括号，不能套用 inject 的简单签名匹配。
+source = fileops.read_text()
+begin = source.index("int scandir(const char *dirp,")
+body = source.index("{", begin) + 1
+end = source.index("\n}", body)
+if "orig_scandir(target, namelist, filter, compar)" not in source[body:end]:
+    raise ValueError("NativeGuest scandir delegation changed")
+fileops.write_text(source[:body] + "\n    return ng_scan_dir(dirp, namelist, filter, compar);" + source[end:])
+
 inject("fileops", "fchmod", """struct stat st;
 #ifdef NG_SCOPED_ABI
     /* Never retry with stripped mode bits or suppress kernel errors in
@@ -1483,19 +1506,24 @@ inject("fileops", "fchmod", """struct stat st;
     if (object < 0) return -1;
     if (object) {
 #ifdef NG_SCOPED_ABI
-        /* A copy may reapply the exact permissions of the new file.
-         * Only delegate unchanged, unprivileged modes to the kernel.
-         * Never synthesize success or write metadata around a filter. */
+        /* 复制工具按源文件权限对新 FD 执行 fchmod。存储对象的私有模式
+         * 与客体模式独立，不能要求二者相等。仅处理本人持有的托管普通文件，
+         * 原参数交内核检查，拒绝时绝不重试，也不能更新客体权限。
+         * 成功后恢复私有存储模式，避免客体只读文件使存储层无法维护元数据。 */
         struct stat physical;
-        if (S_ISREG(st.st_mode) && st.st_uid == geteuid() &&
-                !(mode & 07000) && !((mode ^ st.st_mode) & 07777)) {
-            if (call_orig_syscall(SYS_fstat, fd, (long)&physical, 0, 0, 0, 0)) return -1;
-            if (physical.st_ino == st.st_ino && physical.st_dev == st.st_dev &&
-                    !((mode ^ physical.st_mode) & 07777))
-                return call_orig_syscall(SYS_fchmod, fd, mode, 0, 0, 0, 0);
+        if (!S_ISREG(st.st_mode) || st.st_uid != geteuid() || (mode & 07000)) {
+            errno = EPERM;
+            return -1;
         }
-        errno = EPERM;
-        return -1;
+        if (call_orig_syscall(SYS_fstat, fd, (long)&physical, 0, 0, 0, 0)) return -1;
+        if (physical.st_ino != st.st_ino || physical.st_dev != st.st_dev ||
+                (physical.st_mode & 07000)) { errno = EPERM; return -1; }
+        if (call_orig_syscall(SYS_fchmod, fd, mode, 0, 0, 0, 0)) return -1;
+        mode &= 0777;
+        if (mode != (physical.st_mode & 0777) &&
+                call_orig_syscall(SYS_fchmod, fd, physical.st_mode & 0777, 0, 0, 0, 0)) return -1;
+        if (mode == (st.st_mode & 07777)) return 0;
+        return fsetxattr(fd, mode_key, &mode, sizeof(mode), XATTR_REPLACE);
 #endif
         if (geteuid() && geteuid() != st.st_uid) { errno = EPERM; return -1; }
         mode &= 07777;
@@ -1704,7 +1732,9 @@ linker = "find_dynamic_linker_for_machine(g_ddnatv_root, probe.e_machine, ld_so,
 branch = "if (" + linker + " && strcmp(elf_target, ld_so) != 0)"
 assert source.count(branch)==1
 source=source.replace(branch, """
-            int musl = probe.e_machine==EM_AARCH64 && !probe.android_interp && ng_dynamic_musl(elf_target);
+            int musl = 0;
+            int ng_runtime = probe.e_machine==EM_AARCH64 && !probe.android_interp &&
+                             ng_direct_runtime(elf_target,0,&musl);
             if (musl) {
                 if (snprintf(ld_so,sizeof(ld_so),"%s%s",g_ddnatv_root,NG_MUSL_INTERP)>=(int)sizeof(ld_so)) {
                     errno=ENAMETOOLONG; return -1;
@@ -1728,7 +1758,7 @@ source=source.replace(exec_mode, """
 #endif
                     errno=EACCES; return -1;
                 }
-                int ng_go = ng_linux && (musl || ng_direct_runtime(elf_target,0));
+                int ng_go = ng_linux && ng_runtime;
                 /* probe.mode comes from the private object (0600). It must
                  * never cause chmod of the guest's executable. */
                 char ng_pin[64];
@@ -1770,7 +1800,7 @@ exec_file.write_text('#include "../static-ng.c"\n'+source.replace(anchor, """   
         char **env=prepare_ddnatv_env(envp,target,NULL);
         const char *leaf = strrchr(static_elf, '/');
         leaf = leaf ? leaf + 1 : static_elf;
-        int supervise = ng_direct_runtime(static_elf,1) || !strcmp(leaf, "ld-musl-aarch64.so.1");
+        int supervise = ng_direct_runtime(static_elf,1,NULL) || !strcmp(leaf, "ld-musl-aarch64.so.1");
         if (ng_static_start(executable,copy,supervise?static_elf:NULL)) {
             int saved=errno;
             if(copy>=0) close(copy);

@@ -47,6 +47,26 @@ static int ng_session_single(int names, const char *id) {
     return single;
 }
 #define NG_STORE_SINGLE ng_session_single
+// 只在快照无法给出答案时调用。每次续读只接受本线程的游标，
+// 旧 ABI、受限子域、并发占用或错误一律回到原本锁内的逐条计数。
+static int ng_session_count(int names, const char *id) {
+    // 静态程序的代理同样在持锁后计算精确名字数。这里不查询客体
+    // 路径、不作授权判断，不可把代理的身份用于目标进程的权限检查。
+    // 若按 ng_status_origin 排除静态请求，应用助手仍逐个读取整个索引。
+    if (!ng_display_session) return 0;
+    int saved = errno;
+    struct stat st;
+    long n = 0;
+    if (!NG_STORE_FSTAT(names, &st)) {
+        n = call_orig_syscall(SYS_prctl, NG_FS_CONTROL, NG_FS_COUNT_NAMES,
+                              st.st_dev, st.st_ino, strtoull(id, NULL, 16), 0);
+        while (n >= (1L << 32))
+            n = call_orig_syscall(SYS_prctl, NG_FS_CONTROL, NG_FS_COUNT_MORE, n, 0, 0, 0);
+    }
+    errno = saved;
+    return n > 0 && n <= INT32_MAX ? (int)n : 0;
+}
+#define NG_STORE_EXACT ng_session_count
 #endif
 #define openat ng_store_open
 #define unlinkat(dir, name, flags) call_orig_syscall(SYS_unlinkat, dir, (unsigned long)(name), flags, 0, 0, 0)
@@ -57,6 +77,7 @@ static int ng_session_single(int names, const char *id) {
 #undef NG_STORE_FSTAT
 #undef NG_STORE_READLINK
 #undef NG_STORE_SINGLE
+#undef NG_STORE_EXACT
 
 // QA mount. Keep internal objects separate from the guest-visible names.
 static int ng_path(const char *path) {
@@ -121,17 +142,14 @@ static int ng_attr_write(int fd, const char *pin, const char *key, const void *b
                              (unsigned long)buf, size, flags, 0);
 }
 
-static int ng_stat_count(int names, int fd, const char *pin, const char *id) {
+static int ng_stat_count(int names, int fd, const char *pin, const char *id, const char *resolved) {
     int count;
     ssize_t n = ng_attr_read(fd, pin, count_key, &count, sizeof(count));
     if (n == sizeof(count) && count > 0) return count;
     if (n < 0 && errno != ENODATA && errno != ENOTSUP) return -1;
-    int single = 0;
-#ifdef NG_SCOPED_ABI
-    // 只有路径查询持有已解析名字和 O_PATH pin，fstat 的 pin 为 NULL。
-    single = pin && ng_session_single(names, id);
-#endif
-    count = single ? 1 : ng_count(names, id);
+    // 路径查询已在同一把锁内验证一个名字。fstat 只有打开的 FD，
+    // 不能据此假设名字还在，必须重查全部候选。
+    count = resolved ? ng_count_locked(names, id, NULL, NULL, resolved) : ng_count(names, id);
     if (count > 0) {
         int saved = errno;
         ng_attr_write(fd, pin, count_key, &count, sizeof(count), 0);
@@ -189,6 +207,10 @@ static int ng_metadata(int fd, const char *pin, struct stat *st) {
     return 0;
 }
 
+// readdir 和 rename 的同对象判断只需要类型及物理 inode。避免仅为目录
+// 展示而在链接数缓存缺失时持锁扫描整个 names。身份、类型和元数据检查
+// 仍在同一把共享锁下进行，完整 stat 和访问权限检查不走这个分支。
+enum { NG_LOOKUP_STAT = -1, NG_LOOKUP_IDENTITY = -2 };
 static int ng_guest_lookup(const char *path, struct stat *st, int access_mode) {
     int saved = errno;
     struct ng_store store;
@@ -203,8 +225,9 @@ static int ng_guest_lookup(const char *path, struct stat *st, int access_mode) {
             snprintf(pin, sizeof(pin), "/proc/self/fd/%d", fd);
             if (!ng_metadata(fd, pin, st)) {
                 if (access_mode >= 0) result = ng_fd_permit(fd, pin, st, access_mode);
+                else if (access_mode == NG_LOOKUP_IDENTITY) result = 0;
                 else {
-                    int count = ng_stat_count(store.names, fd, pin, id);
+                    int count = ng_stat_count(store.names, fd, pin, id, path + 4);
                     if (count > 0) { st->st_nlink = count; result = 0; }
                     else if (!count) errno = ENOENT;
                 }
@@ -212,14 +235,14 @@ static int ng_guest_lookup(const char *path, struct stat *st, int access_mode) {
             ng_finish(fd, result);
         }
     }
-    if (lock >= 0) ng_finish(lock, result);
+    if (lock >= 0) ng_finish_lock(lock, result);
     ng_release(&store);
     if (!result) errno = saved;
     return result;
 }
 
 static int ng_guest_stat(const char *path, struct stat *st) {
-    return ng_guest_lookup(path, st, -1);
+    return ng_guest_lookup(path, st, NG_LOOKUP_STAT);
 }
 
 static int ng_guest_access(const char *path, int mode) {
@@ -247,7 +270,7 @@ static int ng_guest_open(const char *path, int flags, mode_t mode) {
         if (lock < 0) { ng_release(&store); return -1; }
         char id[17];
         if (!ng_resolve(store.names, path + 4, id)) errno = EEXIST;
-        fd = ng_finish(lock, -1);
+        fd = ng_finish_lock(lock, -1);
     } else {
         fd = ng_open(&store, path + 4, flags & ~(O_CREAT | O_EXCL | O_TRUNC));
     }
@@ -340,8 +363,8 @@ static int ng_fd_stat(int fd, struct stat *st) {
     struct ng_store store;
     if (ng_mount(&store)) return -1;
     int lock = ng_lock(&store, LOCK_SH);
-    int count = lock < 0 ? -1 : ng_stat_count(store.names, fd, NULL, id);
-    if (lock >= 0) ng_finish(lock, count);
+    int count = lock < 0 ? -1 : ng_stat_count(store.names, fd, NULL, id, NULL);
+    if (lock >= 0) ng_finish_lock(lock, count);
     ng_release(&store);
     if (count < 0) return -1;
     st->st_nlink = count;

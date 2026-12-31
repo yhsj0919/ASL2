@@ -4,6 +4,10 @@ public final class DesktopSessionTest {
     public static void main(String[] args) {
         String dir = "/tmp/asl-kde.Abcdef12/";
         String display = dir + "wayland-0";
+        String data = DesktopSession.dataDirs(display, "/opt/icons:/usr/share");
+        if (!data.equals(dir + "kde-data:/opt/icons:/usr/share") ||
+                !data.equals(DesktopSession.dataDirs(display, data)) ||
+                DesktopSession.dataDirs("../wayland-0", null) != null) throw new AssertionError();
         String bus = "unix:path=" + dir + "dbus-a123";
         String auth = dir + "xauth_a";
         var env = DesktopSession.environment(display, bus, ":0", auth);

@@ -221,6 +221,21 @@ patch('sc_layer.c', presented, `int ng_layer_still_current(void *token) {
 
 ` + presented);
 const check = '    if (!ab || (ab->video_acquire_fd >= 0 && !ab->video_lease)) return -1;';
+// 一拍可提交两张时，KWin 的动画会比释放定时器快。已排队时新回执
+// 必须继续走原队列，若每张再加一拍，等待会从毫秒累积到数秒。
+// 只给嵌套桌面无显式限帧、无同步持有者的定时等待设置一拍上限。
+// 同拍到期的条目仍按队列顺序逐一检查隔离、重挂和持有关系。
+// 未完成的显示栅栏不进入这个队列，不能按定时器猜测已完成。
+patch('compositor.c', '        int64_t latest = now + interval * (int64_t)(s->releases_pending + 1);',
+    `        extern int asl2_desktop_direct;
+        int coalesce = asl2_desktop_direct && !limit && !holder;
+        int64_t latest = now + interval * (coalesce ? 1 : (int64_t)s->releases_pending + 1);`);
+// 刷新周期缩短或退出显式限帧时，不能把本帧排到未到期的旧帧前面。
+const deadline = '        int64_t latest = now + interval * (coalesce ? 1 : (int64_t)s->releases_pending + 1);';
+patch('compositor.c', deadline, deadline + `
+        if (coalesce && s->releases_pending && latest < s->next_release_ns)
+            latest = s->next_release_ns;`);
+
 // 玄戒投屏时，连续启动动画曾让整个嵌套桌面落后鼠标超过 1 秒。
 // 每次 vsync 的提交预算不限制跨帧积压。用主图层未完成事务限制在途量，
 // 保留三帧流水线；只推迟后续绘制，不提前释放已提交的缓冲或替代释放栅栏。

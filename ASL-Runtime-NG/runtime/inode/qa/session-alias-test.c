@@ -1,5 +1,5 @@
 // 在支持 user xattr 的 Linux 临时目录中运行。
-// cc -O2 -Wall -Wextra -Werror qa/session-alias-test.c -o session-alias-test
+// cc -O2 -Wall -Wextra -Werror -pthread qa/session-alias-test.c -o session-alias-test
 #define _GNU_SOURCE
 #include <assert.h>
 #include <dirent.h>
@@ -55,7 +55,45 @@ static int unique_locked(struct ng_alias_snapshot *snapshot, int names, const ch
     return ng_alias_unique(snapshot, st.st_dev, st.st_ino, strtoull(id, NULL, 16));
 }
 
+// 调用者已经持有 names 的排他锁。覆盖目录分页、错误空间、
+// 同线程重入、另一线程竞争和续读中途取消。不能发布部分计数。
+static void check_exact(const char *base, int names, const struct stat *directory) {
+    struct ng_alias_cursor cursor = {0};
+    uint64_t key = strtoull(paired, NULL, 16);
+    char name[40];
+    for (int i = 0; i < 520; ++i) {
+        snprintf(name, sizeof(name), "extra-%d", i);
+        assert(!symlinkat(single, names, name));
+    }
+    dev_t dev = directory->st_dev;
+    ino_t ino = directory->st_ino;
+    assert(ng_alias_step(&cursor, 1, base, dev, ino + 1, key, 0) < 0);
+    long ticket = ng_alias_step(&cursor, 1, base, dev, ino, key, 0);
+    assert(ticket > INT32_MAX);
+    assert(ng_alias_step(&cursor, 2, base, dev, ino, key, 0) == -EBUSY);
+    assert(ng_alias_step(&cursor, 2, base, 0, 0, 0, ticket) == -ESTALE);
+    long result = ng_alias_step(&cursor, 1, base, dev, ino, key, 0);
+    assert(result > INT32_MAX && result != ticket);
+    assert(ng_alias_step(&cursor, 1, base, 0, 0, 0, ticket) == -ESTALE);
+    while (result > INT32_MAX) result = ng_alias_step(&cursor, 1, base, 0, 0, 0, result);
+    assert(result == 2 && !cursor.dir);
+    assert(ng_alias_step(&cursor, 1, base, dev, ino, key, 0) > INT32_MAX);
+    ng_alias_close_cursor(&cursor);
+    for (int i = 0; i < 520; ++i) {
+        snprintf(name, sizeof(name), "extra-%d", i);
+        assert(!unlinkat(names, name, 0));
+    }
+    assert(!symlinkat("broken", names, "bad"));
+    assert(ng_alias_step(&cursor, 1, base, dev, ino, key, 0) == -EIO && !cursor.dir);
+    assert(!unlinkat(names, "bad", 0));
+}
+
 int main(void) {
+    assert(!ng_alias_expired(512, 1, 249999999));
+    assert(ng_alias_expired(512, 1, 250000000));
+    assert(ng_alias_expired(65536, 0, 250000000));
+    assert(!ng_alias_expired(32768, 1, 250000000));
+    assert(ng_alias_expired(65536, 1, 500000000));
     char tmp[] = "./ng-session-alias-XXXXXX";
     assert(mkdtemp(tmp));
     char *base = realpath(tmp, NULL);
@@ -78,7 +116,20 @@ int main(void) {
     assert(!fsetxattr(names, generation_key, generation, sizeof(generation), XATTR_REPLACE));
     assert(!flock(names, LOCK_EX | LOCK_NB));
     assert(!ng_alias_snapshot_open(base));
+    struct ng_alias_loader loader = {0};
+    struct stat directory;
+    assert(!fstat(names, &directory));
+    check_exact(base, names, &directory);
+    ng_alias_start(&loader, base);
+    assert(loader.active);
+    // 预读与持排他锁的删除并发，调用方不能等锁，也不能使用空位图。
+    assert(!ng_alias_lookup(&loader, directory.st_dev, directory.st_ino, 1));
     assert(!flock(names, LOCK_UN));
+    for (int n = 0; n < 500 && !__atomic_load_n(&loader.done, __ATOMIC_ACQUIRE); n++)
+        usleep(1000);
+    assert(ng_alias_lookup(&loader, directory.st_dev, directory.st_ino, strtoull(single, NULL, 16)));
+    assert(!ng_alias_lookup(&loader, directory.st_dev, directory.st_ino, strtoull(paired, NULL, 16)));
+    assert(loader.current && !loader.active);
 
     struct ng_alias_snapshot *s = ng_alias_snapshot_open(base);
     assert(s && !flock(names, LOCK_EX | LOCK_NB));
@@ -96,6 +147,10 @@ int main(void) {
     generation[1]++;
     assert(!fsetxattr(names, generation_key, generation, sizeof(generation), XATTR_CREATE));
     assert(!unique_locked(s, names, "legacy"));
+    loader.retry_at = 0;
+    assert(!ng_alias_lookup(&loader, directory.st_dev, directory.st_ino, strtoull(single, NULL, 16)));
+    assert(!loader.current && loader.active);
+    ng_alias_stop(&loader); // 持锁退出也必须回收未完成的工作线程。
     assert(!flock(names, LOCK_UN));
     ng_alias_snapshot_close(s);
 

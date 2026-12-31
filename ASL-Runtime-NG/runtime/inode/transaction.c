@@ -8,7 +8,7 @@ static int ng_finish_transaction(struct ng_transaction *tx) {
     if (tx->nested) { --ng_depth; return 0; }
     if (tx->root < 0) return 0;
     int rc = ng_host_call(SYS_unlinkat, tx->root, ".pending", 0, 0, 0);
-    close(tx->root);
+    ng_finish_lock(tx->root, rc);
     --ng_depth;
     return rc;
 }
@@ -31,7 +31,7 @@ static int ng_begin(struct ng_transaction *tx) {
     if (fd < 0) {
         if (errno != EEXIST || ng_reconcile(root)) {
             --ng_depth;
-            return ng_finish(root, -1);
+            return ng_finish_lock(root, -1);
         }
     } else close(fd);
     tx->root = root;
@@ -141,7 +141,7 @@ static int ng_reconcile(int root) {
     }
     int saved = errno;
     if (scan >= 0) close(scan);
-    close(lock);
+    ng_finish_lock(lock, rc);
     ng_release(&store);
     free(tokens.items);
     errno = saved;

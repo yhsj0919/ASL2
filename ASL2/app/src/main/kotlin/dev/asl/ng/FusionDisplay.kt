@@ -98,7 +98,7 @@ internal class FusionDisplay(private val edge: Int, private val nativeEdge: Int,
                     } })
             }
             Card(Modifier.fillMaxWidth()) {
-                SuperSwitch(title = "性能监视框", summary = "显示合成帧率、CPU（单核 100%）和进程树分摊内存（PSS）。GPU 负载不可用时显示合成图形内存。拖动移位，点按收起。",
+                SuperSwitch(title = "性能监视框", summary = "显示合成帧率、CPU（单核 100%）和分摊内存（PSS）。GPU 负载不可用时显示合成图形内存。拖动摘要移位，点按收起。点「进程」查看当前宿主进程树，点 CPU 或 PSS 按降序排列。",
                     checked = monitor, onCheckedChange = { show -> save(context, notify = false) {
                         writeValue(context, MONITOR, if (show) 1 else 0)
                         monitor = show
