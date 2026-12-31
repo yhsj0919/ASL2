@@ -151,6 +151,7 @@ internal object HomeScreen {
             onDispose { status.removeTextChangedListener(watcher) }
         }
         var page by pageState
+        val release = rememberReleaseCheck()
         val progress = installation()
         val account = dialog()?.takeIf { it.setup }
         val home = if (current == null) HomePage.SETUP else HomePage.DASHBOARD
@@ -210,7 +211,7 @@ internal object HomeScreen {
                             Text("新建空间", Modifier.padding(start = 4.dp), color = colors.primary)
                         }
                     }
-                    if (progress == null && account == null && current != null && section != "环境检测" && page in setOf(HomePage.APPLICATIONS, HomePage.DOCKER, HomePage.SETTINGS)) {
+                    if (progress == null && account == null && current != null && section != "环境检测" && section != "关于" && page in setOf(HomePage.APPLICATIONS, HomePage.DOCKER, HomePage.SETTINGS)) {
                         val width = androidx.compose.ui.platform.LocalConfiguration.current.screenWidthDp
                         SpaceSwitch(current.title, ::switch, Modifier.widthIn(max = (width - 232).coerceIn(78, 180).dp))
                     }
@@ -277,6 +278,8 @@ internal object HomeScreen {
                             }
                         page == HomePage.SETTINGS && section == "软件源管理" && current != null ->
                             AptSourceSettings(current.space, main)
+                        page == HomePage.SETTINGS && section == "关于" ->
+                            AboutSettings(release.version, release.result, release.retry, main)
                         page == HomePage.SETTINGS && section == "环境检测" ->
                             EnvironmentCheck(activity, main)
                         page == HomePage.SETTINGS -> LazyColumn(
@@ -287,6 +290,8 @@ internal object HomeScreen {
                             item {
                                 Card(Modifier.fillMaxWidth()) {
                                     AssociationRow("环境检测", "›") { section = "环境检测" }
+                                    AssociationRow("关于", (release.result as? UpdateCheck.Available)?.let { "有新版本 ${it.tag}" }
+                                        ?: "版本 ${release.version}  ›") { section = "关于" }
                                 }
                             }
                             settings.filter { it.actions.isNotEmpty() || it.title == "图形渲染" }.forEach { group ->
