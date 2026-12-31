@@ -221,6 +221,29 @@ patch('sc_layer.c', presented, `int ng_layer_still_current(void *token) {
 
 ` + presented);
 const check = '    if (!ab || (ab->video_acquire_fd >= 0 && !ab->video_lease)) return -1;';
+// 玄戒投屏时，连续启动动画曾让整个嵌套桌面落后鼠标超过 1 秒。
+// 每次 vsync 的提交预算不限制跨帧积压。用主图层未完成事务限制在途量，
+// 保留三帧流水线；只推迟后续绘制，不提前释放已提交的缓冲或替代释放栅栏。
+patch('sc_layer.h', 'int ng_layer_still_current(void *token);',
+      'unsigned ng_desktop_pending(void);\nint ng_layer_still_current(void *token);');
+patch('sc_layer.c', 'int sc_layer_queues(void) {', `unsigned ng_desktop_pending(void) {
+    pthread_mutex_lock(&g_lock);
+    unsigned n = layer_of(SC_LAYER_GAME)->pending_callbacks;
+    pthread_mutex_unlock(&g_lock);
+    return n;
+}
+
+int sc_layer_queues(void) {`);
+patch('compositor.c', 'static void render_scene(void) {\n    bool retaining_resize = false;', `static void render_scene(void) {
+    if (asl2_desktop_direct && g_scene_queues && !g_resize_deadline_ns &&
+        ng_desktop_pending() >= 3) {
+        // Keep the latest dirty scene for vsync. In timer-only mode rearm
+        // the fallback so a final update cannot be stranded after input stops.
+        if (!g_last_vsync_ns || now_ns() - g_last_vsync_ns >= 100000000LL)
+            schedule_render();
+        return;
+    }
+    bool retaining_resize = false;`);
 patch('ahb_swapchain.c', check, check + `
     if (ab->display && (ab->fence_src || (ab->on_layer &&
         !ng_layer_still_current((void *)(uintptr_t)ab->id)))) return -1;`);
