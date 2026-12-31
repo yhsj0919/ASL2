@@ -99,7 +99,6 @@ internal object HomeScreen {
         label: String,
         switchSpace: () -> Unit,
         navigate: (MainDestination) -> Unit,
-        stop: () -> Unit,
     ) = pageView(activity) {
         BackHandler { navigate(MainDestination.DASHBOARD) }
         HomeFrame(MainDestination.TERMINAL, navigate) {
@@ -109,7 +108,6 @@ internal object HomeScreen {
                     Icon(BackIcon, "返回空间列表")
                 }
                 SpaceSwitch(label, switchSpace, Modifier.weight(1f))
-                Button(onClick = stop) { Text("结束会话") }
             }
             AndroidView(
                 factory = {

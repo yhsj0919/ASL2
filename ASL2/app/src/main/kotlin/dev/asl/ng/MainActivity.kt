@@ -51,12 +51,15 @@ class MainActivity : ComponentActivity() {
         // 终端可以跨页面重连。通知跟随 PTY 本身，不持有已断开的 Activity。
         private val app = context.applicationContext
         private val notice = BackgroundTask("终端")
+        val exited = java.util.concurrent.CountDownLatch(1)
         var onExit: ((GuestExecution.Outcome) -> Unit)? = null
         val terminal = UbuntuTerminal(context, launch) { outcome ->
             notice.set(app, false)
             events.close()
             Log.i("NGGuest", "$space $outcome")
-            if (sessions.exited(space, this)) onExit?.invoke(outcome)
+            val removed = sessions.exited(space, this)
+            exited.countDown()
+            if (removed) onExit?.invoke(outcome)
         }
 
         fun displayVisible(visible: Boolean) {
@@ -304,7 +307,7 @@ class MainActivity : ComponentActivity() {
             val incomplete = setupPending(id)
             val terminalState = when (state) {
                 SpaceSessions.State.ACTIVE -> "终端"
-                SpaceSessions.State.STOPPING -> "终端结束中"
+                SpaceSessions.State.STOPPING -> "空间停止中"
                 else -> null
             }
             fun activate() {
@@ -328,13 +331,12 @@ class MainActivity : ComponentActivity() {
                 },
                 if (id.distribution() == "openwrt" && !incomplete) action("启动空间") {
                     activate()
-                    if (LuciService.NAME in SpaceServices.forSpace(id).active.value) stopSpace(target)
-                    else startSpace(target) { showHome() }
+                    startSpace(target) { showHome() }
                 } else if (!incomplete) action("桌面") {
                     activate()
                     showDesktops(target)
                 } else null,
-                incomplete, windows, { stopSpace(target) },
+                incomplete, windows,
             )
         }
         val counts = cards.groupingBy { it.title }.eachCount()
@@ -645,6 +647,10 @@ class MainActivity : ComponentActivity() {
             else task()
         }
         val choices = buildList {
+            // 从目标卡片读取实时状态，长按非当前空间时也只停止该空间。
+            if (sessions.state(id) == SpaceSessions.State.ACTIVE || SpaceServices.forSpace(id).active.value.isNotEmpty()) {
+                add(action("停止空间", sessions.state(id) != SpaceSessions.State.STOPPING) { stopSpace(space) })
+            }
             add(action("重命名") {
                 dialog.value = SpaceDialog("重命名空间", dismissLabel = "取消",
                     input = SpaceDialog.Input("空间名称", title, "保存") { name ->
@@ -958,8 +964,15 @@ class MainActivity : ComponentActivity() {
             status.text = "请先结束此空间的图形窗口和 Docker 引擎"
             return
         }
-        sessions.find(id)?.let { if (sessions.requestStop(id, it)) it.terminal.close() }
-        manage("空间已停止") { SpaceServices.forSpace(id).stopAll() }
+        val entry = sessions.find(id)
+        if (entry != null && sessions.requestStop(id, entry)) entry.terminal.close()
+        manage("空间已停止") {
+            SpaceServices.forSpace(id).stopAll()
+            // PTY 退出回调在主线程摘除会话。后台等待后再重建看板，
+            // 避免进程已退出但卡片仍保留 STOPPING 快照。
+            if (entry != null && !entry.exited.await(10, java.util.concurrent.TimeUnit.SECONDS))
+                throw IOException("终端尚未退出，请稍后刷新看板")
+        }
     }
 
     private fun startSpace(target: LinuxSpace, password: String? = null, asRoot: Boolean = false, ready: () -> Unit) {
@@ -1056,12 +1069,8 @@ class MainActivity : ComponentActivity() {
                     }, item.terminal.enabled)
             }))
         }
-        setContentView(HomeScreen.terminal(this, view, label, ::switchSpace, ::navigate) {
-            if (sessions.requestStop(entry.space, entry)) {
-                returnFromTerminal()
-                entry.terminal.close()
-            }
-        })
+        // 终端属于空间。离开页面只解绑视图，停止操作统一由看板发起。
+        setContentView(HomeScreen.terminal(this, view, label, ::switchSpace, ::navigate))
     }
 
     private fun detachTerminal() {

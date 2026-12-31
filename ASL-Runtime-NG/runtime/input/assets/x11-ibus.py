@@ -5,6 +5,14 @@ import subprocess
 import sys
 import time
 
+# 由嵌套桌面的 XDG 自启动拉起时，无需通知外层 X11 启动器。
+nested = len(sys.argv) == 1
+if nested:
+    if not os.getenv("ASL_IBUS_SOCKET") or not os.getenv("DISPLAY"):
+        sys.exit(0)
+    runtime = os.environ["XDG_RUNTIME_DIR"]
+    sys.argv.extend([runtime + "/ng-xim.ready", runtime + "/ng-xim.pid"])
+
 import gi
 gi.require_version("IBus", "1.0")
 from gi.repository import Gio, GLib, IBus
@@ -83,7 +91,9 @@ try:
         def do_process_key_event(self, keyval, keycode, state):
             return False
 
-    if os.environ.get("ASL_DESKTOP_SIZE"):
+    # 桌面 IBus 会把焦点交给 fake 占位上下文；按上下文 ID 跟踪，
+    # 防止在启动页弹键盘或把前一窗口的失焦误用到新编辑器。
+    if nested or os.environ.get("ASL_DESKTOP_SIZE"):
         class DesktopFactory(IBus.Factory):
             next_id = 0
 
@@ -377,7 +387,7 @@ try:
 
     try:
         from x11_clipboard import X11Clipboard
-        clipboard = X11Clipboard(send_bridge)
+        clipboard = X11Clipboard(send_bridge, cursor_only=nested)
         GLib.io_add_watch(clipboard.display.fileno(), GLib.PRIORITY_DEFAULT,
                           GLib.IO_IN, clipboard.dispatch)
     except Exception as error:

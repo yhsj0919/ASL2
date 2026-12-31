@@ -206,6 +206,11 @@ class KdeDesktopActivity : FusionActivity() {
                     activity.assets.open("kde/$asset").use { Files.copy(it, file, java.nio.file.StandardCopyOption.REPLACE_EXISTING) }
                     Files.setPosixFilePermissions(file, fileMode)
                 }
+                val autostart = Files.createDirectories(defaults.resolve("autostart"))
+                Files.setPosixFilePermissions(autostart, directoryMode)
+                val xim = autostart.resolve("ng-xwayland-input.desktop")
+                Files.writeString(xim, "[Desktop Entry]\nType=Application\nName=NG XWayland Input\nTryExec=/usr/bin/ibus-daemon\nExec=/usr/bin/python3 /run/ng-display/x11-ibus.py\nOnlyShowIn=KDE;\n")
+                Files.setPosixFilePermissions(xim, fileMode)
                 for (version in listOf("gtk-3.0", "gtk-4.0")) {
                     val gtk = Files.createDirectories(defaults.resolve(version))
                     Files.setPosixFilePermissions(gtk, directoryMode)

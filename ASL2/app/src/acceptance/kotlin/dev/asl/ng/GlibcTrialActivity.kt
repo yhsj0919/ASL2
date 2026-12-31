@@ -258,6 +258,19 @@ class GlibcTrialActivity : Activity() {
                 echo preload-ok
                 test "$(printf NG | iconv -f UTF-8 -t UTF-16LE | iconv -f UTF-16LE -t UTF-8)" = NG
                 sudo -k
+                if test "${distro}" = ubuntu; then
+                    # 只在本轮随机空间刷新索引。要求任一源失败时返回非零，
+                    # 不能用旧索引或仅凭 sudo 能提权判定网络通过。
+                    hostname -i >/dev/null || exit 49
+                    printf '%s\n' "${'$'}test_password" | sudo -k -S -p '' apt-get -o APT::Update::Error-Mode=any update || exit 50
+                    echo sudo-update-ok
+                fi
+                # 清空环境不能让仍加载网络桥的子进程失去空间路由。
+                # 只比对端点，不向验收日志写入实际值。
+                if test -n "${'$'}{NG_TUN_AUTO-}"; then
+                    test "${'$'}(env -i /usr/bin/printenv NG_TUN_AUTO)" = "${'$'}NG_TUN_AUTO" || exit 47
+                    test "${'$'}(printf '%s\n' "${'$'}test_password" | sudo -k -S -p '' /usr/bin/printenv NG_TUN_AUTO)" = "${'$'}NG_TUN_AUTO" || exit 48
+                fi
                 test "$(printf '%s\n' "${'$'}test_password" | LD_PRELOAD=libm.so.6 sudo -k -S -p '' /usr/bin/id -u)" = 0
                 unset test_password
                 echo allowed

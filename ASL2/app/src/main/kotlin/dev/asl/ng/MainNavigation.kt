@@ -59,10 +59,6 @@ internal val AddIcon = navigationIcon("Add") {
     moveTo(4f, 12f); lineTo(20f, 12f)
 }
 
-internal val StopSpaceIcon = navigationIcon("Stop space") {
-    moveTo(5f, 5f); lineTo(19f, 5f); lineTo(19f, 19f); lineTo(5f, 19f); close()
-}
-
 internal val MoreIcon = ImageVector.Builder("More", 24.dp, 24.dp, 24f, 24f).apply {
     path(fill = SolidColor(Color.Black)) {
         for (x in listOf(5f, 12f, 19f)) {

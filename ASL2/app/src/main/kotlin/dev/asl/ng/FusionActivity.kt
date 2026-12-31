@@ -45,6 +45,9 @@ open class FusionActivity : WaylandActivity() {
     private var backDeadline = 0L
     private var input: FusionInput? = null
     private var x11Input: X11Input? = null
+    private var nestedXim: X11Input? = null
+    private var ximFocused = false
+    private var waylandFocused = false
     private var clipboardQaDistro: String? = null
     private val desktopDistro get() = if (this is KdeDesktopActivity)
         intent.getStringExtra("distribution") ?: "ubuntu" else null
@@ -379,6 +382,7 @@ open class FusionActivity : WaylandActivity() {
             if (nestedOutput()) put("NG_NESTED_OUTPUT", "1")
             put("ASL_KDE_SCALE", (sessionDpi() / 96.0).coerceIn(0.5, 5.0).toString())
             x11Input?.let { put("ASL_KDE_INPUT", it.socketName) }
+            nestedXim?.let { put("ASL_IBUS_SOCKET", it.socketName) }
         } else FusionAppearance.environment(this, space, session).toMutableMap()
         if (this !is KdeDesktopActivity) {
             openTarget = OpenTargetBridge(this, space, session).also { environment.putAll(it.start()) }
@@ -1179,8 +1183,17 @@ open class FusionActivity : WaylandActivity() {
         if (!displayOnlyQa && hasWindowFocus()) clipboardQaDistro?.let { input?.startClipboardRegression(it, x11) }
         if (x11 || this is KdeDesktopActivity) {
             try {
-                x11Input = X11Input({ active -> onTextFocus(false, active) },
+                x11Input = X11Input({ active ->
+                    waylandFocused = active
+                    onTextFocus(false, active || ximFocused)
+                },
                     { text -> if (!adjacentFocused) input?.fromGuest(text) })
+                // KWin 的原生输入上下文不覆盖 XWayland 的 XIM 编辑器。
+                // 两个通道独立连接，避免后到的 blur 清掉另一通道的焦点。
+                if (nestedOutput()) nestedXim = X11Input({ active ->
+                    ximFocused = active
+                    onTextFocus(false, active || waylandFocused)
+                }, {})
             } catch (error: IOException) {
                 Log.w("NGFusion", "Could not start IBus bridge", error)
             }
@@ -1344,7 +1357,7 @@ open class FusionActivity : WaylandActivity() {
     }
 
     private fun checkEditableTap(adjacent: Boolean, x: Float, y: Float) {
-        val usesX11 = if (adjacent) adjacentX11 else x11
+        val usesX11 = if (adjacent) adjacentX11 else x11 || (nestedXim != null && !waylandFocused)
         if (!usesX11) {
             showKeyboardAutomatically(adjacent)
             return
@@ -1358,7 +1371,9 @@ open class FusionActivity : WaylandActivity() {
                 !hasWindowFocus() || SystemClock.uptimeMillis() > editableUntil) return@postDelayed
             if (adjacent) sendAdjacent(FusionAdjacentService.EDITABLE_HIT, serial, 0,
                 Bundle().apply { putFloat("x", x); putFloat("y", y) })
-            else x11Input?.hit(serial, x, y) { editableResult(false, serial, it) }
+            else (nestedXim ?: x11Input)?.hit(serial, x, y) {
+                if (!nestedOutput() || !waylandFocused) editableResult(false, serial, it)
+            }
         }, 85)
     }
 
@@ -1373,7 +1388,7 @@ open class FusionActivity : WaylandActivity() {
 
     private fun showKeyboardAutomatically(adjacent: Boolean) {
         if (adjacent != adjacentFocused) return
-        if ((if (adjacent) adjacentX11 else x11) &&
+        if ((if (adjacent) adjacentX11 else x11 || (nestedXim != null && !waylandFocused)) &&
             (!editableHit || SystemClock.uptimeMillis() > editableUntil)) return
         // XIM 在只有启动弹窗时也会取得窗口焦点。此时没有可独立定位的
         // 编辑器，不能把窗口激活、点按只读正文或勾选框当作输入请求。
@@ -1430,6 +1445,7 @@ open class FusionActivity : WaylandActivity() {
     fun sendText(text: String, preedit: Boolean) {
         if (adjacentFocused) sendAdjacent(FusionAdjacentService.TEXT, if (preedit) 1 else 0, 0,
             Bundle().apply { putString("text", text) })
+        else if (ximFocused && !waylandFocused) nestedXim?.send(text, preedit)
         else if (x11 || this is KdeDesktopActivity) x11Input?.send(text, preedit)
         else if (preedit) Compositor.preeditText(text)
         else Compositor.commitText(text)
@@ -1482,6 +1498,7 @@ open class FusionActivity : WaylandActivity() {
         stopped = true
         closeAdjacent()
         input?.close()
+        nestedXim?.close()
         x11Input?.close()
         Compositor.setClipboardListener(null)
         Compositor.setServerFrameListener(null)

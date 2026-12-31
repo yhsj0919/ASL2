@@ -19,8 +19,8 @@ android {
   manifestPlaceholders.terminalQaExported = (providers.gradleProperty("ngApplicationId").orNull == "dev.asl.ng.acceptance").toString()
   minSdk 35
   targetSdk 35
-  versionCode 11
-  versionName '0.2.9'
+  versionCode 14
+  versionName '0.2.12'
   manifestPlaceholders.aslLabel = 'ASL2'
   resValue 'string', 'image_catalog_url', providers.gradleProperty('ngImageCatalogUrl').getOrElse('')
  }
@@ -76,9 +76,9 @@ def approved = [
  '../.stage/assets/asl-components/g2-mesa.bundle': '7b6c0870d934240d93a8b5102d4c63b0203dfd04e40a0def65e8ac30edca7a2a',
  // 终端和图形会话的身份映射必须成对更新。这里校验 strip 前的输入。
  '../.stage/jniLibs/arm64-v8a/libngsession.so': '1f28c547cd2741cc586fb274942d9ad46d7a146738626d7cefc88a91d4ff1fdf',
- '../../ASL-Runtime-NG/runtime/inode/jniLibs/arm64-v8a/libng-hook.so': '04af50c36a0b98065e85084d1854386417ac0f590307412c1f19adeaa4669419',
+ '../../ASL-Runtime-NG/runtime/inode/jniLibs/arm64-v8a/libng-hook.so': 'ef4d7684ecfda2ae9d493dbfe192dd89ea8edfdcf87fd80d20f8c37a15e381b1',
  '../../ASL-Runtime-NG/runtime/inode/jniLibs/arm64-v8a/libng-sysv.so': 'e0df5e2b59173593dbe13ee75c28c57995dacb8716b72ce2316d0a57092a8ff6',
- '../../ASL-Runtime-NG/runtime/inode/jniLibs/arm64-v8a/libng-scoped.so': 'c4059429e769d664479dfbb5c3112523f032ab10cbff958b9328bad12a3b9f8b',
+ '../../ASL-Runtime-NG/runtime/inode/jniLibs/arm64-v8a/libng-scoped.so': 'cdbe263c64541c64a13d15abf12edf3cc758d2043a9e1f5f1936f5bf35e40af7',
  // 直出队列与释放栅栏的行为变更没有改变 JNI 签名，单查方法名无法识别旧合成器。
  '../.stage/wayland-qa-jni/arm64-v8a/libdroiddeckwayland.so': '3cd46d9555bc295557b4c8ae7efb0828972257f3d9adf4ad82be02df220d6ccd',
  // MUSL-04: 进程内模块与同批 NG hook 一起验收，缺失或替换时阻止发布。

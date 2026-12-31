@@ -29,6 +29,7 @@ source = source.replace(proc_open, """int (*real_openat)(int, const char *, int,
 anchor = "__attribute__((constructor(103))) static void init_ddnatv_hook_early"
 source = source.replace(anchor, """static char *ng_private_preload;
 static char *ng_private_libpath;
+static char *ng_tun_launch;
 static char *ng_archive_dir;
 static void ng_release_dynamic_pin(void);
 #ifdef NG_SCOPED_ABI
@@ -158,6 +159,11 @@ static void ng_take_bootstrap_environment(void) {
 #define setenv write_env
 #define unsetenv remove_env
 #endif
+    // sudo、env -i 和自行构造 envp 的服务会清空环境，但不会离开
+    // 空间网络。与预加载库一起保留原端点，不能因 ENODEV 绕过策略路由。
+    const char *tun = getenv("NG_TUN_AUTO");
+    if (tun && !strncmp(tun,"ng-tun-",7) && strlen(tun)==79 &&
+        !(ng_tun_launch = strdup(tun))) _exit(125);
     // 仅保存启动器的缓存路径。客体环境和后续 exec 均不得追加任意宿主目录。
 #ifdef __GLIBC__
     const char *locale_dir = getenv("DDNATV_LOCALE_CACHE");
@@ -235,13 +241,33 @@ static void ng_take_bootstrap_environment(void) {
 setup.write_text(source.replace("    compact_loader_args(argc, argv);",
     "    compact_loader_args(argc, argv);\n    ng_take_bootstrap_environment();", 1))
 
+net = Path("hook/net.c")
+source = net.read_text()
+anchor = "        int fallback = synthesize_fallback_addrinfo(node, service, hints, res);"
+assert source.count(anchor) == 1
+net.write_text(source.replace(anchor, """        /* 空间改名不修改发行版 hosts。保留 NSS 成功结果和数字查询；
+         * 本机名未配置时使用回环地址，避免 sudo 将本机名送往外部 DNS。 */
+        if (orig_getaddrinfo && g_hostname[0] && !strcasecmp(node, g_hostname) &&
+            (ret == EAI_NONAME || ret == EAI_AGAIN)) {
+            const char *local = mod_hints.ai_family == AF_INET6 ? "::1" : "127.0.1.1";
+            int rc = orig_getaddrinfo(local, service, &mod_hints, res);
+            if (!rc && (mod_hints.ai_flags & AI_CANONNAME) && *res) {
+                char *name = strdup(g_hostname);
+                if (!name) { freeaddrinfo(*res); *res = NULL; return EAI_MEMORY; }
+                free((*res)->ai_canonname);
+                (*res)->ai_canonname = name;
+            }
+            return rc;
+        }
+""" + anchor))
+
 env = Path("hook/env.c")
 source = env.read_text()
 # Carry terminal credentials across exec even when the caller clears its
 # environment. Children must not select their identity via NG_UID/NG_GID.
 anchor = '    char **new_env = calloc(count + 25, sizeof(char *));'
 assert source.count(anchor)==1
-source = source.replace(anchor, anchor.replace('+ 25', '+ 38'))
+source = source.replace(anchor, anchor.replace('+ 25', '+ 39'))
 anchor = "        if (has_preload && envp[i][0] == 'L'"
 assert source.count(anchor)==1
 source = source.replace(anchor, """#ifndef NG_SCOPED_ABI
@@ -268,6 +294,7 @@ source = source.replace(limit, """
 """)
 before = source.index("        if (has_preload && envp[i][0] == 'L'")
 source = source[:before] + """
+        if (ng_tun_launch && !strncmp(envp[i], "NG_TUN_AUTO=", sizeof("NG_TUN_AUTO=")-1)) continue;
         if (!strncmp(envp[i], "DDNATV_CLIENT_PRELOAD=", 22) ||
             !strncmp(envp[i], "DDNATV_ALLOC_BOOT=", sizeof("DDNATV_ALLOC_BOOT=")-1) ||
             !strncmp(envp[i], "DDNATV_LOCALE_CACHE=", sizeof("DDNATV_LOCALE_CACHE=") - 1)) continue;
@@ -305,7 +332,12 @@ source = source.replace("if (hook) {", """if (!has_preload && ng_private_preload
         if (asprintf(&str, "LD_PRELOAD=%s", ng_private_preload) >= 0) new_env[dst++] = str;
     } else if (hook) {""", 1)
 source = source.replace("    new_env[dst] = NULL;\n    return new_env;\n}\n\nstatic void free_modified_env",
-    """#ifdef NG_SCOPED_ABI
+    """    if (ng_tun_launch) {
+        char *endpoint = NULL;
+        if (asprintf(&endpoint, "NG_TUN_AUTO=%s", ng_tun_launch) < 0) _exit(125);
+        new_env[dst++] = endpoint;
+    }
+#ifdef NG_SCOPED_ABI
     if (ng_tree_meta[0]) {
         char *str = NULL;
         if (asprintf(&str, "NG_TREE_META=%s", ng_tree_meta) >= 0) new_env[dst++] = str;

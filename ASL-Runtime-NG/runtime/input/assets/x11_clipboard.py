@@ -26,6 +26,23 @@ def _unnamed_cursor_hit(reply):
     if not (3 <= w <= 192 and 8 <= h <= 192 and len(reply.payload) >= 4 * w * h):
         return "unknown"
     mask = reply.payload[3:4*w*h:4]  # ARM64 little-endian ARGB
+    # 排版编辑器会在 I 形旁追加对齐提示。只取热点连通的主体，
+    # 保留下面对两端、竖干和热点的约束，避免把箭头或十字当正文。
+    if not (0 <= reply.hot_x < w and 0 <= reply.hot_y < h):
+        return "unknown"
+    pending = [(reply.hot_x, reply.hot_y)]
+    body = bytearray(w*h)
+    while pending:
+        x, y = pending.pop()
+        if not (0 <= x < w and 0 <= y < h):
+            continue
+        i = y*w+x
+        if body[i] or mask[i] < 128:
+            continue
+        body[i] = 255
+        pending.extend(((x-1,y), (x+1,y), (x,y-1), (x,y+1)))
+    if body[reply.hot_y*w+reply.hot_x]:
+        mask = body
     rows = []
     for y in range(h):
         xs = [x for x, alpha in enumerate(mask[y*w:(y+1)*w]) if alpha >= 128]
@@ -62,7 +79,7 @@ def _cursor_hit(reply):
 
 
 class X11Clipboard:
-    def __init__(self, report):
+    def __init__(self, report, cursor_only=False):
         self.report = report
         self.display = display.Display()
         self.window = self.display.screen().root.create_window(
@@ -77,6 +94,9 @@ class X11Clipboard:
         self.chunks = None
         version = self.display.xfixes_query_version()
         self.cursor_names = version.major_version >= 2
+        if cursor_only:
+            # 嵌套桌面由 Wayland 桥管理剪贴板，XIM 只需要指针。
+            return
         self.display.xfixes_select_selection_input(
             self.window, self.clipboard, xfixes.XFixesSetSelectionOwnerNotifyMask
         )

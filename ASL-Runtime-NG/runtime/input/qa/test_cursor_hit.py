@@ -31,6 +31,15 @@ class CursorHitTest(unittest.TestCase):
         self.assertEqual(_cursor_hit(cursor(rows=self.beam)), "yes")
         self.assertEqual(_cursor_hit(cursor(rows=self.beam, hot=(0, 0))), "unknown")
 
+    def test_alignment_hint_next_to_beam(self):
+        reply = cursor(rows=self.beam)
+        pixels = bytearray(reply.payload)
+        for y in (3, 5, 7):
+            for x in (6, 7, 8):
+                pixels[4*(9*y+x)+3] = 255
+        reply.payload = bytes(pixels)
+        self.assertEqual(_cursor_hit(reply), "yes")
+
     def test_other_shapes_do_not_request_keyboard(self):
         for rows in ([0] * 15, [1] * 7 + [9] + [1] * 7, [1, 3, 5, 7, 9] + [3] * 10,
                      [7] + [1] * 5 + [0] + [1] * 5 + [7], [1] * 15):

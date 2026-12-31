@@ -760,6 +760,27 @@ public final class Fusion {
         var request = !render.scoped() ? VideoRequest.AUTO
                 : render.chromium() ? VideoRequest.VA_API : VideoRequest.V4L2_M2M;
         var client = clientEnvironment.prepare(request);
+        // 融合进程不继承 Plasma 桌面环境，Qt 默认调色板会把标题栏绘成蓝色。
+        // 只在已安装平台主题时提供默认值，保留应用指定的主题及真实桌面身份。
+        if (client.containsKey("NG_FUSION_APPEARANCE") && !client.containsKey("QT_QPA_PLATFORMTHEME")) {
+            for (String qtBase : new String[]{"/usr/lib/aarch64-linux-gnu", "/usr/lib64", "/usr/lib"}) {
+                if (space.guestPath(qtBase + "/qt6/plugins/platformthemes/KDEPlasmaPlatformTheme6.so").isFile()) {
+                    env.putIfAbsent("QT_QPA_PLATFORMTHEME", "kde");
+                    break;
+                }
+            }
+        }
+        // Plasma 登录后才有 XWayland 的 DISPLAY 和授权文件。仅为本次嵌套
+        // 桌面提供现有的 IBus 桥，保留原生 Wayland 的输入法选择。
+        if (!x11 && !scoped && uid > 0 && "1".equals(client.get("NG_NESTED_OUTPUT"))
+                && client.containsKey("ASL_IBUS_SOCKET") && space.guestPath("/usr/bin/ibus-daemon").canExecute()) {
+            space.installInputBridge(session);
+            env.put("IBUS_ADDRESS", "unix:abstract=" + client.get("ASL_IBUS_SOCKET") + "-bus");
+            env.put("XMODIFIERS", "@im=ibus");
+            // Qt 5 的 xcb 插件不一定选择 XIM。Qt 6.7+ 优先保留原生 Wayland。
+            env.putIfAbsent("QT_IM_MODULES", "wayland;ibus");
+            env.putIfAbsent("QT_IM_MODULE", "ibus");
+        }
         // 到这里才能区分整桌面 X11 和普通融合窗口，延后选择 IPC 租约。
         if (needsX11Ipc) {
             resources.ipc = GuestIpcDirectory.acquire(space, Math.toIntExact(uid), Integer.parseInt(env.get("NG_GID")),

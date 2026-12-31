@@ -47,7 +47,6 @@ internal data class HomeSpace(
     val desktop: HomeAction?,
     val setupPending: Boolean,
     val windows: Map<Int, FusionWindowRegistry.Window?>,
-    val stopSpace: () -> Unit,
 ) {
     val id: LinuxSpace.Id = space.id()
     val key: String get() = "${id.distribution()}-${id.number()}"
@@ -289,11 +288,11 @@ private fun SpaceCard(item: HomeSpace, active: Boolean, enabled: Boolean, stoppi
             Row(Modifier.fillMaxWidth().padding(top = 4.dp)) {
                 CardAction(MainDestination.TERMINAL.icon, item.terminal, enabled, Modifier.weight(1f))
                 item.desktop?.takeIf {
-                    item.id.distribution() == "openwrt" || item.desktopActive ||
-                        KdeInstallation.supports(item.id.distribution()) || !installed.isNullOrEmpty()
+                    if (item.id.distribution() == "openwrt") LuciService.NAME !in services
+                    else item.desktopActive || KdeInstallation.supports(item.id.distribution()) || !installed.isNullOrEmpty()
                 }?.let {
                     val action = when {
-                        item.id.distribution() == "openwrt" -> it.copy(title = if (address != null) "停止空间" else "启动空间")
+                        item.id.distribution() == "openwrt" -> it
                         item.desktopActive -> it.copy(title = "重连桌面")
                         installed?.isEmpty() == true -> it.copy(title = "安装桌面")
                         (installed?.size ?: 0) > 1 || (KdeInstallation.supports(item.id.distribution()) &&
@@ -302,10 +301,6 @@ private fun SpaceCard(item: HomeSpace, active: Boolean, enabled: Boolean, stoppi
                         else -> it
                     }
                     CardAction(MainDestination.APPLICATIONS.icon, action, enabled && !stopping, Modifier.weight(1f))
-                }
-                if (services.isNotEmpty() && address == null) {
-                    CardAction(StopSpaceIcon, HomeAction("停止空间", Runnable(item.stopSpace)),
-                        enabled && !stopping, Modifier.weight(1f))
                 }
             }
         }
