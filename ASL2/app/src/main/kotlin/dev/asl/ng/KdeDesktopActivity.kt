@@ -79,7 +79,9 @@ class KdeDesktopActivity : FusionActivity() {
             if [ ! -d /tmp/.X11-unix ]; then mkdir -m 1777 /tmp/.X11-unix; fi
             export LANG=zh_CN.UTF-8 LANGUAGE=zh_CN:zh LC_MESSAGES=zh_CN.UTF-8
             export XDG_SESSION_TYPE=wayland XDG_CURRENT_DESKTOP=KDE XDG_MENU_PREFIX=plasma-
-            export KDE_FULL_SESSION=true KDE_SESSION_VERSION=6 QT_QPA_PLATFORM=wayland
+            # startplasma-wayland 已选定会话类型。不要让整个菜单进程树强制使用
+            # Wayland 插件，使用私有 Qt 的 X11 应用及其辅助进程需自行选择后端。
+            export KDE_FULL_SESSION=true KDE_SESSION_VERSION=6
             if [ "$(id -u)" != 0 ] && [ -x /run/ng-display/bin/xdg-settings ]; then
                 export PATH="/run/ng-display/bin:${'$'}PATH"
             fi

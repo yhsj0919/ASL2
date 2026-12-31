@@ -319,6 +319,14 @@ again:
         int status;
         pid_t finished;
         while ((finished = waitpid(-1, &status, WNOHANG)) > 0) {
+#ifdef NG_QA_REAP_TRACE
+            // 桌面会话会收养脱离原父进程的网页宿主。仅诊断构建记录回收结果，
+            // 区分正常退出、信号终止和空间清理，不采集命令行、网址或账号信息。
+            if (WIFEXITED(status) || WIFSIGNALED(status))
+                TREE_LOG("reap session=%d pid=%d exit=%d signal=%d stopping=%d",
+                         guest, finished, WIFEXITED(status) ? WEXITSTATUS(status) : -1,
+                         WIFSIGNALED(status) ? WTERMSIG(status) : 0, !!(guest_done || stopped));
+#endif
             if (finished == guest) {
                 guest_done = 1;
                 guest_status = status;

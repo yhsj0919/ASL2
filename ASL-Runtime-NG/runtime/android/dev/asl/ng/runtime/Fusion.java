@@ -691,12 +691,16 @@ public final class Fusion {
             if (!x11 && gtk != null) {
                 env.put("GDK_PIXBUF_MODULE_FILE", GUEST_PIXBUF + "/loaders.cache");
                 String inputModule = "/usr/lib/aarch64-linux-gnu/gtk-3.0/3.0.0/immodules/im-wayland.so";
-                if (inside(inputModule).isFile()) {
+                // Wayland 父进程可能派生 GDK_BACKEND=x11 的网页进程。强制继承
+                // im-wayland 会在文本框聚焦时对空代理调用 wl_proxy_get_version。
+                // 优先沿用发行版模块表，由 GTK 按实际 GdkDisplay 选输入上下文。
+                // 精简镜像没有模块表时仅补充发现路径，不强制后代使用该模块。
+                if (inside(inputModule).isFile() &&
+                        !inside("/usr/lib/aarch64-linux-gnu/gtk-3.0/3.0.0/immodules.cache").isFile()) {
                     File cache = new File(session, "gtk-wayland-immodules.cache");
                     Files.writeString(cache.toPath(), "\"" + inputModule
                             + "\"\n\"wayland\" \"Wayland\" \"gtk30\" \"/usr/share/locale\" \"\"\n");
                     env.put("GTK_IM_MODULE_FILE", GUEST_DISPLAY + "/" + cache.getName());
-                    env.put("GTK_IM_MODULE", "wayland");
                 }
                 env.put("XDG_DATA_DIRS", GUEST_PIXBUF + ":/usr/local/share:/usr/share");
                 if (!scoped) env.put("LD_PRELOAD", env.get("LD_PRELOAD") + ":" + gtk + "/libgdk_pixbuf-2.0.so.0");
