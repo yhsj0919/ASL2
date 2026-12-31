@@ -28,6 +28,9 @@ enum ng_tree_op {
     NG_TREE_TASK_LIST,
     NG_TREE_STATM,
     NG_TREE_TASK_COMM,
+    NG_TREE_SELF_NS_ACCESS,
+    NG_TREE_CHILD_UMASK,
+    NG_TREE_SELF_FDS,
 };
 
 /* Rights travel out of band. Neither a PID nor a guest fd number is
@@ -47,7 +50,7 @@ enum ng_self_directory { NG_FD_LIST = 1, NG_TASK_METADATA };
 enum ng_fs_op {
     NG_FS_SEAL_FDINFO = 1, NG_FS_SEAL_FD, NG_FS_CHDIR_ROOT, NG_FS_STATE,
     NG_FS_GET_CAPS, NG_FS_DROP_CAPS, NG_FS_IS_FD_LIST, NG_FS_AUDIT, NG_FS_DISPLAY,
-    NG_FS_STACK_TOP, NG_FS_STACK_LIMIT, NG_FS_SINGLE_NAME
+    NG_FS_STACK_TOP, NG_FS_STACK_LIMIT, NG_FS_SINGLE_NAME, NG_FS_CHILD_AUDIT
 };
 enum ng_self_field {
     NG_ID_STATE, NG_ID_UID, NG_ID_GID, NG_ID_PID, NG_ID_PARENT, NG_ID_DEPTH,

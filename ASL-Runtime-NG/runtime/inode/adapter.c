@@ -490,9 +490,25 @@ static int ng_open_proc_view_as(int dir, const char *path, int flags, pid_t supe
                 return fcntl(dir, (flags & O_CLOEXEC) ? F_DUPFD_CLOEXEC : F_DUPFD, 0);
             }
             if ((!strcmp(path, "self/fd/") || !strcmp(path, "self/fd")) &&
-                (flags & O_DIRECTORY) && !(flags & ~(O_CLOEXEC | O_DIRECTORY | O_NONBLOCK | O_LARGEFILE)) &&
-                ng_fs_op(NG_FS_AUDIT, 0, 0) == 1)
-                return call_orig_syscall(SYS_prctl, NG_SELF_DIRECTORY, NG_FD_LIST, dir, 0, 0, 0);
+                (flags & O_DIRECTORY) && !(flags & ~(O_CLOEXEC | O_DIRECTORY | O_NONBLOCK | O_LARGEFILE))) {
+                long audit = ng_fs_op(NG_FS_AUDIT, 0, 0);
+                if (audit == 1)
+                    return call_orig_syscall(SYS_prctl, NG_SELF_DIRECTORY, NG_FD_LIST, dir, 0, 0, 0);
+                // 延迟审计时，外层进程可在进入子域前检查自己的 FD。
+                // 只接受已核验的 proc 锚点和固定只读目录，不能代查其他 PID。
+                if (audit == 0 && ng_fs_op(NG_FS_CHILD_AUDIT, 0, 0) == 1 &&
+                    ng_fs_op(NG_FS_STATE, 0, 0) == 0) {
+                    int error, fd;
+                    if (ng_tree_exchange_fd(NG_TREE_SELF_FDS, dir, &error, sizeof(error), -1, &fd))
+                        return -1;
+                    if (fd < 0 || ng_fs_op(NG_FS_IS_FD_LIST, fd, fd) != 1) {
+                        if (fd >= 0) close(fd);
+                        errno = EPROTO;
+                        return -1;
+                    }
+                    return fd;
+                }
+            }
             if (ng_fs_hidden()) return -1;
             if (snprintf(relative_proc, sizeof(relative_proc), "/proc/%s", path) >= (int)sizeof(relative_proc)) {
                 errno = ENAMETOOLONG;

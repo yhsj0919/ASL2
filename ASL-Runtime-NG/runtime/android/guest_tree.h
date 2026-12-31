@@ -81,7 +81,7 @@ struct ng_tree {
     struct ng_ns_object *namespaces;
     unsigned ns_created, ns_released, ns_exports, ns_deferred;
     unsigned fs_created, fs_released, fs_denied;
-    int fs_listener, fs_display;
+    int fs_listener, fs_display, child_audit;
     struct ng_alias_snapshot *aliases;
     struct stat proc_anchor;
     int ns_enabled, ns_dirty, ns_wait;
@@ -626,10 +626,37 @@ static void serve_tree_request(struct ng_tree *tree, int port, int identity_only
     if (size == sizeof(request) && !(msg.msg_flags & (MSG_CTRUNC | MSG_TRUNC)) &&
             getsockopt(endpoint, SOL_SOCKET, SO_TYPE, &type, &length) == 0 && type == SOCK_SEQPACKET &&
             getsockopt(endpoint, SOL_SOCKET, SO_DOMAIN, &type, &length) == 0 && type == AF_UNIX) {
-        if (identity_only && ((request.operation != NG_TREE_SELF && request.operation != NG_TREE_STATUS &&
+        if (identity_only && request.operation != NG_TREE_SELF_FDS && ((request.operation != NG_TREE_SELF && request.operation != NG_TREE_STATUS &&
                                request.operation != NG_TREE_GUEST_STATUS) || request.pid != 0)) {
             struct ng_tree_reply denied = {.error = EPERM};
             send(endpoint, &denied, sizeof(denied), MSG_DONTWAIT | MSG_NOSIGNAL);
+        } else if (request.operation == NG_TREE_SELF_FDS) {
+            // 延迟审计的外层进程也需要枚举真实 FD。只认内核凭据和
+            // 发送者自己的 proc 锚点，不能指定目标路径或代查其他进程。
+            struct ng_task *t = find_task(tree, sender);
+            int fd = -1, error = EACCES;
+            if (tree->child_audit && tree->fs_display && t && t->process && !t->user &&
+                !fs_locked(t) && request.tid == sender && subject < 0 &&
+                fs_matches(sender, request.pid, &tree->proc_anchor)) {
+                char path[64];
+                snprintf(path, sizeof(path), "/proc/%d/fd", sender);
+                fd = open(path, O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC);
+                error = fd < 0 ? errno : 0;
+            }
+            struct iovec data = {&error, sizeof(error)};
+            struct msghdr response = {.msg_iov = &data, .msg_iovlen = 1};
+            if (fd >= 0) {
+                response.msg_control = control.bytes;
+                response.msg_controllen = CMSG_SPACE(sizeof(fd));
+                struct cmsghdr *h = CMSG_FIRSTHDR(&response);
+                h->cmsg_level = SOL_SOCKET;
+                h->cmsg_type = SCM_RIGHTS;
+                h->cmsg_len = CMSG_LEN(sizeof(fd));
+                memcpy(CMSG_DATA(h), &fd, sizeof(fd));
+            }
+            sendmsg(endpoint, &response, MSG_DONTWAIT | MSG_NOSIGNAL);
+            if (fd >= 0) close(fd);
+            TREE_LOG("self fd directory sender=%d error=%d", sender, error);
         } else if (request.operation == NG_TREE_FS_LISTENER) {
             struct ng_tree_reply ack = {.error = fs_register(tree, sender, subject)};
             if (!ack.error) subject = -1;
@@ -702,7 +729,34 @@ static int tree_return(struct ng_task *caller, long result) {
 }
 
 static long local_identity(struct ng_tree *tree, struct ng_task *task, uint64_t op, uint64_t arg) {
+    // 静态 ELF 代理可能在父应用关闭控制通道后启动。仅返回同域直属
+    // 子进程的创建掩码，按代次核对父子关系，避免 PID 重用或跨沙箱读取。
+    if (op == NG_TREE_CHILD_UMASK) {
+        if (!tree->ns_enabled || !arg || arg > INT32_MAX || fs_locked(task)) return -EPERM;
+        struct ng_task *t = find_task(tree, (pid_t)arg);
+        if (!t || !t->process || !task->process ||
+            t->process->parent != task->process->generation ||
+            t->process->uid != task->process->uid || t->process->domain != task->process->domain ||
+            t->ns.user != task->ns.user || fs_locked(t)) return -EACCES;
+        char path[64], line[128];
+        snprintf(path, sizeof(path), "/proc/%d/status", t->tid);
+        FILE *f = fopen(path, "re");
+        if (!f) return -errno;
+        unsigned mask = 01000;
+        while (fgets(line, sizeof(line), f))
+            if (sscanf(line, "Umask: %o", &mask) == 1) break;
+        fclose(f);
+        return mask <= 0777 ? (long)mask : -EIO;
+    }
     if (!tree->ns_enabled || !task->ns.user || arg > UINT32_MAX) return -EPERM;
+    // close_range 后原控制 FD 可能已复用。只查当前线程仍持有的成员关系，
+    // 不恢复控制通道，不允许跨进程查询或导出命名空间描述符。
+    if (op == NG_TREE_SELF_NS_ACCESS) {
+        if (fs_locked(task)) return -EACCES;
+        struct ng_ns_object *ns = arg == CLONE_NEWUSER ? task->ns.user :
+            arg == CLONE_NEWPID ? task->ns.pid : arg == CLONE_NEWNET ? task->ns.net : NULL;
+        return ns && ns->type == (int)arg ? 0 : -ENOENT;
+    }
     struct ng_tree_request q = {.operation = NG_TREE_SELF, .tid = task->tid};
     if (op == NG_TREE_CHILD_NUMBER || op == NG_TREE_CHILD_TARGET || op == NG_TREE_CHILD_REAP) {
         q.operation = op;
@@ -714,10 +768,24 @@ static long local_identity(struct ng_tree *tree, struct ng_task *task, uint64_t 
     if (op == NG_TREE_GUEST_UNSHARE) {
         /* A disconnected child may further isolate itself. This cannot
          * create a process, join an existing domain or reverse a denial. */
-        if (!task->user || !task->net_restricted || arg != CLONE_NEWUSER) return -EPERM;
+        // Chromium 在只创建用户域、写完自身映射并主动降权后会再 unshare
+        // 验证非特权嵌套。此时尚未创建网络域，不应把网络隔离当作前提。
+        // 仅允许嵌套自身，原网络成员关系不变，映射和深度仍由公共路径检查。
+        if (!task->user || arg != CLONE_NEWUSER ||
+            (!task->net_restricted && (task->effective || task->permitted))) return -EPERM;
         return -select_guest_scopes(tree, task, (uint32_t)arg, 0);
     }
     if (op == NG_TREE_GUEST_CLONE || op == NG_TREE_CANCEL_CLONE) {
+        // 独立启动的嵌入式引擎可能先关闭所有非标准 FD。只允许通过原有
+        // 审核创建新的子用户域，不得借此进入其他域或改变父进程权限。
+        if (!task->user && !fs_locked(task)) {
+            if (op == NG_TREE_CANCEL_CLONE && (task->guest_clone & CLONE_NEWUSER)) {
+                task->guest_clone = 0;
+                return 0;
+            }
+            if (op == NG_TREE_GUEST_CLONE && (arg & CLONE_NEWUSER))
+                return -select_guest_scopes(tree, task, (uint32_t)arg, 1);
+        }
         if (!task->user || !task->net_restricted || !fs_locked(task)) return -EPERM;
         if (op == NG_TREE_CANCEL_CLONE) {
             if (task->guest_clone == CLONE_NEWPID) task->guest_clone = 0;
@@ -1139,6 +1207,7 @@ static int watch_tree(pid_t root, int port, int identity, const sigset_t *watche
         char proc[4096];
         const char *base = getenv("DDNATV_ROOT");
         tree.fs_display = getenv("NG_SESSION_DISPLAY") != NULL;
+        tree.child_audit = tree.fs_display && getenv("NG_SESSION_CHILD_AUDIT") != NULL;
         if (base && snprintf(proc, sizeof(proc), "%s/proc", base) < (int)sizeof(proc))
             lstat(proc, &tree.proc_anchor);
     }

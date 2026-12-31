@@ -151,6 +151,7 @@ static long fs_request(struct ng_tree *tree, struct ng_task *task, const struct 
     const uint64_t op = i->seccomp.args[1];
     switch (op) {
     case NG_FS_DISPLAY: return tree->fs_display;
+    case NG_FS_CHILD_AUDIT: return tree->child_audit;
     case NG_FS_SINGLE_NAME:
         if (!tree->fs_display || task->user || fs_locked(task)) return -EACCES;
         return ng_alias_unique(tree->aliases, i->seccomp.args[2],

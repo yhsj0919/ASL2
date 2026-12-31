@@ -2661,6 +2661,9 @@ static int ng_static_start(const char *executable, int copy, const char *go_imag
     unsigned char traced=0;
     if(child) {
         close(pair[1]);
+        // 图形应用同样会通过 CLOEXEC 管道等待静态助手完成 exec。
+        // 监督器保留写端会让启动器卡在 read，子程序则一直等初始化消息。
+        ng_close_launch_channels(pair[0]);
 #ifdef NG_SCOPED_ABI
         int events=direct_go?ng_go_signals():-1;
 #else
@@ -2670,9 +2673,6 @@ static int ng_static_start(const char *executable, int copy, const char *go_imag
 #ifndef NG_SCOPED_ABI
         // 在监督器自己的进程中记录，避免多个并发 exec 互相改变预加载策略。
         ng_musl_tun_session=direct_go && ng_musl_tun_available(executable);
-        // JVM 等启动器以 CLOEXEC 管道的 EOF 确认 exec 成功。监督器不执行
-        // exec，若保留写端，父进程会一直等到静态子程序退出才返回。
-        ng_close_launch_channels(pair[0]);
         if(events>=0 && ng_go_attach(child)==0) {
             char guest[PATH_MAX];
             const char *image=direct_go?go_image:executable;

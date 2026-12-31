@@ -108,7 +108,10 @@ __attribute__((constructor(104))) static void ng_acquire_identity(void) {
         if (ng_libc_directory_ref(getenv("LOCPATH"))) unsetenv("LOCPATH");
         if (ng_libc_directory_ref(getenv("GCONV_PATH"))) unsetenv("GCONV_PATH");
     }
-    if (!self->user_scope && display && ng_start_audit()) {
+    // 同一 seccomp 过滤链只能有一个通知监听器。带静态辅助进程的桌面包
+    // 在首次进入子用户域时由 ng_enter_child/ng_domain_unshare 安装审计，
+    // 注册失败仍终止子进程。外层保留静态 ELF 文件访问代理所需的槽位。
+    if (!self->user_scope && display && ng_fs_op(NG_FS_CHILD_AUDIT, 0, 0) != 1 && ng_start_audit()) {
         dprintf(2, "NG directory audit unavailable: errno=%d\n", errno);
         _exit(125);
     }

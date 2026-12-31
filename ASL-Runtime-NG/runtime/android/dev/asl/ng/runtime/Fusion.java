@@ -108,7 +108,32 @@ public final class Fusion {
         // supervised launch if the runtime and its resource pack are together.
         return GuestFiles.lookup(space, dir + "resources.pak", true) != null
                 && GuestFiles.lookup(space, dir + "v8_context_snapshot.bin", true) != null
-                && GuestFiles.lookup(space, dir + "chrome-sandbox", true) != null;
+                // 部分 Linux ARM64 桌面包只提供用户命名空间沙箱，没有
+                // setuid 助手。用成对的 Chromium 资源识别，仍走受监督进程树。
+                && (GuestFiles.lookup(space, dir + "chrome-sandbox", true) != null
+                    || (GuestFiles.lookup(space, dir + "chrome_100_percent.pak", true) != null
+                        && GuestFiles.lookup(space, dir + "chrome_200_percent.pak", true) != null
+                        && GuestFiles.lookup(space, dir + "icudtl.dat", true) != null));
+    }
+
+    // 原生宿主可在私有组件目录内附带独立的 Chromium 引擎。只检查
+    // /opt 下当前安装包的直接组件，避免扫描整个空间或给宿主添加浏览器参数。
+    private boolean hasNestedRuntime(GuestFiles.Regular target) throws IOException {
+        String path = target.resolvedPath();
+        if (!path.matches("/opt/[^/]+/[^/]+")) return false;
+        String base = path.substring(0, path.lastIndexOf('/'));
+        String[] names = space.guestPath(base).list();
+        if (names == null) return false;
+        for (String name : names) {
+            if (!name.matches("[A-Za-z0-9_+.-]+")) continue;
+            String dir = base + "/" + name + "/runtime/";
+            if (!new File(space.guestPath(base), name + "/runtime").isDirectory()) continue;
+            if (GuestFiles.lookup(space, dir + "v8_context_snapshot.bin", true) != null
+                    && GuestFiles.lookup(space, dir + "icudtl.dat", true) != null
+                    && GuestFiles.lookup(space, dir + "snapshot_blob.bin", true) != null
+                    && GuestFiles.lookup(space, dir + "libEGL.so", true) != null) return true;
+        }
+        return false;
     }
 
     // 桌面菜单也必须经过与融合入口相同的受监督启动。只交接系统安装的
@@ -118,9 +143,13 @@ public final class Fusion {
         for (App app : apps()) {
             if (app.args().size() != 1 || !app.id().matches("[A-Za-z0-9._+-]+[.]desktop")) continue;
             String name = app.args().get(0);
-            if (!name.matches("/(opt|usr)/[A-Za-z0-9._+/-]+") || name.contains("/../")) continue;
+            // Exec 也可仅写命令名。保留原文用于匹配桌面项，resolve 只查客体
+            // 固定的 bin 目录，不从工作目录或用户传来的 PATH 查找。
+            if (!(name.matches("/(opt|usr)/[A-Za-z0-9._+/-]+") || name.matches("[A-Za-z0-9_][A-Za-z0-9._+-]*"))
+                    || name.contains("/../")) continue;
             try {
-                if (isElectronRuntime(resolve(name))) result.put(app.id(), name);
+                var program = resolve(name);
+                if (isElectronRuntime(program) || hasNestedRuntime(program)) result.put(app.id(), name);
             } catch (IOException ignored) { /* 安装事务中可能暂时没有程序文件。 */ }
         }
         return result;
@@ -343,7 +372,7 @@ public final class Fusion {
         if [[ -n "${NG_GTK_PIXBUF:-}" ]]; then
             GDK_PIXBUF_MODULE_FILE="$NG_GTK_PIXBUF/loaders.cache" \
                 XDG_DATA_DIRS="$NG_GTK_PIXBUF:${XDG_DATA_DIRS:-/usr/local/share:/usr/share}" \
-                LD_LIBRARY_PATH="$NG_GTK_PIXBUF${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}" \
+                LD_LIBRARY_PATH="$NG_GTK_PIXBUF${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}${NG_X11_PRIVATE_LIBS:-}" \
                 LD_PRELOAD="${LD_PRELOAD:+$LD_PRELOAD:}$NG_GTK_PIXBUF/libgdk_pixbuf-2.0.so.0" "$@" &
         else
             "$@" &
@@ -566,7 +595,8 @@ public final class Fusion {
         if (!render.scoped() && !x11 && isElectronRuntime(program)
                 && new File(driver, "lib/libng-render.so.1").isFile())
             render = new RenderLaunch(true, true, true);
-        if (render.scoped()) space.recoverBeforeScopedLaunch(expectedUid);
+        boolean nestedRuntime = !render.scoped() && !x11 && hasNestedRuntime(program);
+        if (render.scoped() || nestedRuntime) space.recoverBeforeScopedLaunch(expectedUid);
         int optionIndex = cmd.size();
         cmd.addAll(args.subList(1,args.size()));
         long deadline=android.os.SystemClock.elapsedRealtime()+5000;
@@ -591,7 +621,7 @@ public final class Fusion {
         if (gtk != null) binds += "|" + gtk + ":" + GUEST_PIXBUF;
         env.put("LD_LIBRARY_PATH",libs);
         String suffix = space.id().distribution() + "-" + space.id().number();
-        boolean scoped = render.scoped() || (trace && !x11 && space.context().getPackageName().equals("dev.asl.ng.acceptance")
+        boolean scoped = render.scoped() || nestedRuntime || (trace && !x11 && space.context().getPackageName().equals("dev.asl.ng.acceptance")
                 && new File(space.context().getCacheDir(), "qa-scoped-" + suffix).isFile());
         boolean ordinaryNetwork = !scoped;
         if (scoped) binds = resources.scopedPciView(session) + binds;
@@ -611,6 +641,11 @@ public final class Fusion {
         long uid = Long.parseLong(env.getOrDefault("NG_UID", "0"));
         if (x11) {
             env.put("NG_X11_DPI", Integer.toString(dpi));
+            // X11 的 GTK 客户端二次 exec 会重设 LD_LIBRARY_PATH，覆盖加载器的
+            // 私有目录。客体绝对 RUNPATH 无法直接解析，导致延迟加载 libpulse
+            // 时缺少 libpulsecommon，未检查函数指针的调用方会崩溃（退出 139）。
+            // 仅在客户端追加已发现的客体目录，不改变 XWayland 和 IBus 的库优先级。
+            env.put("NG_X11_PRIVATE_LIBS", privateLibraries.guestSuffix());
             var preload = new java.util.ArrayList<String>();
             if (ordinaryNetwork) {
                 binds += "|" + space.tunLibrary() + ":/run/ng-tun.so";
@@ -853,6 +888,14 @@ public final class Fusion {
             // Only host-selected directories may extend this session's Landlock rules.
             env.keySet().removeIf(key -> key.startsWith("NG_SESSION_"));
             env.put("NG_SESSION_DISPLAY", session.getCanonicalPath());
+            // 无 setuid 助手的 Chromium 桌面包可能同时启动静态 CLI。
+            // 在受限子域注册目录审计，防止静态 ELF 的监听器与之冲突。
+            if (render.embedded()) {
+                String bundle = target.substring(0, target.lastIndexOf('/') + 1);
+                if (GuestFiles.lookup(space, bundle + "chrome-sandbox", true) == null
+                        && GuestFiles.lookup(space, bundle + "resources/app.asar", true) != null)
+                    env.put("NG_SESSION_CHILD_AUDIT", "1");
+            }
             env.put("NG_SESSION_DRIVER", driver.getCanonicalPath());
             env.put("NG_SESSION_RENDER_NODE", profile.getRenderDevice());
             if (profile.getDmaHeap() != null) env.put("NG_SESSION_DMA_HEAP", profile.getDmaHeap());

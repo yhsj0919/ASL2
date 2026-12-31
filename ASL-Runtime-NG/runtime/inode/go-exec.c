@@ -582,27 +582,41 @@ static const char *ng_go_exe_of(pid_t tid,const char *path) {
     return t?t->image:NULL;
 }
 
+#endif
 /* The listener survives exec, unlike the process that originally called it.
  * Do not hold a second copy of the caller's CLOEXEC handshake socket or pipe.
  * In particular, an exec parent must observe EOF before it starts its timer. */
+static void ng_drop_launch_channel(int fd, int channel) {
+    if (fd == channel) return;
+    int flags=ng_host_call(SYS_fcntl,fd,F_GETFD,0,0,0);
+    struct stat st;
+    if(flags>=0 && (flags&FD_CLOEXEC) && !ng_host_call(SYS_fstat,fd,&st,0,0,0)
+            && (S_ISFIFO(st.st_mode) || S_ISSOCK(st.st_mode))) ng_host_call(SYS_close,fd,0,0,0,0);
+}
 static void ng_close_launch_channels(int channel) {
     int base=ng_store_open(AT_FDCWD,"/proc/self/fd",O_CLOEXEC|O_RDONLY|O_DIRECTORY);
-    if(base<0) return;
-    DIR *dir=fdopendir(base);
-    if(!dir) {close(base);return;}
-    struct dirent *entry;
-    while((entry=readdir(dir))) {
-        char *end=NULL;
-        long number=strtol(entry->d_name,&end,10);
-        if(*end || number<3 || number>INT_MAX || number==channel || number==base) continue;
-        int fd=(int)number, flags=fcntl(fd,F_GETFD);
-        struct stat st;
-        if(flags>=0 && (flags&FD_CLOEXEC) && !ng_host_call(SYS_fstat,fd,&st,0,0,0)
-                && (S_ISFIFO(st.st_mode) || S_ISSOCK(st.st_mode))) close(fd);
+    if(base<0) {
+        // 受监督的进程可能没有枚举 proc 的权限。只查询本进程的
+        // 描述符标志，保持标准流、监听通道和非 CLOEXEC 文件不变。
+        struct rlimit limit;
+        if(!getrlimit(RLIMIT_NOFILE,&limit))
+            for(int i=3;i<INT_MAX && (rlim_t)i<limit.rlim_cur;++i) ng_drop_launch_channel(i,channel);
+        return;
     }
-    closedir(dir);
+    // 这里清理的是代理自身的继承表。客体 readdir 可能隐藏代理 FD，
+    // 也可能在 fork 后等待其他线程持有的锁，使用内部只读目录游标。
+    struct ng_raw_cursor cursor={0};
+    struct dirent record;
+    while(ng_raw_entry(base,&cursor,&record)>0) {
+        char *end=NULL;
+        long number=strtol(record.d_name,&end,10);
+        if(*end || number<3 || number>INT_MAX || number==channel || number==base) continue;
+        ng_drop_launch_channel((int)number,channel);
+    }
+    close(base);
 }
 
+#ifndef NG_SCOPED_ABI
 static int ng_go_attach(pid_t child) {
     const long opts=PTRACE_O_EXITKILL|PTRACE_O_TRACESYSGOOD|PTRACE_O_TRACEFORK|PTRACE_O_TRACEVFORK|
                     PTRACE_O_TRACECLONE|PTRACE_O_TRACEEXEC|PTRACE_O_TRACESECCOMP;

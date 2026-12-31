@@ -94,8 +94,8 @@ static int ng_tree_exchange_request(enum ng_tree_op op, pid_t pid, void *reply, 
         return -1;
     }
     /* Never send SCM_RIGHTS to an unrelated file occupying the same number.
-     * A process may deliberately close the channel. Only its own immutable
-     * identity can then be requested, with no control port handed back. */
+     * After close only self metadata and the verified self FD directory
+     * are available. Never send a guest directory to the metadata path. */
     if (port < 0 || getsockopt(port, SOL_SOCKET, SO_COOKIE, &actual, &len) || actual != expected) {
         if (!result && subject < 0 && capacity == sizeof(struct ng_tree_reply) &&
             (op == NG_TREE_CHILD_NUMBER || op == NG_TREE_CHILD_TARGET || op == NG_TREE_CHILD_REAP ||
@@ -103,7 +103,9 @@ static int ng_tree_exchange_request(enum ng_tree_op op, pid_t pid, void *reply, 
              op == NG_TREE_GUEST_CLONE || op == NG_TREE_CANCEL_CLONE ||
              op == NG_TREE_MAP_GID || op == NG_TREE_DENY_GROUPS))
             return ng_local_identity(op, pid, reply);
-        if ((op != NG_TREE_SELF && op != NG_TREE_STATUS && op != NG_TREE_GUEST_STATUS) || pid) {
+        if (op == NG_TREE_SELF_FDS && subject < 0 && pid >= 0 && result) {
+            // pid 字段仅传调用方已有的 proc 目录编号，服务端按凭据核对。
+        } else if ((op != NG_TREE_SELF && op != NG_TREE_STATUS && op != NG_TREE_GUEST_STATUS) || pid) {
             errno = ENOTCONN;
             return -1;
         }

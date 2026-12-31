@@ -10,7 +10,21 @@ static const char ng_name_hint[] = "user.ng.path.v1";
 static int ng_apply_umask(mode_t *mode) {
     struct ng_tree_status status;
     if (getenv("NG_TREE_FD")) {
-        if (ng_status_read(ng_status_origin, &status)) return -1;
+        if (ng_status_read(ng_status_origin, &status)) {
+#ifdef NG_SCOPED_ABI
+            // 仅静态代理的控制通道已关闭时使用内核通知中的调用线程号。
+            // 不能使用代理自身的 umask，子程序可能已主动更改掩码。
+            if (errno == ENOTCONN && ng_status_origin > 0) {
+                long mask = ng_host_call(SYS_prctl, NG_SELF_CONTROL, NG_TREE_CHILD_UMASK,
+                                         ng_status_origin, 0, 0);
+                if (mask < 0) return -1;
+                if (mask > 0777) { errno = EPROTO; return -1; }
+                *mode &= ~(mode_t)mask;
+                return 0;
+            }
+#endif
+            return -1;
+        }
     } else {
         int fd = ng_store_open(AT_FDCWD, "/proc/self/status", O_RDONLY | O_CLOEXEC);
         if (fd < 0) return -1;

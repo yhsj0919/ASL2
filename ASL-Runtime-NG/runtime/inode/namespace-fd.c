@@ -100,6 +100,11 @@ static int ng_ns_access(int dir, const char *path, int mode, int flags) {
         (mode & ~(R_OK | W_OK | X_OK))) { errno = EINVAL; return -1; }
     if (mode & (W_OK | X_OK)) { errno = EACCES; return -1; }
     int fd = ng_ns_open(type, O_RDONLY | O_CLOEXEC);
+    // 仅在控制 FD 已关闭时退回只读成员查询。open、ioctl 和跨进程路径
+    // 仍要求原描述符能力，不能把复用的 FD 当作监督器通道。
+    if (fd < 0 && errno == ENOTCONN)
+        return (int)syscall(SYS_prctl, NG_SELF_CONTROL, NG_TREE_SELF_NS_ACCESS,
+                            (unsigned)type, 0UL, 0UL);
     return fd < 0 ? -1 : ng_finish(fd, 0);
 }
 
