@@ -24,7 +24,7 @@ INPUTS = (
     "scoped-root.c", "session-device.c", "guest-namespace-test.c", "go-exec.c",
     "go-guest.c", "private-qt.c", "go-sockets.c", "guest-netlink.c", "guest-netview.c", "guest-mount.c",
     "../android/tree_client.h", "../android/tree_protocol.h", "alias-index.h", "alias-peers.h",
-    "static-dirent.h", "static-entries.h",
+    "static-dirent.h", "static-entries.h", "session-ipc.h",
 )
 
 

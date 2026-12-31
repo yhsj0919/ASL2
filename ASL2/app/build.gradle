@@ -19,8 +19,8 @@ android {
   manifestPlaceholders.terminalQaExported = (providers.gradleProperty("ngApplicationId").orNull == "dev.asl.ng.acceptance").toString()
   minSdk 35
   targetSdk 35
-  versionCode 10
-  versionName '0.2.8'
+  versionCode 11
+  versionName '0.2.9'
   manifestPlaceholders.aslLabel = 'ASL2'
   resValue 'string', 'image_catalog_url', providers.gradleProperty('ngImageCatalogUrl').getOrElse('')
  }
@@ -76,7 +76,7 @@ def approved = [
  '../.stage/assets/asl-components/g2-mesa.bundle': '7b6c0870d934240d93a8b5102d4c63b0203dfd04e40a0def65e8ac30edca7a2a',
  // 终端和图形会话的身份映射必须成对更新。这里校验 strip 前的输入。
  '../.stage/jniLibs/arm64-v8a/libngsession.so': '1f28c547cd2741cc586fb274942d9ad46d7a146738626d7cefc88a91d4ff1fdf',
- '../../ASL-Runtime-NG/runtime/inode/jniLibs/arm64-v8a/libng-hook.so': '0061126aeafce23c447f490940d034babf5580d11f9676fc969279dc2777e2d2',
+ '../../ASL-Runtime-NG/runtime/inode/jniLibs/arm64-v8a/libng-hook.so': '04af50c36a0b98065e85084d1854386417ac0f590307412c1f19adeaa4669419',
  '../../ASL-Runtime-NG/runtime/inode/jniLibs/arm64-v8a/libng-sysv.so': 'e0df5e2b59173593dbe13ee75c28c57995dacb8716b72ce2316d0a57092a8ff6',
  '../../ASL-Runtime-NG/runtime/inode/jniLibs/arm64-v8a/libng-scoped.so': 'c4059429e769d664479dfbb5c3112523f032ab10cbff958b9328bad12a3b9f8b',
  // 直出队列与释放栅栏的行为变更没有改变 JNI 签名，单查方法名无法识别旧合成器。

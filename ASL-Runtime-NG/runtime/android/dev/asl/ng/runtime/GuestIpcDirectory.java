@@ -15,7 +15,7 @@ import java.nio.file.StandardOpenOption;
 import java.util.Arrays;
 import java.util.HashMap;
 
-/** 同空间同用户的重叠会话共享 IPC 目录。宿主进程消失时内核释放其共享锁。 */
+/** 同空间、同用户、同图形入口的重叠会话共享 IPC 目录。宿主进程消失时内核释放其共享锁。 */
 final class GuestIpcDirectory implements AutoCloseable {
     private static final HashMap<Path, Group> groups = new HashMap<>();
     private record Directory(String name, long device, long inode) {
@@ -102,9 +102,11 @@ final class GuestIpcDirectory implements AutoCloseable {
                 StandardOpenOption.READ, StandardOpenOption.WRITE, LinkOption.NOFOLLOW_LINKS);
     }
 
-    static synchronized GuestIpcDirectory acquire(LinuxSpace space, int uid, int gid) throws IOException {
+    static synchronized GuestIpcDirectory acquire(LinuxSpace space, int uid, int gid, boolean desktop) throws IOException {
+        // Qt 辅助服务常用 TMPDIR 定位已有实例。嵌套桌面与融合拥有独立的显示和会话总线，
+        // 复用另一侧的实例会把网页窗口交给错误的显示。融合分屏仍需共享同一组锁。
         var key = space.context().getNoBackupFilesDir().toPath().resolve(
-                "ng-ipc-" + space.guestRoot().getName() + "-" + uid);
+                "ng-ipc-" + space.guestRoot().getName() + "-" + uid + (desktop ? "-desktop" : "-fusion"));
         Group group = groups.get(key);
         if (group != null) {
             // 文件锁按进程生效，同进程重复开关 active 可能释放已有的 POSIX 锁。

@@ -643,6 +643,7 @@ public final class Fusion {
             if (resizeTrace.isFile()) env.put("LD_PRELOAD", env.get("LD_PRELOAD") + ":" + resizeTrace.getPath());
         }
         long uid = Long.parseLong(env.getOrDefault("NG_UID", "0"));
+        boolean needsX11Ipc = false;
         if (x11) {
             env.put("NG_X11_DPI", Integer.toString(dpi));
             // X11 的 GTK 客户端二次 exec 会重设 LD_LIBRARY_PATH，覆盖加载器的
@@ -661,10 +662,9 @@ public final class Fusion {
             // 新一批会话避开上次异常退出的端点，保留显式 TMPDIR 和受监督会话的语义。
             if (!scoped && uid > 0 && !MuslBridge.required(space.guestRoot().toPath())
                     && "/tmp".equals(env.getOrDefault("TMPDIR", "/tmp"))) {
-                resources.ipc = GuestIpcDirectory.acquire(space, Math.toIntExact(uid), Integer.parseInt(env.get("NG_GID")));
-                env.put("NG_X11_TMP", resources.ipc.path);
                 binds += "|" + space.context().getApplicationInfo().nativeLibraryDir + "/libng-sysv.so:/run/ng-sysv.so";
                 preload.add("/run/ng-sysv.so");
+                needsX11Ipc = true;
                 // 避免随应用打包的旧 libm 抢先于与系统 libc 配套的数学库。
                 for (String base : java.util.List.of("/usr/lib/aarch64-linux-gnu", "/usr/lib64", "/usr/lib")) {
                     String math = base + "/libm.so.6";
@@ -760,15 +760,21 @@ public final class Fusion {
         var request = !render.scoped() ? VideoRequest.AUTO
                 : render.chromium() ? VideoRequest.VA_API : VideoRequest.V4L2_M2M;
         var client = clientEnvironment.prepare(request);
+        // 到这里才能区分整桌面 X11 和普通融合窗口，延后选择 IPC 租约。
+        if (needsX11Ipc) {
+            resources.ipc = GuestIpcDirectory.acquire(space, Math.toIntExact(uid), Integer.parseInt(env.get("NG_GID")),
+                    "1".equals(client.get("NG_X11_DESKTOP")));
+            env.put("NG_X11_TMP", resources.ipc.path);
+        }
         // 嵌套桌面本身使用 Wayland，但会在桌面内再启动 XWayland 和依赖
         // ftok/semop 的 Qt 辅助进程。它们绕过了上面的 X11 启动脚本。
-        // 与 X11 入口共用同空间同用户的 IPC 租约，不能让运行时目录和临时目录
+        // 与 X11 整桌面共用同空间同用户的 IPC 租约，不能让运行时目录和临时目录
         // 共用生命周期。保留自定义临时目录和受监督树的 IPC 语义。
         if (!x11 && !scoped && uid > 0 && resources.runtime != null
                 && "1".equals(client.get("NG_NESTED_OUTPUT"))
                 && !client.containsKey("TMPDIR") && "/tmp".equals(env.getOrDefault("TMPDIR", "/tmp"))
                 && !MuslBridge.required(space.guestRoot().toPath())) {
-            resources.ipc = GuestIpcDirectory.acquire(space, Math.toIntExact(uid), Integer.parseInt(env.get("NG_GID")));
+            resources.ipc = GuestIpcDirectory.acquire(space, Math.toIntExact(uid), Integer.parseInt(env.get("NG_GID")), true);
             env.put("TMPDIR", resources.ipc.path);
             // 初始动态加载器早于路径钩子，不能在这里使用 /run 中的客体别名。
             String sysv = space.context().getApplicationInfo().nativeLibraryDir + "/libng-sysv.so";

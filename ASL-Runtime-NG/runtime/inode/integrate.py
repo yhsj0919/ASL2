@@ -455,6 +455,16 @@ probe.write_text(source.replace('caller_ld = getenv("LD_LIBRARY_PATH");',
 # that resolve backing objects use the original syscall instead.
 paths = Path("hook/paths.c")
 source = paths.read_text()
+root_map = "static const char *rewrite_path_in_root(const char *path, char *buffer, size_t bufsize) {"
+assert source.count(root_map) == 1
+source = source.replace(root_map, '#ifndef NG_SCOPED_ABI\n#include "../session-ipc.h"\n#endif\n' + root_map)
+inside = "    // Already inside The native userland rootfs"
+assert source.count(inside) == 1
+source = source.replace(inside, """#ifndef NG_SCOPED_ABI
+    if (ng_pipe_session.service[0] && ng_pipe_lock(&ng_pipe_session, path, g_ddnatv_root, buffer, bufsize))
+        return buffer;
+#endif
+""" + inside)
 # A split /usr has distinct PATH entries. A synthetic stat success in
 # /usr/bin suppresses shell lookup of the real executable in /bin.
 merge = "static int usrmerge_alt_path(const char *sub, char *alt, size_t altsz) {"
