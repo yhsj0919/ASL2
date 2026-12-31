@@ -137,22 +137,59 @@ public final class Fusion {
     }
 
     // 桌面菜单也必须经过与融合入口相同的受监督启动。只交接系统安装的
-    // 单一可执行文件，不解释脚本、附加开关或从桌面日志传入的任意命令。
+    // 或当前用户安装的单一可执行文件，不解释脚本或附加开关。
     public Map<String,String> embeddedLaunchers() throws IOException {
         Map<String,String> result = new java.util.HashMap<>();
+        var account = new SpaceAccounts(space).selected();
         for (App app : apps()) {
             if (app.args().size() != 1 || !app.id().matches("[A-Za-z0-9._+-]+[.]desktop")) continue;
             String name = app.args().get(0);
             // Exec 也可仅写命令名。保留原文用于匹配桌面项，resolve 只查客体
             // 固定的 bin 目录，不从工作目录或用户传来的 PATH 查找。
-            if (!(name.matches("/(opt|usr)/[A-Za-z0-9._+/-]+") || name.matches("[A-Za-z0-9_][A-Za-z0-9._+-]*"))
+            boolean local = account != null && account.uid() > 0 && name.startsWith(account.home() + "/")
+                    && name.matches("/[A-Za-z0-9._+/-]+");
+            if (!(local || name.matches("/(opt|usr)/[A-Za-z0-9._+/-]+") || name.matches("[A-Za-z0-9_][A-Za-z0-9._+-]*"))
                     || name.contains("/../")) continue;
             try {
                 var program = resolve(name);
+                if (local && !program.resolvedPath().startsWith(account.home() + "/")) continue;
                 if (isElectronRuntime(program) || hasNestedRuntime(program)) result.put(app.id(), name);
             } catch (IOException ignored) { /* 安装事务中可能暂时没有程序文件。 */ }
         }
         return result;
+    }
+
+    // KDE 优先读取用户目录，XDG_DATA_DIRS 的系统入口覆盖不了它。私有安装的
+    // Electron 因而会在普通桌面进程里找 setuid 助手并退出。仅绑定本会话副本，
+    // 由现有启动器按 ID 复核后进入受监督进程树，保留原文件、权限和其他动作。
+    private String localDesktopBinds(File session, long uid) throws IOException {
+        var account = new SpaceAccounts(space).selected();
+        if (account == null || uid <= 0 || account.uid() != uid ||
+                !new File(session, "browser-entry.py").isFile()) return "";
+        String base = account.home() + "/.local/share/applications/";
+        if (!space.guestPath(base).isDirectory()) return "";
+        var binds = new StringBuilder();
+        for (var item : embeddedLaunchers().entrySet()) {
+            String path = base + item.getKey();
+            var file = GuestFiles.lookup(space, path, false);
+            if (file == null || !file.resolvedPath().equals(path)) continue;
+            var lines = new ArrayList<>(file.readLines(262144));
+            boolean main = false;
+            for (int i = 0; i < lines.size(); i++) {
+                String line = lines.get(i);
+                if (line.startsWith("[")) main = line.equals("[Desktop Entry]");
+                if (!main || !line.startsWith("Exec=")) continue;
+                String exec = "Exec=" + item.getValue();
+                if (!line.equals(exec) && !line.equals(exec + " %U") && !line.equals(exec + " %u")) break;
+                lines.set(i, "Exec=/usr/bin/python3 -I -S /run/ng-display/browser-entry.py send desktop:"
+                        + item.getKey() + line.substring(exec.length()));
+                File copy = File.createTempFile("entry-", ".desktop", session);
+                Files.write(copy.toPath(), lines);
+                binds.append('|').append(copy.getPath()).append(':').append(path);
+                break;
+            }
+        }
+        return binds.toString();
     }
 
     public void invalidateApps() {
@@ -760,6 +797,8 @@ public final class Fusion {
         var request = !render.scoped() ? VideoRequest.AUTO
                 : render.chromium() ? VideoRequest.VA_API : VideoRequest.V4L2_M2M;
         var client = clientEnvironment.prepare(request);
+        if (!x11 && !scoped && "1".equals(client.get("NG_NESTED_OUTPUT")))
+            binds += localDesktopBinds(session, uid);
         // 融合进程不继承 Plasma 桌面环境，Qt 默认调色板会把标题栏绘成蓝色。
         // 只在已安装平台主题时提供默认值，保留应用指定的主题及真实桌面身份。
         if (client.containsKey("NG_FUSION_APPEARANCE") && !client.containsKey("QT_QPA_PLATFORMTHEME")) {
