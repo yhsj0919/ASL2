@@ -436,13 +436,13 @@ public final class Fusion {
         }
     }
 
-    private static void writeXAuthority(File directory) throws IOException {
+    private void writeXAuthority(File directory) throws IOException {
         byte[] cookie = new byte[16];
         new java.security.SecureRandom().nextBytes(cookie);
         byte[] protocol = "MIT-MAGIC-COOKIE-1".getBytes(java.nio.charset.StandardCharsets.US_ASCII);
         try (var record = new DataOutputStream(new FileOutputStream(new File(directory, "authority")))) {
             writeXAuthorityRecord(record, 65535, new byte[0], protocol, cookie);
-            byte[] hostname = android.system.Os.uname().nodename.getBytes(
+            byte[] hostname = space.hostname().getBytes(
                     java.nio.charset.StandardCharsets.UTF_8);
             writeXAuthorityRecord(record, 256, hostname, protocol, cookie);
         }
@@ -808,7 +808,7 @@ public final class Fusion {
             }
             env.put("NG_X11_SERVER", server);
         }
-        env.put("DDNATV_BINDS", space.withHostDiscovery(binds));
+        env.put("DDNATV_BINDS", space.bindHostname(env, space.withHostDiscovery(binds)));
         // ld.so 在二次 exec 中也要能找到发行版库。之前只有视频桥携带 fallback
         // 时才补齐 /usr/lib64 等路径，使用系统 FFmpeg 的桌面反而会在加载时退出 127。
         String guestLibraryPath = (gtk != null ? GUEST_PIXBUF + ":" : "") + GUEST_GRAPHICS + "/lib"

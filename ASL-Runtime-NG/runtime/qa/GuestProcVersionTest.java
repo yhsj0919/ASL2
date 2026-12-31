@@ -13,6 +13,13 @@ public final class GuestProcVersionTest {
     }
 
     private static void run(Path dir) throws Exception {
+        Path host = dir.resolve("ng-host-ubuntu-root-2");
+        GuestProcVersion.publish(host, "M367FC-Ubuntu-2");
+        require(Files.readString(host).equals("M367FC-Ubuntu-2\n"));
+        require(Files.getPosixFilePermissions(host).equals(PosixFilePermissions.fromString("r--r--r--")));
+        GuestProcVersion.publish(host, "Tablet-QA");
+        require(Files.readString(host).equals("Tablet-QA\n"));
+        Files.delete(host);
         Path one = dir.resolve("ng-proc-version-1");
         Path two = dir.resolve("ng-proc-version-2");
         String original = "/proc:/proc|/dev:/dev";

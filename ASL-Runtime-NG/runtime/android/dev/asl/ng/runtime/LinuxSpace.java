@@ -353,6 +353,45 @@ public final class LinuxSpace {
         writeMetadata(GuestLocales.FALLBACK, locale);
     }
 
+    // 旧镜像常带 localhost。只给本空间的新进程投影主机名，
+    // 不覆盖发行版文件，也不改 Android 的全局 UTS 名称。
+    private static final String HOST_LABEL = ".ng-space-hostname";
+    private static boolean validHost(String s) {
+        return s.matches("[A-Za-z0-9](?:[A-Za-z0-9-]{0,61}[A-Za-z0-9])?");
+    }
+    public String defaultHostname() {
+        String label = name(number);
+        if (distro.equals("debian") && label.equals("Debian 1")) label = "Debian 13";
+        if (distro.equals("fedora") && label.equals("Fedora 1")) label = "Fedora 43";
+        String suffix = label.replaceAll("[^A-Za-z0-9]+", "-").replaceAll("^-|-$", "");
+        if (suffix.isEmpty() || suffix.length() > 48) suffix = distro + "-" + number;
+        String model = android.os.Build.MODEL.replaceAll("[^A-Za-z0-9]+", "-").replaceAll("^-|-$", "");
+        if (model.isEmpty()) model = "Android";
+        return model.substring(0, Math.min(model.length(), 62 - suffix.length())).replaceAll("-+$", "") + "-" + suffix;
+    }
+    public String hostname() {
+        try (var input = Files.newInputStream(root.toPath().resolve(HOST_LABEL), java.nio.file.LinkOption.NOFOLLOW_LINKS)) {
+            String value = new String(input.readNBytes(64), java.nio.charset.StandardCharsets.US_ASCII);
+            if (validHost(value)) return value;
+        } catch (IOException absent) { /* 已有空间按需计算 */ }
+        return defaultHostname();
+    }
+    public void setHostname(String input) throws IOException {
+        String value = input.strip();
+        if (!value.isEmpty() && !validHost(value))
+            throw new IOException("主机名限 1 至 63 个英文字母、数字或连字符，首尾不能是连字符");
+        writeMetadata(HOST_LABEL, value);
+    }
+    String bindHostname(Map<String,String> env, String binds) throws IOException {
+        String host = hostname();
+        env.put("DDNATV_HOSTNAME", host);
+        env.put("HOSTNAME", host);
+        Path file = context.getFilesDir().toPath().resolve("ng-host-" + root.getName());
+        GuestProcVersion.publish(file, host);
+        return file + ":/etc/hostname|" + file + ":/proc/sys/kernel/hostname" +
+                (binds.isEmpty() ? "" : "|" + binds);
+    }
+
     public void rename(String name) throws IOException {
         String value = name.strip();
         if (value.isEmpty() || value.length() > 48 || value.codePoints().anyMatch(Character::isISOControl)) {
@@ -481,6 +520,7 @@ public final class LinuxSpace {
                 removeTree(trash);
                 removeTree(GuestLocales.cache(this));
                 Files.deleteIfExists(procVersionCache());
+                Files.deleteIfExists(context.getFilesDir().toPath().resolve("ng-host-" + root.getName()));
             }
         }
     }
@@ -1161,7 +1201,7 @@ public final class LinuxSpace {
             if (port != null) env.put("NG_SESSION_LISTEN",port.toString());
         }
         if (plugins == null) {
-            String binds = withProcVersion("");
+            String binds = bindHostname(env, withProcVersion(""));
             if (!binds.isEmpty()) env.put("DDNATV_BINDS", binds);
             return GuestExecution.start(context, process, null, GuestExecution.Isolation.INHERIT);
         }
@@ -1182,7 +1222,7 @@ public final class LinuxSpace {
                     java.nio.file.Files.copy(src, dst);
                 }
             }
-            env.put("DDNATV_BINDS", withProcVersion(dir + ":" + plugins.getKey()));
+            env.put("DDNATV_BINDS", bindHostname(env, withProcVersion(dir + ":" + plugins.getKey())));
             return GuestExecution.start(context, process, cleanup, GuestExecution.Isolation.INHERIT);
         } catch (IOException | RuntimeException e) {
             cleanup.close();
@@ -1256,7 +1296,7 @@ public final class LinuxSpace {
             environment.put(entry.substring(0, split), entry.substring(split + 1));
         }
         additions.forEach(environment::putIfAbsent);
-        bindToolEnvironment(environment, target.getPath(), withHostDiscovery(systemBinds()));
+        bindToolEnvironment(environment, target.getPath(), bindHostname(environment, withHostDiscovery(systemBinds())));
         environment.remove("NG_TUN_ENDPOINT");
         environment.remove("NG_TUN_AUTO");
         String network = "";
@@ -1317,7 +1357,11 @@ public final class LinuxSpace {
         String tun = SpaceTun.forSession(context, id());
         env.put("NG_TUN_AUTO", tun);
         env.put("LD_PRELOAD", networkLibraries() + objectHook().getPath() + ":" + terminalCompat.getPath());
-        env.put("DDNATV_BINDS", withHostDiscovery("/dev/pts:/dev/pts|/dev/tty:/dev/tty|/proc:/proc"));
+        try {
+            env.put("DDNATV_BINDS", bindHostname(env, withHostDiscovery("/dev/pts:/dev/pts|/dev/tty:/dev/tty|/proc:/proc")));
+        } catch (IOException e) {
+            throw new IllegalStateException("无法准备空间主机名", e);
+        }
         if (new File(root,"usr/lib64/libc.so.6").isFile()) env.put("LD_LIBRARY_PATH",base+"/usr/lib64:"+base+"/usr/lib");
         // 默认目录只供首个 ld.so 使用。重复导出整段 --library-path 会让
         // exec 的系统目录排在 $ORIGIN 前，破坏程序按模块位置查找相邻配置。

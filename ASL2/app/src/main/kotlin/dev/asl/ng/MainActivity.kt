@@ -651,6 +651,13 @@ class MainActivity : ComponentActivity() {
                         manage("已重命名") { space.rename(name) }
                     })
             })
+            add(action("主机名") {
+                dialog.value = SpaceDialog("空间主机名",
+                    "默认使用 ${space.defaultHostname()}。可填英文字母、数字和连字符，留空恢复默认。重启空间后生效。",
+                    dismissLabel = "取消", input = SpaceDialog.Input("自动", space.hostname(), "保存") { value ->
+                        manage("主机名已保存，重启空间后生效") { space.setHostname(value) }
+                    })
+            })
             add(action("备份", ubuntu && !setupPending(id)) { requireStopped { backupSpace(space, number) } })
             add(action("删除") {
                 requireStopped {

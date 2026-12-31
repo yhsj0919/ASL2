@@ -1,6 +1,7 @@
 package dev.asl.ng
 
 import android.util.Log
+import dev.asl.ng.runtime.DesktopSession
 import dev.asl.ng.runtime.Fusion
 import dev.asl.ng.runtime.GuestExecution
 
@@ -25,7 +26,7 @@ internal class KdeBrowser(private val dir: File, private val runtime: Fusion, pr
             val token = java.util.UUID.randomUUID().toString()
             File(dir, "kde-browser").writeText("""
                 set -eu
-                printf 'ASL_KDE_BROWSER_$token:%s\n' "$(printf '%s\n' "${'$'}XDG_RUNTIME_DIR/${'$'}WAYLAND_DISPLAY" "${'$'}@" | base64 -w 0)" >&2
+                printf 'ASL_KDE_BROWSER_$token:%s\n' "$(printf '%s\n' "${'$'}XDG_RUNTIME_DIR/${'$'}WAYLAND_DISPLAY" "${'$'}{DBUS_SESSION_BUS_ADDRESS:-}" "${'$'}{DISPLAY:-}" "${'$'}{XAUTHORITY:-}" "${'$'}@" | base64 -w 0)" >&2
             """.trimIndent())
             return token
         }
@@ -52,17 +53,18 @@ internal class KdeBrowser(private val dir: File, private val runtime: Fusion, pr
 
     private fun launch(lines: List<String>) {
         if (closed) return
-        val display = lines.firstOrNull() ?: return
-        if (!display.matches(Regex("/tmp/asl-kde\\.[a-zA-Z0-9]{8}/wayland-[0-9]+"))) return
-        val entry = lines.getOrNull(1)?.takeIf { it.startsWith("desktop:") }
+        if (lines.size < 4) return
+        val desktop = DesktopSession.environment(lines[0], lines[1], lines[2], lines[3])
+        if (desktop.isEmpty()) return
+        val entry = lines.getOrNull(4)?.takeIf { it.startsWith("desktop:") }
         val binary = if (entry == null) "/usr/bin/google-chrome-stable"
             else runtime.embeddedLaunchers()[entry.removePrefix("desktop:")] ?: return
-        val args = listOf(binary) + lines.drop(if (entry == null) 1 else 2).filter {
+        val args = listOf(binary) + lines.drop(if (entry == null) 4 else 5).filter {
             it == "--incognito" || it.startsWith("https://") || it.startsWith("http://") || it.startsWith("file://")
         }
         val child = runtime.start(args, dir, trace, false, null, dpi, uid) {
             buildMap {
-                put("WAYLAND_DISPLAY", display)
+                putAll(desktop)
                 put("NG_SESSION_BIN", "1")
                 put("XDG_CURRENT_DESKTOP", "KDE")
                 put("KDE_FULL_SESSION", "true")

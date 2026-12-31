@@ -20,14 +20,18 @@ final class GuestProcVersion {
     static String attach(Path cache, String binds, String system, String release, String build)
             throws IOException {
         String line = system + " version " + release + " " + build;
+        publish(cache, line);
+        return cache + ":/proc/version" + (binds.isEmpty() ? "" : "|" + binds);
+    }
+
+    static void publish(Path cache, String line) throws IOException {
         byte[] data = (line.replace('\n', ' ').replace('\r', ' ') + "\n").getBytes(StandardCharsets.UTF_8);
         var mode = PosixFilePermissions.fromString("r--r--r--");
-        String binding = cache + ":/proc/version" + (binds.isEmpty() ? "" : "|" + binds);
         try {
             var old = Files.readAttributes(cache, PosixFileAttributes.class, LinkOption.NOFOLLOW_LINKS);
             if (old.isRegularFile() && old.size() == data.length && old.permissions().equals(mode)) {
                 try (var in = Files.newInputStream(cache, LinkOption.NOFOLLOW_LINKS)) {
-                    if (Arrays.equals(in.readNBytes(data.length + 1), data)) return binding;
+                    if (Arrays.equals(in.readNBytes(data.length + 1), data)) return;
                 }
             }
         } catch (NoSuchFileException absent) {
@@ -42,6 +46,5 @@ final class GuestProcVersion {
         } finally {
             Files.deleteIfExists(pending);
         }
-        return binding;
     }
 }
