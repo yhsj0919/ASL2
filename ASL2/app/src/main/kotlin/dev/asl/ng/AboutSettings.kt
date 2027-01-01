@@ -27,98 +27,10 @@ import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
-import org.json.JSONException
-import org.json.JSONObject
 import top.yukonga.miuix.kmp.basic.Button
 import top.yukonga.miuix.kmp.basic.Card
 import top.yukonga.miuix.kmp.basic.Text
 import java.io.IOException
-import java.net.HttpURLConnection
-import java.net.URL
-import java.security.MessageDigest
-
-private const val repository = "https://github.com/yhsj0919/ASL2"
-private val versionPattern = Regex("v?([0-9]+)\\.([0-9]+)\\.([0-9]+)")
-
-internal sealed interface UpdateCheck {
-    data object Checking : UpdateCheck
-    data class Current(val notes: String = "") : UpdateCheck
-    data object Unavailable : UpdateCheck
-    data class Available(val tag: String, val apk: UpdateApk?, val notes: String) : UpdateCheck
-}
-
-internal data class UpdateApk(val url: String, val sha256: String)
-
-private fun versionParts(version: String): List<Int>? {
-    val fields = versionPattern.matchEntire(version)?.groupValues?.drop(1) ?: return null
-    return fields.map { it.toIntOrNull() ?: return null }
-}
-
-internal fun checkForAslUpdate(installed: String): UpdateCheck {
-    val current = versionParts(installed) ?: return UpdateCheck.Unavailable
-    val api = checkReleaseApi(installed, current)
-    if (api != UpdateCheck.Unavailable) return api
-    // 多台设备共用出口时，匿名 API 可能限流。只读取官方跳转中的版本；
-    // 没有资产摘要时不拼接 APK 链接，也不允许应用内安装。
-    val page = URL("$repository/releases/latest").openConnection() as HttpURLConnection
-    return try {
-        page.instanceFollowRedirects = false
-        page.requestMethod = "HEAD"
-        page.connectTimeout = 5000
-        page.readTimeout = 5000
-        if (page.responseCode !in 300..399) return UpdateCheck.Unavailable
-        val location = page.getHeaderField("Location") ?: return UpdateCheck.Unavailable
-        val prefix = "$repository/releases/tag/"
-        if (!location.startsWith(prefix)) return UpdateCheck.Unavailable
-        val tag = location.removePrefix(prefix)
-        val latest = versionParts(tag) ?: return UpdateCheck.Unavailable
-        val difference = latest.indices.firstOrNull { latest[it] != current[it] }
-        if (difference != null && latest[difference] > current[difference])
-            UpdateCheck.Available(tag, null, "") else UpdateCheck.Current()
-    } catch (_: IOException) {
-        UpdateCheck.Unavailable
-    } finally {
-        page.disconnect()
-    }
-}
-
-private fun checkReleaseApi(installed: String, current: List<Int>): UpdateCheck {
-    val connection = URL("https://api.github.com/repos/yhsj0919/ASL2/releases/latest")
-        .openConnection() as HttpURLConnection
-    return try {
-        connection.connectTimeout = 6000
-        connection.readTimeout = 6000
-        connection.setRequestProperty("Accept", "application/vnd.github+json")
-        connection.setRequestProperty("User-Agent", "ASL2/$installed")
-        if (connection.responseCode != 200) return UpdateCheck.Unavailable
-        val release = connection.inputStream.bufferedReader().use { JSONObject(it.readText()) }
-        if (release.optBoolean("draft") || release.optBoolean("prerelease")) return UpdateCheck.Unavailable
-        val tag = release.getString("tag_name")
-        val latest = versionParts(tag) ?: return UpdateCheck.Unavailable
-        val difference = latest.indices.firstOrNull { latest[it] != current[it] }
-        val notes = release.optString("body").trim()
-        if (difference == null) return UpdateCheck.Current(notes)
-        if (latest[difference] < current[difference]) return UpdateCheck.Current()
-        val assets = release.optJSONArray("assets")
-        val file = "ASL2-${latest.joinToString(".")}-arm64.apk"
-        val expected = "$repository/releases/download/$tag/$file"
-        val apk = (0 until (assets?.length() ?: 0)).firstNotNullOfOrNull { index ->
-            val asset = assets?.optJSONObject(index) ?: return@firstNotNullOfOrNull null
-            val digest = asset.optString("digest")
-            if (asset.optString("name") == file && asset.optString("state") == "uploaded" &&
-                asset.optString("browser_download_url") == expected &&
-                digest.matches(Regex("sha256:[0-9a-fA-F]{64}"))
-            ) UpdateApk(expected, digest.substringAfter(':')) else null
-        }
-        UpdateCheck.Available(tag, apk, notes)
-    } catch (_: IOException) {
-        UpdateCheck.Unavailable
-    } catch (_: JSONException) {
-        UpdateCheck.Unavailable
-    } finally {
-        connection.disconnect()
-    }
-}
 
 @Composable
 internal fun AboutSettings(version: String, update: UpdateCheck, recheck: () -> Unit, modifier: Modifier) {
@@ -146,7 +58,7 @@ internal fun AboutSettings(version: String, update: UpdateCheck, recheck: () -> 
                 Button(onClick = recheck, enabled = update != UpdateCheck.Checking) { Text("检查更新") }
                 if (update is UpdateCheck.Available) {
                     if (context.packageName != "dev.asl2") Text("独立测试包仅展示正式版信息。")
-                    else if (update.apk == null) Text("暂无可校验的安装包，请查看发行版本。")
+                    else if (update.apk == null) Text("无法取得安装包校验信息，请重试或查看发行版本。")
                     else update.apk.let { apk ->
                         Text("覆盖安装会结束运行中的会话，请先保存工作。")
                         UpdateDownload(apk)
@@ -269,7 +181,9 @@ private fun UpdateDownload(apk: UpdateApk) {
                     } else {
                         val uri = withContext(Dispatchers.IO) {
                             downloads.getUriForDownloadedFile(id)?.takeIf {
-                                verifyUpdate(context, it, apk.sha256)
+                                context.contentResolver.openInputStream(it)?.use { input ->
+                                    verifyUpdate(input, apk)
+                                } == true
                             }
                         }
                         if (uri == null) {
@@ -303,27 +217,13 @@ internal class ReleaseState(val version: String, val result: UpdateCheck, val re
 @Composable
 internal fun rememberReleaseCheck(): ReleaseState {
     val context = LocalContext.current
-    val version = remember(context) {
-        context.packageManager.getPackageInfo(context.packageName, 0).versionName.orEmpty()
-    }
+    val installed = remember(context) { context.packageManager.getPackageInfo(context.packageName, 0) }
+    val version = installed.versionName.orEmpty()
     var retry by remember { mutableStateOf(0) }
     // 更新属于宿主应用，切换空间不需要重新访问 GitHub。
     val result by produceState<UpdateCheck>(UpdateCheck.Checking, version, retry) {
         value = UpdateCheck.Checking
-        value = withContext(Dispatchers.IO) { checkForAslUpdate(version) }
+        value = withContext(Dispatchers.IO) { checkForAslUpdate(version, installed.longVersionCode) }
     }
     return ReleaseState(version, result) { retry++ }
-}
-
-private fun verifyUpdate(context: Context, uri: Uri, expected: String): Boolean {
-    val digest = MessageDigest.getInstance("SHA-256")
-    context.contentResolver.openInputStream(uri)?.use { input ->
-        val buffer = ByteArray(64 * 1024)
-        while (true) {
-            val count = input.read(buffer)
-            if (count == -1) break
-            digest.update(buffer, 0, count)
-        }
-    } ?: return false
-    return digest.digest().joinToString("") { "%02x".format(it) }.equals(expected, ignoreCase = true)
 }
