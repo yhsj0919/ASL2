@@ -515,7 +515,7 @@ public final class LinuxSpace {
                 Path path = root.toPath();
                 Path trash = path.resolveSibling(".deleted-" + java.util.UUID.randomUUID());
                 Files.move(path, trash, StandardCopyOption.ATOMIC_MOVE);
-                ComponentVersions.selectDriver(context, id(), null);
+                ComponentVersions.forgetGraphics(context, id());
                 UbuntuLoaderCompatibility.forget(path);
                 removeTree(trash);
                 removeTree(GuestLocales.cache(this));
@@ -638,7 +638,7 @@ public final class LinuxSpace {
                 LinuxSpace space = new LinuxSpace(context, number, distro);
                 Files.deleteIfExists(space.hostDiscoveryGrant());
                 Files.deleteIfExists(space.hostDiscoveryReport());
-                ComponentVersions.selectDriver(context, space.id(), null);
+                ComponentVersions.forgetGraphics(context, space.id());
                 Files.move(staging, space.root.toPath(), StandardCopyOption.ATOMIC_MOVE);
                 return space;
             }
@@ -946,7 +946,7 @@ public final class LinuxSpace {
                 if (root.exists()) throw new IOException("Existing space is incomplete");
                 Files.deleteIfExists(hostDiscoveryGrant());
                 Files.deleteIfExists(hostDiscoveryReport());
-                ComponentVersions.selectDriver(context, id(), null);
+                ComponentVersions.forgetGraphics(context, id());
                 if (layers == null) throw new IOException("空间已删除，请重新选择");
                 if (distro.equals("ubuntu")) importImage(layers, progress);
                 else importDistribution(layers.get(0), progress);

@@ -1,0 +1,30 @@
+--- a/src/gallium/drivers/zink/zink_screen.c
++++ b/src/gallium/drivers/zink/zink_screen.c
+@@ -4040,11 +4040,26 @@
+    bool descriptor_only = false;
+ #ifdef HAVE_LIBDRM
+    if (!ro && fd >= 0) {
++      /* Native Android rendering nodes can import DMA-BUFs, but have no
++       * DRM GEM namespace. Venus on nested Wayland otherwise requests a
++       * PRIME KMS handle on each buffer. Keep the normal FD and fence paths
++       * and never infer this from an ICD name or a guest environment flag. */
++      const char *nodes[] = { "/dev/mali0", "/dev/kgsl-3d0" };
++      struct stat supplied, node;
++      if (!fstat(fd, &supplied) && S_ISCHR(supplied.st_mode) && supplied.st_rdev) {
++         for (unsigned i = 0; i < ARRAY_SIZE(nodes); i++) {
++            if (!lstat(nodes[i], &node) && S_ISCHR(node.st_mode) &&
++                supplied.st_rdev == node.st_rdev) {
++               descriptor_only = true;
++               break;
++            }
++         }
++      }
+-      drmVersionPtr version = drmGetVersion(fd);
++      drmVersionPtr version = descriptor_only ? NULL : drmGetVersion(fd);
+       if (version) {
+          descriptor_only = version->name &&
+                            !strcmp(version->name, "asl-va-carrier");
+          drmFreeVersion(version);
+       }
+    }
+    ret->ro = ro;

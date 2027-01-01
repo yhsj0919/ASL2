@@ -30,6 +30,7 @@ grep -A1 'case VK_DRIVER_ID_MESA_PANVK:' src/gallium/drivers/zink/zink_screen.c 
 for p in "$gpu"/mesa/00{04,08}-*.patch \
     "$gpu"/venus/mesa-26.3.1-zink-{preserve-dmabuf-modifier,va-carrier-no-kms}.patch \
     "$gpu"/mesa/001{2,3}-*.patch \
+    "$repo/ASL-Drivers/g2/zink-render-only.patch" \
     "$repo/ASL-Drivers/g2/zink-g2-transfer.patch" \
     "$repo/ASL-Drivers/g2/zink-buffer-ref.patch"; do
     sed 's/\r$//' "$p" | patch --batch --fuzz=0 -p1

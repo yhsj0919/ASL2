@@ -44,7 +44,8 @@ public final class Fusion {
     }
 
     public Fusion(LinuxSpace space, ComponentVersions.DriverPolicy driverPolicy, boolean manet) {
-        this(space, driverPolicy, manet ? "manet" : "auto");
+        this(space, driverPolicy, manet ? "manet" : ComponentVersions.graphicsMode(space.context(),
+                space.id(), null, ComponentVersions.availableDrivers(space.context())));
     }
 
     public Fusion(LinuxSpace space, ComponentVersions.DriverPolicy driverPolicy, String graphics) {
@@ -504,6 +505,7 @@ public final class Fusion {
         private static final List<String> GRAPHICS_ABI = List.of(
                 "libgbm.so.1", "libEGL_mesa.so.0", "libGLX_mesa.so.0", "libdrm.so.2");
         final ComponentVersions.DriverLease driver;
+        dev.asl.ng.driver.venus.VenusSession venus;
         java.nio.file.Path manifest;
         private java.nio.file.Path provider;
         private java.nio.file.Path paired;
@@ -549,7 +551,7 @@ public final class Fusion {
         }
 
         @Override public void close() throws IOException {
-            try (var release = driver; var directory = runtime; var shared = ipc) {
+            try (var release = driver; var directory = runtime; var shared = ipc; var service = venus) {
                 try {
                     if (provider != null) {
                         Files.deleteIfExists(provider.resolve("libng-render.so.1"));
@@ -991,7 +993,14 @@ public final class Fusion {
         // VA 桥要核对传入设备的真实 rdev。显示控制器和渲染节点可能并存，
         // 因此只传当前会话已选中的硬件节点，不能用客体提供的环境值代替。
         env.remove("ASL_VA_RENDER_DEVICE");
-        boolean videoDevice = sessionLibraries != null && !softwareGl && !software;
+        // 只有客体真正选择了这次租约的 ICD 才创建服务，显式的软件渲染和应用自带
+        // 的 Vulkan 驱动不需要 vtest。关闭或启动失败由 RenderResources 统一回收。
+        if (profile.getVenusDriver() != null && !softwareGl && vulkan.equals(env.get("VK_ICD_FILENAMES"))) {
+            resources.venus = dev.asl.ng.driver.venus.VenusSession.open(
+                    space.context().getApplicationInfo().nativeLibraryDir, session, GUEST_DISPLAY, env,
+                    profile.getVenusDriver(), x11, trace);
+        }
+        boolean videoDevice = sessionLibraries != null && !softwareGl && profile.getRenderDevice() != null;
         if (videoDevice)
             env.put("ASL_VA_RENDER_DEVICE", profile.getRenderDevice());
         // 仅独立包显式采集当前空间的 VA 生命周期。核对首次导出和首次
@@ -1024,7 +1033,7 @@ public final class Fusion {
             // 独立打包的 ICD 不在图形组件目录内。只读映射与会话授权必须使用同一个
             // 宿主文件，否则桌面能加载，受监督客户端却会在 vkCreateInstance 时回退。
             if (packagedIcd != null) env.put("NG_SESSION_ICD", packagedIcd.getCanonicalPath());
-            if (!software) env.put("NG_SESSION_RENDER_NODE", profile.getRenderDevice());
+            if (profile.getRenderDevice() != null) env.put("NG_SESSION_RENDER_NODE", profile.getRenderDevice());
             // 受监督的直连 Wayland 客户端可在 GBM 设备创建时申请当前会话的
             // 显示缓冲。嵌套客户端交给客体合成器，软件渲染不创建硬件租约。
             env.remove("NG_GBM_DEVICE_CHANNEL");

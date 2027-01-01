@@ -4,6 +4,7 @@ import android.content.Context
 import android.system.ErrnoException
 import android.system.Os
 import android.system.OsConstants
+import dev.asl.ng.driver.venus.VenusDriver
 import org.apache.commons.compress.archivers.tar.TarArchiveInputStream
 import java.io.IOException
 import java.nio.channels.FileChannel
@@ -46,14 +47,64 @@ object ComponentVersions {
         } finally { Os.close(fd) }
     } catch (_: ErrnoException) { false }
 
+    // 客体 ICD 和配套服务只认签名 APK 的单份清单，不从用户可写目录加载宿主代码。
+    // Android 的分屏进程有自己的 Java 缓存，因此空间选择从原子替换的文件即时读取。
+    private val venus by lazy { java.util.concurrent.ConcurrentHashMap<String, List<VenusDriver>>() }
+    private fun venusCatalog(context: Context): List<VenusDriver> {
+        val libs = context.applicationInfo.nativeLibraryDir
+        return venus.computeIfAbsent(libs) {
+            if (!java.io.File(libs, VenusDriver.SERVER).isFile ||
+                !context.packageManager.hasSystemFeature("android.hardware.vulkan.version", 0x00402000))
+                return@computeIfAbsent emptyList()
+            try {
+                context.assets.open("ng-drivers/venus.properties").use { VenusDriver.catalog(it, Path.of(libs)) }
+            } catch (e: IOException) {
+                android.util.Log.w("NGComponents", "Venus 组件不可用", e)
+                emptyList()
+            }
+        }
+    }
+
+    private fun preference(context: Context, space: LinuxSpace.Id, key: String): Path {
+        if (!space.distribution().matches(Regex("[a-z][a-z0-9_-]*")) || space.number() < 1)
+            throw IOException("无效的图形空间")
+        return context.noBackupFilesDir.toPath().resolve("$key-${space.distribution()}-${space.number()}")
+    }
+
+    private fun choice(path: Path): String? = try {
+        if (Files.isRegularFile(path, LinkOption.NOFOLLOW_LINKS) && Files.size(path) <= 80)
+            Files.readString(path).trim() else null
+    } catch (_: java.nio.file.NoSuchFileException) { null }
+
+    @JvmStatic fun graphicsMode(context: Context, space: LinuxSpace.Id, appOverride: String?,
+                                available: List<String> = availableDrivers(context)): String {
+        fun supported(id: String) = id == "software" || id in available
+        if (appOverride != null && supported(appOverride)) return appOverride
+        return choice(preference(context, space, "renderer"))?.takeIf(::supported) ?: "auto"
+    }
+
+    @JvmStatic fun selectGraphics(context: Context, space: LinuxSpace.Id, mode: String) {
+        if (!LinuxSpace.isInstalled(context, space) ||
+            (mode != "auto" && mode != "software" && mode !in availableDrivers(context)))
+            throw IOException("当前空间无法使用此驱动")
+        publish(preference(context, space, "renderer"), listOf(mode))
+    }
+
+    @JvmStatic fun forgetGraphics(context: Context, space: LinuxSpace.Id) {
+        Files.deleteIfExists(preference(context, space, "renderer"))
+        selectDriver(context, space, null)
+    }
+
     @JvmStatic fun availableDrivers(context: Context): List<String> {
         val libs = java.io.File(context.applicationInfo.nativeLibraryDir)
         fun packaged(name: String) = Files.isRegularFile(libs.toPath().resolve(name), LinkOption.NOFOLLOW_LINKS)
-        return when {
+        val direct = when {
             packaged("libvulkan_freedreno.so") && canRender("/dev/kgsl-3d0") -> listOf("turnip")
             canRender("/dev/mali0") -> if (packaged("libvulkan_manet.so")) listOf("g2", "manet") else listOf("g2")
             else -> emptyList()
         }
+        // 直连优先。新增 Venus 不改变已支持设备的自动选择顺序。
+        return if (venusCatalog(context).isEmpty()) direct else direct + "venus"
     }
 
     /** Device grants come only from an installed driver's APK asset, never
@@ -63,33 +114,37 @@ object ComponentVersions {
             if (requested in supported) requested
             else supported.firstOrNull() ?: "software"
         }
-        // 共享目录只提供 EGL、Zink 及依赖，设备租约必须跟随当前 ICD。
-        private val asset = if (id == "turnip") "turnip" else "g2"
+        // 各空间只选驱动。Venus 只使用当前 APK 配套的一份 ICD 和宿主服务。
+        val venusDriver = if (id == "venus") venusCatalog(context).single() else null
+        // Venus 的 Vulkan 使用 vtest，独立的显示反馈和视频设备仍按实际节点选择。
+        private val device = if (id == "venus") availableDrivers(context).firstOrNull { it != "venus" } else id
+        private val asset = if (device == "turnip") "turnip" else "g2"
         private val props = java.util.Properties().apply {
             context.assets.open("ng-drivers/$asset.properties").use { load(it) }
         }
         private fun field(name: String, pattern: String) =
             props.getProperty(name)?.takeIf { it.matches(Regex(pattern)) }
                 ?: throw IOException("驱动设备清单字段无效 $name")
-        val renderDevice = if (id == "software") null else field("renderDevice", "/dev/(?:dri/)?[a-zA-Z0-9_-]+")
+        val renderDevice = if (device == null || device == "software") null else field("renderDevice", "/dev/(?:dri/)?[a-zA-Z0-9_-]+")
         // 只有验证过原生线性 BO 导入的硬件组件才启用按设备协商的显示通道。
-        val gbmDeviceChannel = id != "software" && props.getProperty("gbmDeviceChannel") == "true"
+        val gbmDeviceChannel = id != "venus" && id != "software" && props.getProperty("gbmDeviceChannel") == "true"
         val renderProvider = props.getProperty("renderProvider")?.let {
             field("renderProvider", "[a-z0-9_-]+[.]so")
         }
         private fun heap(key: String) = props.getProperty(key)?.let {
             field(key, "/dev/dma_heap/[a-zA-Z0-9_-]+")
         }
-        val dmaHeap = if (id == "software") null else heap(if (id == "manet") "manetDmaHeap" else "dmaHeap")
+        val dmaHeap = if (renderDevice == null) null else heap(if (id == "manet") "manetDmaHeap" else "dmaHeap")
         val packagedIcd = when (id) {
+            "venus" -> checkNotNull(venusDriver).icd()
             "turnip" -> "libvulkan_freedreno.so"
             "manet" -> "libvulkan_manet.so"
             else -> null
         }
-        val apiVersion = if (id == "turnip") field("apiVersion", "[0-9]+[.][0-9]+[.][0-9]+") else "1.4.363"
-        val vulkanIcd = field("vulkanIcd", "[A-Za-z0-9_-]+[.]json")
+        val apiVersion = venusDriver?.apiVersion() ?: if (id == "turnip") field("apiVersion", "[0-9]+[.][0-9]+[.][0-9]+") else "1.4.363"
+        val vulkanIcd = if (id == "venus") "venus.json" else field("vulkanIcd", "[A-Za-z0-9_-]+[.]json")
         val gallium = field("gallium", "[A-Za-z0-9_-]+")
-        val videoEnvironment = if (id == "software") null else props.getProperty("videoEnvironment")?.let {
+        val videoEnvironment = if (renderDevice == null || id == "venus") null else props.getProperty("videoEnvironment")?.let {
             field("videoEnvironment", "ASL_[A-Z0-9_]+")
         }
     }

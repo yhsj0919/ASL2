@@ -674,7 +674,6 @@ class MainActivity : ComponentActivity() {
                             if (id.distribution() == "ubuntu") FusionChrome.clear(this@MainActivity, id.number())
                             FileAssociations.clear(this@MainActivity, space)
                             devicePrefs(space).edit().clear().apply()
-                            java.io.File(noBackupFilesDir, "renderer-${id.distribution()}-${id.number()}").delete()
                             val preferences = getPreferences(MODE_PRIVATE)
                             if (ubuntu && preferences.getInt("pendingInitialization", -1) == number)
                                 preferences.edit().remove("pendingInitialization").apply()

@@ -60,7 +60,8 @@ record RenderLaunch(boolean scoped, boolean chromium, boolean embedded) {
         }
         if (!has(args, "--gpu-sandbox-failures-fatal")) options.add("--gpu-sandbox-failures-fatal");
         if (!has(args, "--render-node-override")) {
-            if (!softwareGl) options.add("--render-node-override=" + profile.getRenderDevice());
+            if (!softwareGl && profile.getRenderDevice() != null)
+                options.add("--render-node-override=" + profile.getRenderDevice());
             if (video && !has(args, "--hardware-video-device-path"))
                 options.add("--hardware-video-device-path=" + profile.getRenderDevice());
         }

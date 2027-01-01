@@ -8,6 +8,42 @@ def manetDigest = 'e8c05e14a0715d57ffe8e733e230771e059ac2778654f32c0b1d3fae8a47b
 // 高通只打包 Linux/glibc ICD，复用共享 Mesa 和 Zink。正式版与独立验收版
 // 共用驱动和许可材料，测试片源、探针和固定目标跟踪桥仅用于独立包。
 def turnipRoot = file('../../ASL-Drivers/.stage/turnip')
+// 先在独立包验证。宿主和单份 glibc ICD 必须成套进入 APK，避免在设备上
+// 解包可执行服务，或把同名的旧版 vtest 误配给支持 DMA-BUF 导入的客体。
+def venusTrial = providers.gradleProperty('ngApplicationId').orNull == 'dev.asl.ng.acceptance' &&
+ providers.gradleProperty('ngVenus').map { it.toBoolean() }.getOrElse(false)
+def venusRoot = file('../../ASL-Drivers/.stage/venus')
+def venusHashes = file('../../ASL-Drivers/venus/sha256sums.txt')
+def venusBase = layout.buildDirectory.dir('venus/base-assets')
+if (venusTrial) {
+ // 两套 Mesa 的路径相同，不能让增量资产合并决定采用哪一版。只在验收变体
+ // 排除基线的这两个文件，独立驱动和版本摘要由下方受校验的目录同时提供。
+ def stageVenusBase = tasks.register('stageVenusBase', Sync) {
+  from('../.stage/assets') {
+   exclude 'asl-components/g2-mesa.bundle', 'asl-components/g2.sha256'
+   exclude 'ubuntu.tar.bundle', 'debian-oci.bundle', 'fedora-oci.bundle'
+  }
+  into venusBase
+ }
+ def verifyVenus = tasks.register('verifyVenus') {
+  inputs.file(venusHashes)
+  inputs.dir(new File(venusRoot, 'jniLibs'))
+  inputs.dir(new File(venusRoot, 'assets'))
+  doLast {
+   def expected = venusHashes.readLines('UTF-8').collectEntries { line ->
+    def fields = line.split('  ', 2)
+    [(new File(venusRoot, fields[1])):fields[0]]
+   }
+   def staged = fileTree(venusRoot) { include 'assets/**', 'jniLibs/**' }.files
+   if (staged != expected.keySet()) throw new GradleException('Venus 驱动文件集合与清单不符')
+   expected.each { artifact, hash ->
+    if (java.security.MessageDigest.getInstance('SHA-256').digest(artifact.bytes).encodeHex().toString() != hash)
+     throw new GradleException("Venus 组件校验失败 ${artifact.name}")
+   }
+  }
+ }
+ tasks.matching { it.name == 'preDebugBuild' }.configureEach { dependsOn verifyVenus, stageVenusBase }
+}
 def turnipLib = new File(turnipRoot, 'libvulkan_freedreno.so')
 // 只构建原有 Mali 验收包时无需另下高通制品。高通验收命令显式指定
 // -PngTurnip=true，此时制品缺失应让构建失败，不能静默漏掉 ICD。
@@ -78,6 +114,12 @@ android {
  sourceSets.main.kotlin.srcDir('../../ASL-Runtime-NG/runtime/android')
  sourceSets.main.jniLibs.srcDir(layout.buildDirectory.dir('manet').get().asFile)
  sourceSets.main.java.srcDir('../../ASL-Drivers/audio/android')
+ sourceSets.main.java.srcDir('../../ASL-Drivers/venus/android')
+ if (venusTrial) {
+  sourceSets.debug.jniLibs.srcDir(new File(venusRoot, 'jniLibs'))
+  sourceSets.debug.assets.srcDir(new File(venusRoot, 'assets'))
+  packaging.jniLibs.keepDebugSymbols += ['**/libvirgl*.so', '**/libepoxy.so', '**/libvulkan_virtio*.so']
+ }
  sourceSets.main.assets.srcDir('../../ASL-Drivers/g2/assets')
  sourceSets.main.kotlin.srcDir('../../ASL-Drivers/video/android')
  sourceSets.main.kotlin.srcDir('../../ASL-Components/docker/android')
@@ -109,7 +151,12 @@ android {
   sourceSets.debug.jniLibs.srcDir('../../ASL-Drivers/npu/jniLibs')
   sourceSets.main.assets.srcDir('../../ASL-Runtime-NG/runtime/inode/qa-assets')
  }
- sourceSets.main.assets.srcDir('../.stage/assets')
+ if (venusTrial) {
+  sourceSets.debug.assets.srcDir(venusBase.get().asFile)
+  sourceSets.release.assets.srcDir('../.stage/assets')
+ } else {
+  sourceSets.main.assets.srcDir('../.stage/assets')
+ }
  sourceSets.main.jniLibs.srcDir('../../ASL-Runtime-NG/runtime/inode/jniLibs')
  sourceSets.main.assets.srcDir('../../ASL-Runtime-NG/runtime/input/assets')
  sourceSets.main.assets.srcDir('../fusion-appearance/assets')
