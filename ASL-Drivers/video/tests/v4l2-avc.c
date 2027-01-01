@@ -1,4 +1,5 @@
 /* ARM64 Linux acceptance. Default: unmodified MMAP/EXPBUF contract.
+ * "auto": follow the shipped FFmpeg frontend's lease negotiation.
  * "lease": opt into the independent decoder's per-generation export.
  * "pressure": retain 13 frames across a second trip round the capture ring.
  * "retire": close the queue while the first frame is still outstanding. */
@@ -9,7 +10,23 @@
 #include <linux/dma-buf.h>
 #include <sys/mman.h>
 #include <sys/stat.h>
+#ifdef NG_AVC_CLIENT
+/* 单独检查普通 Linux 进程能否用当前会话的解码桥。直接调用打包的客户端 ABI，
+ * 不声明 /dev 节点存在，不把这个结果当成受监督的 V4L2 设备测试。
+ * 真正的 DMA-BUF 同步与像素回读仍由内核完成。*/
+#include <fcntl.h>
+#include <sys/ioctl.h>
+#include "../m2m-protocol.h"
+extern int ng_device_open_v1(const char *, int);
+extern int ng_device_ioctl_v1(int, unsigned long, unsigned long);
+#define open(name, flags) ng_device_open_v1(NG_M2M_NAME, flags)
+#define ioctl(fd, cmd, arg) ng_device_ioctl_v1(fd, cmd, (unsigned long)(arg))
+#endif
 #include "../m2m-queue.h"
+#ifdef NG_AVC_CLIENT
+#undef open
+#undef ioctl
+#endif
 #define CHECK(expr) do { if (!(expr)) { \
     fprintf(stderr,"ng-avc: %d %s failed errno=%d\n",__LINE__,#expr,errno); exit(1); \
 } } while(0)
@@ -54,7 +71,6 @@ static unsigned verify_buffer(int fd, uint32_t size, int device, unsigned index,
 
 int main(int argc, char **argv)
 {
-    int found = 0;
     struct ng_capture s = {.fd=-1};
     static unsigned char packet[NG_M2M_MAX_PACKET];
     FILE *in;
@@ -64,11 +80,17 @@ int main(int argc, char **argv)
     unsigned hashes[KEEP], count = 0;
     const int pressure = argc == 3 && !strcmp(argv[2],"pressure");
     const int retire = argc == 3 && !strcmp(argv[2],"retire");
-    const int leases = pressure || retire || (argc == 3 && !strcmp(argv[2],"lease"));
+    const int automatic = argc == 3 && !strcmp(argv[2],"auto");
+    int leases = automatic || pressure || retire || (argc == 3 && !strcmp(argv[2],"lease"));
     CHECK(argc == 2 || leases);
     unsigned digest = 2166136261u;
     in = fopen(argv[1], "rb");
     CHECK(in);
+#ifdef NG_AVC_CLIENT
+    fprintf(stderr,"ng-avc: path=session-client\n");
+#else
+    fprintf(stderr,"ng-avc: path=guest-v4l2\n");
+    int found = 0;
     DIR *dir = opendir("/dev");
     CHECK(dir);
     struct dirent *ent;
@@ -78,9 +100,16 @@ int main(int argc, char **argv)
     struct stat endpoint;
     CHECK(!lstat("/dev/" NG_M2M_NAME, &endpoint) && S_ISSOCK(endpoint.st_mode));
     CHECK(!access("/dev/" NG_M2M_NAME, R_OK | W_OK));
+#endif
     CHECK(!ng_capture_open(&s, 1280, 720, leases ? 16 : 8));
+    // 不支持借出解码器原帧时与 ng_h264_m2m.c 一样协商固定缓冲。
+    // 显式 lease 和压力测试仍要求逐帧租约，其他错误仍应失败。
+    if (leases && ng_enable_frame_leases(s.fd)) {
+        CHECK(automatic && (errno == ENOTTY || errno == EOPNOTSUPP));
+        fprintf(stderr,"ng-avc: negotiated=fixed-expbuf errno=%d\n",errno);
+        leases = 0;
+    }
     if (leases) {
-        CHECK(!ng_enable_frame_leases(s.fd));
         CHECK(ng_export_capture(s.fd, 0) == -1 && errno == EBUSY);
     } else {
         int probe=ng_export_capture(s.fd,0);
@@ -88,7 +117,11 @@ int main(int argc, char **argv)
         CHECK(ng_enable_frame_leases(s.fd) == -1 && errno == EBUSY);
     }
     struct v4l2_format bad = {.type=NG_CAPTURE, .fmt.pix.pixelformat=V4L2_PIX_FMT_MJPEG};
+#ifdef NG_AVC_CLIENT
+    CHECK(ng_device_ioctl_v1(s.fd, VIDIOC_TRY_FMT, (unsigned long)&bad) == -1 && errno == EINVAL);
+#else
     CHECK(ioctl(s.fd, VIDIOC_TRY_FMT, &bad) == -1 && errno == EINVAL);
+#endif
     CHECK(ng_export_capture(s.fd, s.count) == -1 && errno == EINVAL);
     CHECK(ng_queue_capture(s.fd, 0) == -1 && errno == EBUSY);
     fprintf(stderr,"ng-avc: allocated=%u pitch=%u bytes=%u invalid=denied busy=denied\n",
@@ -131,7 +164,12 @@ int main(int argc, char **argv)
                     fd = ng_export_capture(s.fd, r.index);
                 }
                 CHECK(fd >= 0 && (fcntl(fd, F_GETFD) & FD_CLOEXEC));
+#ifdef NG_AVC_CLIENT
+                // 普通会话通过导出的真实 DMA-BUF 回读，只有 NG 设备测试能验证设备偏移映射。
+                int compare = 0;
+#else
                 int compare = !leases && (received == 0 || received == 449);
+#endif
                 unsigned hash = verify_buffer(fd, leases ? lease.size : r.bytesused, compare ? s.fd : -1, r.index,
                                               leases ? lease.stride : s.pitch, leases ? lease.uv_offset : s.y_size, &digest);
                 park = (pressure && received < KEEP) || (retire && !received);
@@ -175,7 +213,12 @@ int main(int argc, char **argv)
         fprintf(stderr,"ng-avc: outstanding=1 streamoff=ok\n");
     } else CHECK(count==0);
     CHECK(submitted == 450 && received == submitted && first != last && drain);
+#ifdef NG_AVC_CLIENT
+    const char *fixed = "expbuf=ok";
+#else
+    const char *fixed = "mmap=ok";
+#endif
     fprintf(stderr,"ng-avc: submitted=%u received=%u pts=ok dma_sync=ok %s first=%08x last=%08x yuv=%08x eos=ok\n",
-            submitted,received,leases?"lease=ok stale=denied":"mmap=ok",first,last,digest);
+            submitted,received,leases?"lease=ok stale=denied":fixed,first,last,digest);
     return 0;
 }

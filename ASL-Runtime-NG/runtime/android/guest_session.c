@@ -132,9 +132,20 @@ static int prepare_unix_session(int ordinary) {
     return setenv("NG_UNIX_SESSION", value, 1);
 }
 
-static int restore_guest_environment(void) {
+static int restore_guest_environment(int connected_tree) {
     const char *preload = getenv("NG_SESSION_LD_PRELOAD");
     const char *libraries = getenv("NG_SESSION_LD_LIBRARY_PATH");
+    // 两个隔离后端分别固定受监督库与可选的图形库。仅在授权结束后
+    // 为客体加载器组合文件名，不对包含多条路径的字符串授予目录权限。
+    const char *gbm = connected_tree ? getenv("NG_SESSION_GBM") : NULL;
+    char combined[PATH_MAX * 2 + 2];
+    if (gbm) {
+        if (!preload || !getenv("NG_SESSION_DISPLAY") || !getenv("NG_SESSION_RENDER_NODE") ||
+            gbm[0] != '/' || strpbrk(gbm, ": \t\n\r") ||
+            snprintf(combined, sizeof(combined), "%s:%s", preload, gbm) >= (int)sizeof(combined))
+            return -1;
+        preload = combined;
+    }
     if (preload && setenv("LD_PRELOAD", preload, 1) < 0) return -1;
     if (libraries && setenv("LD_LIBRARY_PATH", libraries, 1) < 0) return -1;
     unsetenv("NG_SESSION_LD_PRELOAD");
@@ -143,6 +154,7 @@ static int restore_guest_environment(void) {
     unsetenv("NG_SESSION_CHILD_AUDIT");
     unsetenv("NG_SESSION_DRIVER");
     unsetenv("NG_SESSION_ICD");
+    unsetenv("NG_SESSION_GBM");
     unsetenv("NG_SESSION_RENDER_NODE");
     unsetenv("NG_SESSION_DMA_HEAP");
     unsetenv("NG_SESSION_CODEC");
@@ -255,6 +267,8 @@ again:
     struct sockaddr_un address = {0};
     int identity = -1;
     if (connected_tree) {
+        if (broker_prepare(command[0]) < 0)
+            return result(report, "ISOLATION_UNAVAILABLE", errno, 125);
         identity = identity_endpoint(argv[1], ports[1], &address);
         if (identity < 0) return result(report, "START_FAILED", errno, 125);
     }
@@ -285,9 +299,9 @@ again:
             (!private_namespaces || guard_namespace_init(lifetime[0]) == 0) &&
             sigprocmask(SIG_SETMASK, &previous, NULL) == 0 &&
             (!restricted || restrict_command(private_namespaces ? &state : NULL, command[0],
-                                              &failure.unavailable, control, connected_tree) == 0) &&
+                                              &failure.unavailable, control, connected_tree, broker.active) == 0) &&
             (!supervised || prepare_tree(ports[1], control, connected_tree) == 0) &&
-            restore_guest_environment() == 0)
+            restore_guest_environment(connected_tree) == 0)
             execv(command[0], command);
         failure.code = errno;
         while (write(exec_status[1], &failure, sizeof(failure)) < 0 && errno == EINTR) {}

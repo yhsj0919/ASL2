@@ -225,9 +225,9 @@ class FusionAdjacentService : Service(), Choreographer.VsyncCallback {
                         val bridge = OpenTargetBridge(this, guest, directory)
                         val events = SpaceEvents(this, guest, false)
                         try {
-                            val graphics = override?.takeIf { it in setOf("g2", "manet", "software") }
-                                ?: graphicsMode(this, guest)
-                            Fusion(guest, SpaceInitialization.driverPolicy, graphics).start(command, directory, false, useX11, inputSocket, density) {
+                            val graphics = graphicsMode(this, guest, override)
+                            val policy = dev.asl.ng.runtime.ComponentVersions.launchPolicy(this)
+                            Fusion(guest, policy, graphics).start(command, directory, false, useX11, inputSocket, density) {
                                 FusionAppearance.environment(this, guest, directory).toMutableMap().apply {
                                     putAll(bridge.start())
                                     putAll(events.start())

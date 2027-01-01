@@ -11,7 +11,7 @@ record RenderLaunch(boolean scoped, boolean chromium, boolean embedded) {
     RenderLaunch(boolean scoped, boolean chromium) { this(scoped, chromium, false); }
     static RenderLaunch forCommand(List<String> args, ComponentVersions.DriverLease driver,
                                    boolean supported) {
-        if (!supported || !new File(driver.getDirectory(), "lib/libng-render.so.1").isFile())
+        if (!supported || !driver.hasRenderProvider())
             return new RenderLaunch(false, false);
         return switch (new File(args.get(0)).getName()) {
             case "google-chrome", "google-chrome-stable", "chromium", "chromium-browser" ->

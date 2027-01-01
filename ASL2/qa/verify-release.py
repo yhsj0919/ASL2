@@ -1,14 +1,18 @@
 """Compare shipped runtime files, including stripped ELF files, with the tested APK."""
 import hashlib
 import json
+import runpy
 from pathlib import Path
 from zipfile import ZipFile
 
 root = Path(__file__).resolve().parents[1] / "app/build/outputs/apk"
+turnip = runpy.run_path(str(Path(__file__).resolve().parents[2] / "ASL-Drivers/turnip/verify-apk.py"))
+turnip_qa = {"assets/" + name for name in turnip["QA_FILES"]}
 required = {"libngsession.so", "libng-hook.so", "libng-scoped.so", "libng-musl.so",
             "libng-sysv.so", "libdroiddeckwayland.so", "libddexec.so", "libngbackup.so",
             "libngcamera.so", "libnggbm.so", "libnginterfaces.so", "libngisolation.so",
-            "libngrendernode.so", "libngtun.so"}
+            "libngrendernode.so", "libngtun.so", "libaslcodec.so", "libvulkan_manet.so",
+            "libvulkan_freedreno.so"}
 
 
 def version(variant, package):
@@ -21,6 +25,7 @@ def version(variant, package):
 
 def qa_only(name):
     return (name in {"lib/arm64-v8a/libng_npu_probe.so", "assets/guest-namespace-test"}
+            or name in turnip_qa
             or name.startswith(("assets/qa-", "assets/container/")))
 
 
@@ -42,6 +47,9 @@ def inventory(path):
 
 if version("release", "dev.asl2") != version("debug", "dev.asl.ng.acceptance"):
     raise SystemExit("Release and acceptance versions differ")
+# 防止两个变体同时漏装高通组件，或使用相同的诊断视频桥导致摘要对比误过。
+turnip["check"](root / "release/ASL2-release.apk", release=True)
+turnip["check"](root / "debug/app-debug.apk")
 release = inventory(root / "release/ASL2-release.apk")
 tested = inventory(root / "debug/app-debug.apk")
 missing = required - {Path(name).name for name in release if name.startswith("lib/arm64-v8a/")}

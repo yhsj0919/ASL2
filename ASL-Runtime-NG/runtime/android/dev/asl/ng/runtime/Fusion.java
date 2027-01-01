@@ -33,11 +33,10 @@ public final class Fusion {
     private final LinuxSpace space;
     private final File root;
     private final ComponentVersions.DriverPolicy driverPolicy;
-    private final boolean manet;
-    private final boolean software;
+    private final String graphics;
 
     public Fusion(LinuxSpace space) {
-        this(space, ComponentVersions.DriverPolicy.FOLLOW_BUNDLED);
+        this(space, ComponentVersions.launchPolicy(space.context()));
     }
 
     public Fusion(LinuxSpace space, ComponentVersions.DriverPolicy driverPolicy) {
@@ -49,8 +48,7 @@ public final class Fusion {
     }
 
     public Fusion(LinuxSpace space, ComponentVersions.DriverPolicy driverPolicy, String graphics) {
-        this.manet = "manet".equals(graphics);
-        this.software = "software".equals(graphics);
+        this.graphics = graphics;
         this.space = space;
         this.driverPolicy = driverPolicy;
         root = space.guestRoot();
@@ -507,12 +505,23 @@ public final class Fusion {
                 "libgbm.so.1", "libEGL_mesa.so.0", "libGLX_mesa.so.0", "libdrm.so.2");
         final ComponentVersions.DriverLease driver;
         java.nio.file.Path manifest;
+        private java.nio.file.Path provider;
         private java.nio.file.Path paired;
         private java.nio.file.Path pciDevices;
         GuestRuntimeDirectory runtime;
         GuestIpcDirectory ipc;
 
         RenderResources(ComponentVersions.DriverLease driver) { this.driver = driver; }
+
+        // 设备版本的查询 ABI 随所选物理节点变化。单独放置当前会话的提供库，
+        // 避免共享 Mesa 目录中另一种内核接口的同名 SONAME 抢先被解析。
+        java.nio.file.Path provider(File session, android.content.Context context, String asset) throws IOException {
+            provider = Files.createTempDirectory(session.toPath(), "ng-render-");
+            try (var input = context.getAssets().open("ng-drivers/" + asset)) {
+                Files.copy(input, provider.resolve("libng-render.so.1"));
+            }
+            return provider;
+        }
 
         // 受监督图形会话仅授权实际渲染节点，没有宿主 PCI 总线枚举权限。
         // libpci 会把可见但不能 opendir 的目录当成致命错误，直接 exit(1)，
@@ -542,6 +551,10 @@ public final class Fusion {
         @Override public void close() throws IOException {
             try (var release = driver; var directory = runtime; var shared = ipc) {
                 try {
+                    if (provider != null) {
+                        Files.deleteIfExists(provider.resolve("libng-render.so.1"));
+                        Files.deleteIfExists(provider);
+                    }
                     if (paired != null) {
                         for (String soname : GRAPHICS_ABI) Files.deleteIfExists(paired.resolve(soname));
                         Files.deleteIfExists(paired);
@@ -562,7 +575,7 @@ public final class Fusion {
         long launchStarted = android.os.SystemClock.elapsedRealtimeNanos();
         space.prepare();
         long spaceReady = android.os.SystemClock.elapsedRealtimeNanos();
-        var resources = new RenderResources(ComponentVersions.acquireDriver(space.context(), space.id(), driverPolicy));
+        var resources = new RenderResources(ComponentVersions.acquireDriver(space.context(), space.id(), driverPolicy, graphics));
         try {
             return start(args, session, trace, x11, inputSocket, dpi, expectedUid,
                     clientEnvironment, launchStarted, spaceReady, resources);
@@ -631,8 +644,7 @@ public final class Fusion {
         }
         // Browser isolation and device negotiation must not depend on QA tracing.
         var render = RenderLaunch.forCommand(args, driverLease, !x11);
-        if (!render.scoped() && !x11 && isElectronRuntime(program)
-                && new File(driver, "lib/libng-render.so.1").isFile())
+        if (!render.scoped() && !x11 && isElectronRuntime(program) && driverLease.hasRenderProvider())
             render = new RenderLaunch(true, true, true);
         boolean nestedRuntime = !render.scoped() && !x11 && hasNestedRuntime(program);
         if (render.scoped() || nestedRuntime) space.recoverBeforeScopedLaunch(expectedUid);
@@ -750,6 +762,9 @@ public final class Fusion {
         env.put("NG_WSI_FIFO_IMAGES","5");
         env.put("MESA_VK_WSI_PRESENT_MODE","fifo");
         var profile = driverLease.getProfile();
+        boolean software = "software".equals(profile.getId());
+        if (trace) android.util.Log.i("NGGraphics", "driver=" + profile.getId()
+                + " node=" + (software ? "none" : profile.getRenderDevice()));
         String vulkan = GUEST_GRAPHICS + "/" + profile.getVulkanIcd();
         String egl = GUEST_GRAPHICS + "/egl.json";
         if (scoped) {
@@ -762,7 +777,8 @@ public final class Fusion {
                 egl = EGL_MANIFEST;
             }
             File source = new File(driver, profile.getVulkanIcd());
-            if (Files.isRegularFile(source.toPath(), java.nio.file.LinkOption.NOFOLLOW_LINKS) &&
+            if (!software && profile.getPackagedIcd() == null &&
+                    Files.isRegularFile(source.toPath(), java.nio.file.LinkOption.NOFOLLOW_LINKS) &&
                     source.length() <= 16384 &&
                     !Files.exists(inside(VK_MANIFEST).toPath(), java.nio.file.LinkOption.NOFOLLOW_LINKS)) {
                 var manifest = new org.json.JSONObject(Files.readString(source.toPath()));
@@ -780,15 +796,20 @@ public final class Fusion {
             }
         }
         File packagedIcd = null;
-        if (manet) {
-            packagedIcd = new File(space.context().getApplicationInfo().nativeLibraryDir, "libvulkan_manet.so");
+        // Manet 和 Turnip 都复用共享 Mesa，客体只看见本次选择的独立 ICD 清单。
+        // 受监督进程要能从标准目录发现它，不允许占用发行版已有的同名文件。
+        if (profile.getPackagedIcd() != null) {
+            packagedIcd = new File(space.context().getApplicationInfo().nativeLibraryDir, profile.getPackagedIcd());
             if (!Files.isRegularFile(packagedIcd.toPath(), java.nio.file.LinkOption.NOFOLLOW_LINKS))
-                throw new IOException("Manet 驱动未安装");
+                throw new IOException(profile.getId() + " 驱动未安装");
             String targetLib = GUEST_GRAPHICS + "/lib/" + packagedIcd.getName();
             binds += "|" + packagedIcd + ":" + targetLib;
-            var icd = new org.json.JSONObject().put("api_version", "1.4.363").put("library_path", targetLib);
-            if (resources.manifest == null) {
-                resources.manifest = Files.createTempFile(session.toPath(), "manet-", ".json");
+            var icd = new org.json.JSONObject().put("api_version", profile.getApiVersion()).put("library_path", targetLib);
+            resources.manifest = Files.createTempFile(session.toPath(), profile.getId() + "-", ".json");
+            if (scoped && !Files.exists(inside(VK_MANIFEST).toPath(), java.nio.file.LinkOption.NOFOLLOW_LINKS)) {
+                binds += "|" + resources.manifest + ":" + VK_MANIFEST;
+                vulkan = VK_MANIFEST;
+            } else {
                 vulkan = GUEST_DISPLAY + "/" + resources.manifest.getFileName();
             }
             Files.writeString(resources.manifest, new org.json.JSONObject()
@@ -843,9 +864,9 @@ public final class Fusion {
             env.put("LD_PRELOAD", env.get("LD_PRELOAD") + ":" + sysv);
         }
         // 嵌套合成器要从 linux-dmabuf 的 dev_t 反查可用节点。只有此类会话需要
-        // kbase 设备发现，不能影响软件选择、隔离进程或 X11 客户端。
+        // kbase 或 KGSL 设备发现，不能影响软件选择、隔离进程或 X11 客户端。
         if (!x11 && !scoped && !software && "1".equals(client.get("NG_NESTED_OUTPUT"))
-                && "/dev/mali0".equals(profile.getRenderDevice())) {
+                && ("/dev/mali0".equals(profile.getRenderDevice()) || "/dev/kgsl-3d0".equals(profile.getRenderDevice()))) {
             File provider = new File(space.context().getApplicationInfo().nativeLibraryDir, "libngrendernode.so");
             if (!provider.isFile()) throw new IOException("缺少渲染节点兼容组件");
             env.merge("LD_PRELOAD", provider.getPath(), (first, second) -> first + ":" + second);
@@ -888,6 +909,13 @@ public final class Fusion {
         // 时才补齐 /usr/lib64 等路径，使用系统 FFmpeg 的桌面反而会在加载时退出 127。
         String guestLibraryPath = (gtk != null ? GUEST_PIXBUF + ":" : "") + GUEST_GRAPHICS + "/lib"
                 + ":/usr/lib/aarch64-linux-gnu:/usr/lib64:/usr/lib" + privateLibraries.guestSuffix();
+        if (scoped && !software && profile.getRenderProvider() != null) {
+            var provider = resources.provider(session, space.context(), profile.getRenderProvider());
+            libs = provider + ":" + libs;
+            guestLibraryPath = GUEST_DISPLAY + "/" + provider.getFileName() + ":" + guestLibraryPath;
+            env.put("LD_LIBRARY_PATH", libs);
+            pb.command().set(pb.command().indexOf("--library-path") + 1, libs);
+        }
         for (var entry : client.entrySet()) {
             // 嵌套桌面客户端由宿主重新启动。只允许调用方选用本次会话的固定工具目录，
             // 保留普通用户原 PATH，不接受任意宿主路径，不向管理进程注入工具。
@@ -960,7 +988,21 @@ public final class Fusion {
         boolean softwareGl = RenderDefaults.apply(env, args, software, cpuIcd, vulkan, profile.getGallium());
         if (render.scoped() && !render.chromium() && "zink".equals(env.get("NG_DEFAULT_GALLIUM")))
             env.put("NG_HELPER_GALLIUM_AUTO", "zink");
-        render.configure(pb.command(), optionIndex, env, profile, sessionLibraries != null, softwareGl);
+        // VA 桥要核对传入设备的真实 rdev。显示控制器和渲染节点可能并存，
+        // 因此只传当前会话已选中的硬件节点，不能用客体提供的环境值代替。
+        env.remove("ASL_VA_RENDER_DEVICE");
+        boolean videoDevice = sessionLibraries != null && !softwareGl && !software;
+        if (videoDevice)
+            env.put("ASL_VA_RENDER_DEVICE", profile.getRenderDevice());
+        // 仅独立包显式采集当前空间的 VA 生命周期。核对首次导出和首次
+        // 解码的先后关系时用，普通播放不打印逐帧日志，也不改变租约语义。
+        if (videoDevice && "dev.asl.ng.acceptance".equals(space.context().getPackageName())
+                && new File(space.context().getCacheDir(), "qa-va-trace-" + suffix).isFile()) {
+            env.put("ASL_VA_TRACE_SURFACE", "1");
+            env.put("ASL_VA_TRACE_RAW", "1");
+        }
+        // 软件模式不应套用共享 Mesa 的默认 Mali 设备，尤其是在另一类 GPU 上。
+        render.configure(pb.command(), optionIndex, env, profile, videoDevice, softwareGl);
         LinuxSpace.mapAudioEndpoint(env);
         var policy = GuestExecution.Isolation.INHERIT;
         if (scoped) {
@@ -982,10 +1024,24 @@ public final class Fusion {
             // 独立打包的 ICD 不在图形组件目录内。只读映射与会话授权必须使用同一个
             // 宿主文件，否则桌面能加载，受监督客户端却会在 vkCreateInstance 时回退。
             if (packagedIcd != null) env.put("NG_SESSION_ICD", packagedIcd.getCanonicalPath());
-            env.put("NG_SESSION_RENDER_NODE", profile.getRenderDevice());
+            if (!software) env.put("NG_SESSION_RENDER_NODE", profile.getRenderDevice());
+            // 受监督的直连 Wayland 客户端可在 GBM 设备创建时申请当前会话的
+            // 显示缓冲。嵌套客户端交给客体合成器，软件渲染不创建硬件租约。
+            env.remove("NG_GBM_DEVICE_CHANNEL");
+            env.remove("NG_WAYLAND_RENDER_DEVICE");
+            if (!x11 && !softwareGl && profile.getGbmDeviceChannel()
+                    && GUEST_DISPLAY.equals(env.get("NG_WAYLAND_GRALLOC_DIR"))
+                    && !client.containsKey("WAYLAND_DISPLAY")) {
+                File gbm = new File(space.context().getApplicationInfo().nativeLibraryDir, "libnggbm.so");
+                if (gbm.isFile()) {
+                    env.put("NG_SESSION_GBM", gbm.getCanonicalPath());
+                    env.put("NG_WAYLAND_RENDER_DEVICE", profile.getRenderDevice());
+                    env.put("NG_GBM_DEVICE_CHANNEL", "1");
+                }
+            }
             // 不同 ICD 的默认分配器不同。错误的堆会使 BO 只能在进程内使用，
             // 直到第一次跨进程导出才报 EPERM。权限路径仅取自 APK 内的驱动清单。
-            String heap = manet ? profile.getManetDmaHeap() : profile.getDmaHeap();
+            String heap = software ? null : profile.getDmaHeap();
             if (heap != null) env.put("NG_SESSION_DMA_HEAP", heap);
             if (sessionLibraries != null) env.put("NG_SESSION_CODEC", sessionLibraries.getPath());
             if (gtk != null) env.put("NG_SESSION_PIXBUF", new File(gtk).getCanonicalPath());
@@ -996,7 +1052,7 @@ public final class Fusion {
         if (trace) {
             long launched = android.os.SystemClock.elapsedRealtimeNanos();
             android.util.Log.i("NGStartTiming", "space=" + space.id() + " app=" + args.get(0)
-                    + " driver=" + driver.getName()
+                    + " driver=" + profile.getId() + " mesaBundle=" + driver.getName()
                     + " spaceUs=" + (spaceReady - launchStarted) / 1000
                     + " librariesUs=" + (librariesReady - spaceReady) / 1000
                     + " driverUs=" + (driverReady - spaceReady) / 1000

@@ -1,6 +1,9 @@
 package dev.asl.ng.runtime
 
 import android.content.Context
+import android.system.ErrnoException
+import android.system.Os
+import android.system.OsConstants
 import org.apache.commons.compress.archivers.tar.TarArchiveInputStream
 import java.io.IOException
 import java.nio.channels.FileChannel
@@ -18,8 +21,13 @@ import java.util.HexFormat
 import java.util.zip.GZIPInputStream
 
 object ComponentVersions {
-    /** The caller decides whether this launch should honour an explicit space override. */
-    enum class DriverPolicy { FOLLOW_BUNDLED, SPACE_SELECTION }
+    // 普通验收会话仅在该空间有固定版本时覆盖随包 Mesa。显式对照还可选择全局候选或回退版。
+    enum class DriverPolicy { FOLLOW_BUNDLED, SPACE_OR_BUNDLED, SPACE_SELECTION }
+
+    private fun acceptance(context: Context) = context.packageName == "dev.asl.ng.acceptance"
+
+    @JvmStatic fun launchPolicy(context: Context) =
+        if (acceptance(context)) DriverPolicy.SPACE_OR_BUNDLED else DriverPolicy.FOLLOW_BUNDLED
 
     enum class Component(val key: String, val label: String, val legacy: String, val archive: String, val files: List<String>) {
         G2("g2", "G2 与 Mesa", "g2-fifo-v1", "asl-components/g2-mesa.bundle",
@@ -28,24 +36,60 @@ object ComponentVersions {
             listOf("Xwayland", "redirect")),
     }
 
+    // 空间备份可能来自另一台设备。机器型号、系统属性和 /dev/dri 的存在都不足以
+    // 证明可用，须由当前应用身份打开真实的渲染节点。探测完立即释放，不缓存 fd。
+    private fun canRender(node: String): Boolean = try {
+        val fd = Os.open(node, OsConstants.O_RDWR or OsConstants.O_CLOEXEC or OsConstants.O_NOFOLLOW, 0)
+        try {
+            val st = Os.fstat(fd)
+            OsConstants.S_ISCHR(st.st_mode) && st.st_rdev != 0L
+        } finally { Os.close(fd) }
+    } catch (_: ErrnoException) { false }
+
+    @JvmStatic fun availableDrivers(context: Context): List<String> {
+        val libs = java.io.File(context.applicationInfo.nativeLibraryDir)
+        fun packaged(name: String) = Files.isRegularFile(libs.toPath().resolve(name), LinkOption.NOFOLLOW_LINKS)
+        return when {
+            packaged("libvulkan_freedreno.so") && canRender("/dev/kgsl-3d0") -> listOf("turnip")
+            canRender("/dev/mali0") -> if (packaged("libvulkan_manet.so")) listOf("g2", "manet") else listOf("g2")
+            else -> emptyList()
+        }
+    }
+
     /** Device grants come only from an installed driver's APK asset, never
      * from an imported space, its environment or an update archive. */
-    class DriverProfile internal constructor(context: Context, driver: Component) {
+    class DriverProfile internal constructor(context: Context, requested: String) {
+        val id = if (requested == "software") requested else availableDrivers(context).let { supported ->
+            if (requested in supported) requested
+            else supported.firstOrNull() ?: "software"
+        }
+        // 共享目录只提供 EGL、Zink 及依赖，设备租约必须跟随当前 ICD。
+        private val asset = if (id == "turnip") "turnip" else "g2"
         private val props = java.util.Properties().apply {
-            context.assets.open("ng-drivers/${driver.key}.properties").use { load(it) }
+            context.assets.open("ng-drivers/$asset.properties").use { load(it) }
         }
         private fun field(name: String, pattern: String) =
             props.getProperty(name)?.takeIf { it.matches(Regex(pattern)) }
                 ?: throw IOException("驱动设备清单字段无效 $name")
-        val renderDevice = field("renderDevice", "/dev/(?:dri/)?[a-zA-Z0-9_-]+")
+        val renderDevice = if (id == "software") null else field("renderDevice", "/dev/(?:dri/)?[a-zA-Z0-9_-]+")
+        // 只有验证过原生线性 BO 导入的硬件组件才启用按设备协商的显示通道。
+        val gbmDeviceChannel = id != "software" && props.getProperty("gbmDeviceChannel") == "true"
+        val renderProvider = props.getProperty("renderProvider")?.let {
+            field("renderProvider", "[a-z0-9_-]+[.]so")
+        }
         private fun heap(key: String) = props.getProperty(key)?.let {
             field(key, "/dev/dma_heap/[a-zA-Z0-9_-]+")
         }
-        val dmaHeap = heap("dmaHeap")
-        val manetDmaHeap = heap("manetDmaHeap")
+        val dmaHeap = if (id == "software") null else heap(if (id == "manet") "manetDmaHeap" else "dmaHeap")
+        val packagedIcd = when (id) {
+            "turnip" -> "libvulkan_freedreno.so"
+            "manet" -> "libvulkan_manet.so"
+            else -> null
+        }
+        val apiVersion = if (id == "turnip") field("apiVersion", "[0-9]+[.][0-9]+[.][0-9]+") else "1.4.363"
         val vulkanIcd = field("vulkanIcd", "[A-Za-z0-9_-]+[.]json")
         val gallium = field("gallium", "[A-Za-z0-9_-]+")
-        val videoEnvironment = props.getProperty("videoEnvironment")?.let {
+        val videoEnvironment = if (id == "software") null else props.getProperty("videoEnvironment")?.let {
             field("videoEnvironment", "ASL_[A-Z0-9_]+")
         }
     }
@@ -58,6 +102,10 @@ object ComponentVersions {
         private val guard: FileLock,
         private val context: Context,
     ) : AutoCloseable {
+        // Turnip 的节点提供库属于 APK 内的独立驱动。共享 Mesa 不含 Mali 的兼容库时，
+        // 也不能因此跳过浏览器或 Electron 的受监督启动。
+        fun hasRenderProvider() = profile.renderProvider != null || directory.resolve("lib/libng-render.so.1").isFile
+
         @Throws(IOException::class)
         override fun close() {
             try {
@@ -67,39 +115,26 @@ object ComponentVersions {
             }
             if (Files.exists(SharedComponents.root(context).resolve(".g2-retire"))) {
                 locked(context, Component.G2) { root ->
-                    val published = SharedComponents.selection(context, Component.G2.key).singleOrNull()
-                    if (published != null) retireDrivers(root, published)
+                    // 旧进程留下的重试标记可能来自升级前，不能把其中的旧版本当成本次发布。
+                    retireDrivers(context, root, "g2-" + bundledHash(context, Component.G2))
                 }
             }
         }
     }
 
-    private val managedG2 = Regex("g2-(?:[0-9a-f]{64}|fifo-v1)")
-
-    private fun spaceSelection(root: Path, space: LinuxSpace.Id): Path {
-        require(space.distribution() in listOf("ubuntu", "debian", "fedora", "ubuntu24", "debian12", "arch", "suse", "kali", "void", "rockylinux", "almalinux", "alpine", "chimera", "gentoo", "openwrt") && space.number() > 0)
-        return root.resolve("g2-spaces").resolve("${space.distribution()}-${space.number()}")
-    }
+    private fun spaceSelection(root: Path, space: LinuxSpace.Id) =
+        DriverBundles.pin(root, space.distribution(), space.number())
 
     fun installedDrivers(context: Context): List<String> = locked(context, Component.G2) { root ->
         Files.newDirectoryStream(root, "g2-*").use { directories ->
             directories.map { it.fileName.toString() }
-                .filter { managedG2.matches(it) && SharedComponents.isComplete(root.resolve(it), Component.G2.files) }
+                .filter { DriverBundles.managed(it) && SharedComponents.isComplete(root.resolve(it), Component.G2.files) }
                 .sorted()
         }
     }
 
-    private fun readSpaceVersion(marker: Path): String? {
-        if (!Files.exists(marker, LinkOption.NOFOLLOW_LINKS)) return null
-        if (!Files.isRegularFile(marker, LinkOption.NOFOLLOW_LINKS) || Files.size(marker) > 80)
-            throw IOException("空间驱动版本记录无效")
-        return Files.readString(marker).trim().also {
-            if (!managedG2.matches(it)) throw IOException("空间驱动版本记录无效")
-        }
-    }
-
     fun selectedDriver(context: Context, space: LinuxSpace.Id): String? = locked(context, Component.G2) {
-        readSpaceVersion(spaceSelection(it, space))
+        DriverBundles.read(spaceSelection(it, space))
     }
 
     @JvmStatic fun selectDriver(context: Context, space: LinuxSpace.Id, version: String?) {
@@ -109,36 +144,38 @@ object ComponentVersions {
             if (version == null) Files.deleteIfExists(marker)
             else {
                 if (!LinuxSpace.isInstalled(context, space)) throw IOException("空间不可用")
-                if (!managedG2.matches(version) || !SharedComponents.isComplete(root.resolve(version), Component.G2.files))
-                    throw IOException("指定的 G2 版本不可用")
+                if (!DriverBundles.managed(version) || !SharedComponents.isComplete(root.resolve(version), Component.G2.files))
+                    throw IOException("指定的 Mesa 版本不可用")
                 Files.createDirectories(marker.parent)
                 publish(marker, listOf(version))
+                val staged = DriverBundles.staged(root)
+                if (DriverBundles.read(staged) == version) Files.deleteIfExists(staged)
             }
         }
     }
 
     @JvmStatic @JvmOverloads
     fun acquireDriver(context: Context, space: LinuxSpace.Id,
-                      policy: DriverPolicy = DriverPolicy.FOLLOW_BUNDLED): DriverLease =
+                      policy: DriverPolicy = launchPolicy(context), graphics: String = "auto"): DriverLease =
         locked(context, Component.G2) { root ->
             val component = Component.G2
-            if (policy == DriverPolicy.SPACE_SELECTION) check(context.packageName == "dev.asl.ng.acceptance")
-            val version = if (policy == DriverPolicy.SPACE_SELECTION)
-                readSpaceVersion(spaceSelection(root, space)) else null
-            val directory = if (policy == DriverPolicy.FOLLOW_BUNDLED) {
-                currentBundle(context, root, component)
-            } else if (version == null) {
+            if (policy != DriverPolicy.FOLLOW_BUNDLED) check(acceptance(context))
+            val version = if (policy == DriverPolicy.FOLLOW_BUNDLED) null
+                else DriverBundles.read(spaceSelection(root, space))
+            val directory = if (version != null) {
+                val selected = root.resolve(version)
+                if (!SharedComponents.isComplete(selected, component.files)) throw IOException("该空间选择的 Mesa 版本不可用")
+                selected.toFile()
+            } else if (policy == DriverPolicy.SPACE_SELECTION && versions(context, component).isNotEmpty()) {
                 SharedComponents.resolve(context, component.key, component.legacy, component.files)
             } else {
-                val selected = root.resolve(version)
-                if (!SharedComponents.isComplete(selected, component.files)) throw IOException("该空间选择的 G2 版本不可用")
-                selected.toFile()
+                currentBundle(context, root, component)
             }
             val leases = Files.createDirectories(root.resolve(".g2-leases").resolve(directory.name))
             val marker = Files.createTempFile(leases, "session-", ".lock")
             val channel = FileChannel.open(marker, StandardOpenOption.WRITE)
             try {
-                DriverLease(directory, DriverProfile(context, component), marker, channel, channel.lock(),
+                DriverLease(directory, DriverProfile(context, graphics), marker, channel, channel.lock(),
                     context.applicationContext)
             } catch (failure: Exception) {
                 channel.close()
@@ -148,68 +185,45 @@ object ComponentVersions {
         }
 
     fun reclaimDrivers(context: Context): List<String> = locked(context, Component.G2) { root ->
-        val retained = versions(context, Component.G2).toMutableSet()
-        val spaces = root.resolve("g2-spaces")
-        if (Files.isDirectory(spaces)) {
-            Files.newDirectoryStream(spaces).use { entries ->
-                for (entry in entries) readSpaceVersion(entry)?.let(retained::add)
-            }
-        }
-        val leases = root.resolve(".g2-leases")
-        if (Files.isDirectory(leases)) {
-            Files.newDirectoryStream(leases, "g2-*").use { entries ->
-                for (entry in entries) {
-                    val version = entry.fileName.toString()
-                    if (managedG2.matches(version) && hasDriverLeases(entry)) retained.add(version)
-                }
-            }
-        }
-        Files.newDirectoryStream(root, "g2-*").use { entries ->
-            entries.mapNotNull { entry ->
-                val version = entry.fileName.toString()
-                if (version == Component.G2.legacy || !managedG2.matches(version) || version in retained) null
-                else {
-                    removeTree(entry)
-                    version
-                }
-            }
-        }
+        check(acceptance(context))
+        // 显式清理意味着放弃尚未分配的候选，不能影响其他空间已选用的版本。
+        Files.deleteIfExists(DriverBundles.staged(root))
+        collectDrivers(context, root, "g2-" + bundledHash(context, Component.G2))
     }
 
-    /** Called under the G2 lock, only after a complete bundle was published.
-     * An old running session, including another Android process, keeps its inode tree. */
-    private fun retireDrivers(root: Path, published: String) {
-        if (!managedG2.matches(published) || !SharedComponents.isComplete(root.resolve(published), Component.G2.files)) return
-        val pending = root.resolve(".g2-retire")
+    private fun retireDrivers(context: Context, root: Path, bundled: String) {
+        if (!DriverBundles.managed(bundled) || !SharedComponents.isComplete(root.resolve(bundled), Component.G2.files)) return
         try {
-            val pins = root.resolve("g2-spaces")
-            if (Files.isDirectory(pins, LinkOption.NOFOLLOW_LINKS)) {
-                val name = Regex("(ubuntu|debian|fedora|ubuntu24|debian12|arch|suse|kali|void|rockylinux|almalinux|alpine|chimera|gentoo|openwrt)-[1-9][0-9]*")
-                Files.newDirectoryStream(pins).use { files ->
-                    for (file in files) if (name.matches(file.fileName.toString()) &&
-                        Files.isRegularFile(file, LinkOption.NOFOLLOW_LINKS)) Files.deleteIfExists(file)
-                }
-            }
-            val leases = root.resolve(".g2-leases")
-            if (Files.isSymbolicLink(leases)) throw IOException("无效的驱动租约目录")
-            var outstanding = false
-            Files.newDirectoryStream(root, "g2-*").use { entries ->
-                for (entry in entries) {
-                    val name = entry.fileName.toString()
-                    if (name == published || !managedG2.matches(name) ||
-                        !Files.isDirectory(entry, LinkOption.NOFOLLOW_LINKS)) continue
-                    if (hasDriverLeases(leases.resolve(name))) {
-                        outstanding = true
-                    } else {
-                        removeTree(entry)
-                        android.util.Log.i("NGComponents", "retired driver=$name")
-                    }
-                }
-            }
-            if (outstanding) publish(pending, listOf(published)) else Files.deleteIfExists(pending)
+            collectDrivers(context, root, bundled)
         } catch (error: IOException) {
             android.util.Log.w("NGComponents", "旧驱动回收将在下次启动重试", error)
         }
+    }
+
+    // 自动和手动回收使用同一套引用规则。持锁到扫描完成，避免发布、固定和会话租用彼此穿插。
+    private fun collectDrivers(context: Context, root: Path, bundled: String): List<String> {
+        val retained = DriverBundles.retained(root, bundled, versions(context, Component.G2), acceptance(context))
+        val leases = root.resolve(".g2-leases")
+        if (Files.isSymbolicLink(leases)) throw IOException("无效的驱动租约目录")
+        val removed = mutableListOf<String>()
+        var outstanding = false
+        Files.newDirectoryStream(root, "g2-*").use { entries ->
+            for (entry in entries) {
+                val name = entry.fileName.toString()
+                if (!DriverBundles.managed(name) || name in retained ||
+                    !Files.isDirectory(entry, LinkOption.NOFOLLOW_LINKS)) continue
+                if (hasDriverLeases(leases.resolve(name))) {
+                    outstanding = true
+                } else {
+                    removeTree(entry)
+                    removed.add(name)
+                    android.util.Log.i("NGComponents", "retired driver=$name")
+                }
+            }
+        }
+        val pending = root.resolve(".g2-retire")
+        if (outstanding) publish(pending, listOf(bundled)) else Files.deleteIfExists(pending)
+        return removed
     }
 
     private fun hasDriverLeases(directory: Path): Boolean {
@@ -269,7 +283,7 @@ object ComponentVersions {
                 xwayland(context)
                 continue
             }
-            if (component == Component.G2 && driverPolicy == DriverPolicy.FOLLOW_BUNDLED) {
+            if (component == Component.G2 && driverPolicy != DriverPolicy.SPACE_SELECTION) {
                 locked(context, component) { root -> currentBundle(context, root, component) }
                 continue
             }
@@ -322,11 +336,17 @@ object ComponentVersions {
             val expected = bundledHash(context, component)
             val version = "${component.key}-$expected"
             val target = root.resolve(version)
-            if (SharedComponents.selection(context, component.key).singleOrNull() != version ||
+            val selection = SharedComponents.selection(context, component.key)
+            // 有两条记录说明正在做全局候选或回退对照，普通启动只取 APK 目录，不轮换
+            // 这组记录。只有随包单版本时跟随 APK 更新，避免无用旧版本一直被引用。
+            val publishDefault = !acceptance(context) || selection.size < 2
+            if ((publishDefault && selection.singleOrNull() != version) ||
                 !SharedComponents.isComplete(target, component.files)) {
-                install(context, root, component, expected, singleVersion = true) { context.assets.open(component.archive) }
+                install(context, root, component, expected, publishDefault = publishDefault, singleVersion = true) {
+                    context.assets.open(component.archive)
+                }
             }
-            retireDrivers(root, version)
+            retireDrivers(context, root, version)
             return target.toFile()
         } catch (failure: IOException) {
             val previous = try {
@@ -354,6 +374,8 @@ object ComponentVersions {
 
     internal fun installG2CandidateForAcceptance(context: Context, expected: String) = locked(context, Component.G2) { root ->
         check(context.packageName == "dev.asl.ng.acceptance")
+        // 新装验收包也必须先有可回退的随包版本，避免一条候选记录被视作普通发布。
+        if (versions(context, Component.G2).isEmpty()) currentBundle(context, root, Component.G2)
         install(context, root, Component.G2, expected) {
             Files.newInputStream(context.filesDir.toPath().resolve("ng-g2-qa-candidate.bundle"))
         }
@@ -364,7 +386,7 @@ object ComponentVersions {
         check(context.packageName == "dev.asl.ng.acceptance")
         install(context, root, Component.G2, expected, publishDefault = false) {
             Files.newInputStream(context.filesDir.toPath().resolve("ng-space-driver.bundle"))
-        }
+        }.also { publish(DriverBundles.staged(root), listOf(it)) }
     }
 
     private fun install(context: Context, root: Path, component: Component, expected: String,

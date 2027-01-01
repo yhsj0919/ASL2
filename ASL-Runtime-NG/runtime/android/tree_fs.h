@@ -22,6 +22,9 @@ static int fs_locked(const struct ng_task *task) {
     return task->fs && task->fs->root >= 0;
 }
 
+#include "tree_broker_path.h"
+static void broker_tree_dispatch(struct ng_tree *, pid_t, struct ng_tree_request, int, int, int);
+
 static int fs_matches(pid_t tid, int fd, const struct stat *expected) {
     char name[80];
     struct stat s;
@@ -46,7 +49,7 @@ static int fs_register(struct ng_tree *tree, pid_t sender, int listener) {
     if (!t || !t->ns.user || !t->process ||
         t->process->threads != 1 || fs_locked(t) || listener < 0) return EPERM;
     struct ng_ns_object *owner = t->ns.user;
-    if (!t->user && (!tree->fs_display || t->process->generation != 1)) return EPERM;
+    if (!t->user && ((!tree->fs_display && !broker.active) || t->process->generation != 1)) return EPERM;
     if (owner->audit >= 0) return EBUSY;
     uint64_t invalid_id = 0;
     if (ioctl(listener, SECCOMP_IOCTL_NOTIF_ID_VALID, &invalid_id) != -1 || errno != ENOENT)
@@ -61,6 +64,8 @@ static int fs_register(struct ng_tree *tree, pid_t sender, int listener) {
     return 0;
 }
 
+#include "tree_broker.h"
+
 static void fs_serve_directory(struct ng_tree *tree) {
     struct epoll_event ev;
     if (epoll_wait(tree->fs_listener, &ev, 1, 0) != 1) return;
@@ -72,6 +77,10 @@ static void fs_serve_directory(struct ng_tree *tree) {
     struct seccomp_notif q = {0};
     if (ioctl(listener, SECCOMP_IOCTL_NOTIF_RECV, &q)) return;
     struct ng_task *t = find_task(tree, (pid_t)q.pid);
+    if (listener == broker.listener && q.data.nr != SYS_prctl) {
+        broker_serve(tree, t, &q, listener);
+        return;
+    }
     struct seccomp_notif_resp reply = {.id = q.id, .error = -EACCES};
     int dir = (int)q.data.args[2];
     int type = (int)q.data.args[1];

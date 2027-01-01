@@ -19,6 +19,12 @@ struct ng_gralloc_reply {
    uint64_t id, size;
 };
 
+// GBM 尚未开始绘制，允许按 gralloc 返回的真实步长重新申请一次。
+// 仅 ALLOC 请求用空闲的 id 字段声明此能力。状态 2 不携带 fd 或租约，
+// size 为建议的每行字节数。固定布局的 Vulkan WSI 始终保留 id = 0。
+#define NG_GRALLOC_ALLOW_STRIDE 0x4e47424dU
+#define NG_GRALLOC_RETRY_STRIDE 2u
+
 static int
 ng_gralloc_connect(const char *directory)
 {

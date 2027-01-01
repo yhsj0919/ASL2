@@ -705,11 +705,26 @@ static void serve_tree_request(struct ng_tree *tree, int port, int identity_only
             }
         }
     }
-    if (endpoint < 0) return;
+    if (size != sizeof(request) || (msg.msg_flags & (MSG_CTRUNC | MSG_TRUNC))) {
+        if (endpoint >= 0) close(endpoint);
+        if (subject >= 0) close(subject);
+        return;
+    }
+    broker_tree_dispatch(tree, sender, request, endpoint, subject, identity_only);
+}
+
+/* A mediated sendmsg must retain the actual sender's identity. Never let
+ * SCM_CREDENTIALS from a replay identify the supervisor as the guest. */
+static void broker_tree_dispatch(struct ng_tree *tree, pid_t sender, struct ng_tree_request request,
+                                 int endpoint, int subject, int identity_only) {
+    if (endpoint < 0) {
+        if (subject >= 0) close(subject);
+        return;
+    }
+    union { struct cmsghdr align; char bytes[CMSG_SPACE(sizeof(int))]; } control;
     int type;
     socklen_t length = sizeof(type);
-    if (size == sizeof(request) && !(msg.msg_flags & (MSG_CTRUNC | MSG_TRUNC)) &&
-            getsockopt(endpoint, SOL_SOCKET, SO_TYPE, &type, &length) == 0 && type == SOCK_SEQPACKET &&
+    if (getsockopt(endpoint, SOL_SOCKET, SO_TYPE, &type, &length) == 0 && type == SOCK_SEQPACKET &&
             getsockopt(endpoint, SOL_SOCKET, SO_DOMAIN, &type, &length) == 0 && type == AF_UNIX) {
         if (identity_only && request.operation != NG_TREE_SELF_FDS && ((request.operation != NG_TREE_SELF && request.operation != NG_TREE_STATUS &&
                                request.operation != NG_TREE_GUEST_STATUS) || request.pid != 0)) {
@@ -930,7 +945,7 @@ static int check_task_access(struct ng_tree *tree, struct ng_task *caller,
     /* pidfd_send_signal may be aimed at a pidfd inherited from the outer
      * task. A numeric FD is not proof of membership in this domain. */
     if (nr == SYS_pidfd_send_signal)
-        return source->domain->local || caller->user ? deny_tree_call(tree, caller, nr, id) : 0;
+        return broker.active || source->domain->local || caller->user ? deny_tree_call(tree, caller, nr, id) : 0;
     /* With a native pid namespace the kernel itself resolves relative
      * numbers. Never look them up as supervisor PID numbers. */
     if (source->domain->inode) return 0;
@@ -1094,6 +1109,15 @@ static int handle_tree_stop(struct ng_tree *tree, pid_t tid, int status) {
             register_birth(tree, task, (pid_t)message, event) < 0) return -1;
         break;
     case PTRACE_EVENT_EXEC: {
+        /* Check the kernel-selected executable while its first instruction
+         * is still stopped. Only the pinned NG loader can enter this tree. */
+        if (broker.active) {
+            char path[64];
+            struct stat image;
+            snprintf(path, sizeof(path), "/proc/%d/exe", tid);
+            if (stat(path, &image) || image.st_dev != broker.loader.st_dev ||
+                    image.st_ino != broker.loader.st_ino) return broker_fail(EACCES);
+        }
         if (ptrace(PTRACE_GETEVENTMSG, tid, NULL, &message) < 0) return -1;
         if (tree->count_cursor.tid == tid || tree->count_cursor.tid == (pid_t)message)
             ng_alias_close_cursor(&tree->count_cursor);
@@ -1242,7 +1266,8 @@ static int prepare_tree(int channel, int control, int scoped) {
     struct sock_fprog program = {.len = sizeof(filters) / sizeof(filters[0]), .filter = filters};
     if (prctl(PR_SET_NO_NEW_PRIVS, 1, 0, 0, 0) < 0) return -1;
     if (prctl(PR_SET_SECCOMP, SECCOMP_MODE_FILTER, &program, 0, 0)) return -1;
-    return scoped ? fs_guard() : 0;
+    if (scoped && fs_guard()) return -1;
+    return broker.active ? broker_install(channel) : 0;
 }
 
 static int drain_tree(struct ng_tree *tree, pid_t root, int *status, int *done, int stopping) {
@@ -1368,7 +1393,11 @@ static int watch_tree(pid_t root, int port, int identity, const sigset_t *watche
                 if ((size_t)n < sizeof(batch)) break;
             }
         }
-        if (events[1].revents & POLLIN) serve_tree_request(&tree, port, 0);
+        if (events[1].revents & POLLIN) {
+            if (broker.active && broker.listener < 0) {
+                if (broker_accept(&tree, port, root)) goto fail;
+            } else serve_tree_request(&tree, port, 0);
+        }
         if (events[2].revents & POLLIN) serve_tree_request(&tree, identity, 1);
         if (events[4].revents & POLLIN) fs_serve_directory(&tree);
         if (events[4].revents & (POLLHUP | POLLERR)) {

@@ -147,6 +147,7 @@ static int allow_display_session(int rules, uint64_t read, uint64_t runtime) {
     if (!display) return 0;
     const char *driver = getenv("NG_SESSION_DRIVER");
     const char *icd = getenv("NG_SESSION_ICD");
+    const char *gbm = getenv("NG_SESSION_GBM");
     const char *codec = getenv("NG_SESSION_CODEC");
     const char *pixbuf = getenv("NG_SESSION_PIXBUF");
     uint64_t libraries = runtime | LANDLOCK_ACCESS_FS_READ_DIR;
@@ -157,6 +158,7 @@ static int allow_display_session(int rules, uint64_t read, uint64_t runtime) {
     const char *render = getenv("NG_SESSION_RENDER_NODE");
     const char *heap = getenv("NG_SESSION_DMA_HEAP");
     if (icd && allow_driver_file(rules, icd, read, S_IFREG)) return -1;
+    if (gbm && allow_driver_file(rules, gbm, read, S_IFREG)) return -1;
     if (render && allow_driver_file(rules, render, read | LANDLOCK_ACCESS_FS_WRITE_FILE, S_IFCHR)) return -1;
     if (heap && allow_driver_file(rules, heap, read, S_IFCHR)) return -1;
     if (codec && allow_path(rules, codec, libraries)) return -1;
@@ -236,7 +238,7 @@ static int restrict_command_syscalls(int connected) {
 }
 
 static int restrict_command(const struct namespace_state *state, const char *loader, int *unavailable,
-                            int tree, int connected) {
+                            int tree, int connected, int mediated) {
     if (prctl(PR_SET_NO_NEW_PRIVS, 1, 0, 0, 0) < 0) return -1;
     // Only the caller's pipes may cross exec. Keep the error pipe open until then.
     for (int fd = 0; fd <= 2; ++fd) {
@@ -246,6 +248,9 @@ static int restrict_command(const struct namespace_state *state, const char *loa
     }
     if (syscall(SYS_close_range, 3, ~0U, CLOSE_RANGE_CLOEXEC) < 0) return -1;
     if (state && enter_namespaces(state, unavailable) < 0) return -1;
-    if (local_domain(loader, unavailable, tree, connected) < 0) return -1;
+    /* The alternative gate is installed before exec by prepare_tree.
+     * No unsupervised, offline or private-namespaces launch can select it. */
+    if (mediated && (!tree || !connected || state)) { errno = EINVAL; return -1; }
+    if (!mediated && local_domain(loader, unavailable, tree, connected) < 0) return -1;
     return restrict_command_syscalls(connected);
 }

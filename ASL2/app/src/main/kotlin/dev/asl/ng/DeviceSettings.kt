@@ -13,6 +13,7 @@ import androidx.compose.ui.unit.dp
 import androidx.compose.runtime.*
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.platform.LocalContext
+import dev.asl.ng.runtime.ComponentVersions
 import dev.asl.ng.runtime.LinuxSpace
 import kotlinx.coroutines.*
 import top.yukonga.miuix.kmp.basic.Card
@@ -127,26 +128,47 @@ internal fun HostSetting(space: LinuxSpace) = key(space.id()) {
     }
 }
 
-private fun graphicsFile(context: Context, space: LinuxSpace, name: String) =
-    File(context.noBackupFilesDir, "$name-${space.id().distribution()}-${space.id().number()}")
+private fun graphicsFile(context: Context, space: LinuxSpace) =
+    File(context.noBackupFilesDir, "renderer-${space.id().distribution()}-${space.id().number()}")
 
-internal fun graphicsMode(context: Context, space: LinuxSpace) =
-    graphicsFile(context, space, "renderer").takeIf { it.exists() }?.readText() ?: "auto"
+private data class GraphicsOption(val id: String, val label: String, val description: String)
+
+// 空间和按应用菜单共用 NG 探测到的可用驱动。设置只保存选择，设备节点和 ICD 由 NG 决定。
+private fun graphicsOptions(available: List<String>) = buildList<GraphicsOption> {
+    for (driver in available) {
+        when (driver) {
+            "g2" -> add(GraphicsOption(driver, "G2", "通过 Mesa 和 Vulkan 使用玄戒 GPU。"))
+            "manet" -> add(GraphicsOption(driver, "Manet", "使用 Manet Vulkan 驱动和共享 Mesa。"))
+            "turnip" -> add(GraphicsOption(driver, "Turnip", "通过 Mesa 和 Vulkan 使用高通 Adreno GPU。"))
+        }
+    }
+    add(GraphicsOption("software", "软件渲染", "使用 CPU 渲染，新开窗口生效。"))
+}
+
+// 换设备或换包后，旧设置和其他进程传来的选择可能已失效。应用先跟随空间，
+// 空间再交给 NG 自动选择，不改写用户保存的偏好。
+internal fun graphicsMode(context: Context, space: LinuxSpace, appOverride: String? = null,
+                          available: List<String> = ComponentVersions.availableDrivers(context)): String {
+    fun supported(id: String) = id == "software" || id in available
+    if (appOverride != null && supported(appOverride)) return appOverride
+    return graphicsFile(context, space).takeIf { it.isFile }?.readText()?.trim()?.takeIf(::supported) ?: "auto"
+}
 
 @Composable
 internal fun GraphicsSetting(space: LinuxSpace, onAppGraphics: () -> Unit) = key(space.id()) {
     val context = LocalContext.current
-    var active by remember { mutableStateOf(graphicsMode(context, space)) }
+    val available = remember(context) { ComponentVersions.availableDrivers(context) }
+    val options = remember(available) {
+        listOf(GraphicsOption("auto", "自动", "根据当前设备和已安装的驱动自动选择。")) + graphicsOptions(available)
+    }
+    var active by remember(available) { mutableStateOf(graphicsMode(context, space, available = available)) }
     Card(Modifier.fillMaxWidth()) {
         Column {
-            for ((mode, label, description) in listOf(
-                Triple("auto", "自动", "玄戒优先使用共享 G2 驱动。"),
-                Triple("g2", "G2", "通过 Mesa 和 Vulkan 使用玄戒 GPU。"),
-                Triple("manet", "Manet", "使用 Manet Vulkan 驱动和共享 Mesa。"),
-                Triple("software", "软件渲染", "使用 CPU 渲染，新开窗口生效。")
-            )) AssociationRow(label, if (mode == active) "已选" else "", mode == active, description) {
-                graphicsFile(context, space, "renderer").writeText(mode)
-                active = mode
+            for ((mode, label, description) in options) {
+                AssociationRow(label, if (mode == active) "已选" else "", mode == active, description) {
+                    graphicsFile(context, space).writeText(mode)
+                    active = mode
+                }
             }
         }
     }
@@ -158,13 +180,15 @@ internal fun GraphicsSetting(space: LinuxSpace, onAppGraphics: () -> Unit) = key
 @Composable
 internal fun AppGraphics(space: LinuxSpace, modifier: Modifier) {
     val context = LocalContext.current
+    val options = remember(context) { graphicsOptions(ComponentVersions.availableDrivers(context)) }
+    val modes = remember(options) { listOf("default") + options.map { it.id } }
+    val labels = remember(options) { listOf("跟随空间") + options.map { it.label } }
+    val prefs = context.devicePrefs(space)
     ApplicationOptions(space, modifier) { app ->
-        val prefs = context.devicePrefs(space)
-        val modes = listOf("default", "g2", "manet", "software")
         val key = "graphics.${app.id()}"
-        var selected by remember(key) { mutableIntStateOf(modes.indexOf(prefs.getString(key, "default")).coerceAtLeast(0)) }
+        var selected by remember(prefs, key, modes) { mutableIntStateOf(modes.indexOf(prefs.getString(key, "default")).coerceAtLeast(0)) }
         top.yukonga.miuix.kmp.extra.SuperDropdown(title = app.title(),
-            items = listOf("跟随空间", "G2", "Manet", "软件渲染"), selectedIndex = selected, showValue = true,
+            items = labels, selectedIndex = selected, showValue = true,
             onSelectedIndexChange = { index ->
                 prefs.edit().putString(key, modes[index]).apply()
                 selected = index

@@ -1,6 +1,6 @@
 --- a/va/drm/va_drm.c
 +++ b/va/drm/va_drm.c
-@@ -117,8 +117,20 @@
+@@ -117,8 +117,27 @@
          if (major(fd_stat.st_rdev) == 226 && minor(fd_stat.st_rdev) >= 128 &&
              minor(fd_stat.st_rdev) <= 191)
              node_type = DRM_NODE_RENDER;
@@ -10,14 +10,21 @@
 +            /* A VA display may be destroyed after probing and created again
 +             * for playback. Match the character device on every call, even
 +             * if sysfs and /dev are no longer visible to this process. */
-+            static dev_t verified_device;
-+            dev_t verified = __atomic_load_n(&verified_device, __ATOMIC_ACQUIRE);
++            /* NG selects the render device for this session. The pathname
++             * must never turn an unrelated character FD into a VA carrier.
++             * Keep separate identities when a process changes drivers. */
++            const char *node = getenv("ASL_VA_RENDER_DEVICE");
++            static dev_t verified_device[2];
++            int index = !node ? -1 : !strcmp(node, "/dev/mali0") ? 0 :
++                        !strcmp(node, "/dev/kgsl-3d0") ? 1 : -1;
++            if (index < 0) return NULL;
++            dev_t verified = __atomic_load_n(&verified_device[index], __ATOMIC_ACQUIRE);
 +            if (!verified || fd_stat.st_rdev != verified) {
-+                if (stat("/dev/mali0", &mali_stat) ||
++                if (lstat(node, &mali_stat) ||
 +                    !S_ISCHR(mali_stat.st_mode) || !mali_stat.st_rdev ||
 +                    fd_stat.st_rdev != mali_stat.st_rdev)
 +                    return NULL;
-+                __atomic_store_n(&verified_device, mali_stat.st_rdev, __ATOMIC_RELEASE);
++                __atomic_store_n(&verified_device[index], mali_stat.st_rdev, __ATOMIC_RELEASE);
 +            }
 +        }
      }

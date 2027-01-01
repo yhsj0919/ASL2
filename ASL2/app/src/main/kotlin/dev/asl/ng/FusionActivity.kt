@@ -387,10 +387,10 @@ open class FusionActivity : WaylandActivity() {
         if (acceptance && intent.getBooleanExtra("qaIntegerScale", false)) 192 else displaySettings.dpi()
 
     private fun selectedGraphics(space: LinuxSpace) =
-        intent.getStringExtra("graphicsOverride")?.takeIf { it in setOf("g2", "manet", "software") }
-            ?: graphicsMode(this, space)
+        graphicsMode(this, space, intent.getStringExtra("graphicsOverride"))
 
-    private fun sessionEnvironment(space: LinuxSpace, session: File, videoRequest: Fusion.VideoRequest): Map<String, String> {
+    private fun sessionEnvironment(space: LinuxSpace, session: File, videoRequest: Fusion.VideoRequest,
+                                   graphics: String): Map<String, String> {
         val requestVideo = videoRequest != Fusion.VideoRequest.AUTO
         val environment = if (this is KdeDesktopActivity) mutableMapOf<String, String>().apply {
             if (desktopX11) put("NG_X11_DESKTOP", "1")
@@ -406,7 +406,6 @@ open class FusionActivity : WaylandActivity() {
             intent.getStringExtra("desktopId")?.let { environment["ASL_DESKTOP_ID"] = it }
         }
         environment.putAll(LinuxCamera.environment(this, space))
-        val graphics = selectedGraphics(space)
         if (requestVideo || graphics != "software") {
             try {
                 val bridge = dev.asl.codec.VideoCodecBridge.open(this, session, space::guestPath,
@@ -1251,9 +1250,12 @@ open class FusionActivity : WaylandActivity() {
                         distro == null || distro == "ubuntu" || x11 -> LinuxSpace(this, number)
                         else -> LinuxSpace.distribution(this, distro)
                     }
-                    val runtime = if (acceptance && intent.getBooleanExtra("qaUseSpaceDriver", false))
-                        Fusion(space, dev.asl.ng.runtime.ComponentVersions.DriverPolicy.SPACE_SELECTION)
-                    else Fusion(space, SpaceInitialization.driverPolicy, selectedGraphics(space))
+                    // 共享 Mesa 的测试版本与应用选择的 Vulkan 后端相互独立。
+                    val policy = if (acceptance && intent.getBooleanExtra("qaUseSpaceDriver", false))
+                        dev.asl.ng.runtime.ComponentVersions.DriverPolicy.SPACE_SELECTION
+                    else dev.asl.ng.runtime.ComponentVersions.launchPolicy(this)
+                    val graphics = selectedGraphics(space)
+                    val runtime = Fusion(space, policy, graphics)
                     val token = if (this is KdeDesktopActivity && intent.getBooleanExtra("plasma", true)) {
                         KdeDesktopActivity.prepareSessionTools(this, space, dir)
                         if (dualOutput) {
@@ -1270,7 +1272,7 @@ open class FusionActivity : WaylandActivity() {
                     } else null
                     runtime.start(command, dir, acceptance, x11 || desktopX11, inputSocket, sessionDpi(),
                         intent.getLongExtra("accountUid", -1)) {
-                        sessionEnvironment(space, dir, it)
+                        sessionEnvironment(space, dir, it, graphics)
                     }.use { child ->
                         failureKind = GuestExecution.Kind.INTERRUPTED
                         process = child

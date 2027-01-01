@@ -30,7 +30,7 @@ private:
 
 public:
     bool ng_enable_slots(unsigned count) {
-        if (!count || count > VDEC_MAX_SURFACES || !surface_ || !gpu_ ||
+        if (!count || count > VDEC_MAX_SURFACES || !surface_ || (!gpu_ && !ng_linear_) ||
             decoder_p010(config_.codec)) return false;
         if (ng_slots_) return ng_slots_ == count;
         for (unsigned i = 0; i < count; ++i)

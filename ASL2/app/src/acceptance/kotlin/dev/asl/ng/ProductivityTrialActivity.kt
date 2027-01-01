@@ -54,6 +54,9 @@ class ProductivityTrialActivity : Activity() {
         check(FusionWindowRegistry.active(this).values.none { it == null || it.space == number })
         Log.i(tag, "$number $action")
         if (action == "cleanup") {
+            // 桌面占用独立槽位。只检查融合窗口会在 KWin 仍运行时删掉测试空间。
+            val active = FusionWindowRegistry.active(this, withDesktop = true)
+            check(active.values.none { it == null || it.id == space.id() })
             space.delete()
             check(prefs.edit().clear().commit())
             return
@@ -75,6 +78,45 @@ class ProductivityTrialActivity : Activity() {
         }
         val user = checkNotNull(accounts.selected())
         check(user.name() == "ngdev" && user.uid() != 0L)
+        if (action == "isolation-qa") {
+            check(FusionWindowRegistry.active(this, withDesktop = true).isEmpty())
+            ScopedIsolationTrial.run(this, space, LinuxSpace.Identity(user.uid(), user.gid()))
+            return
+        }
+        // 仅使用上方凭随机目录与令牌匹配的临时 Ubuntu。桌面沿用看板安装与启动路径，
+        // 防止验收脚本另配图形环境，掩盖实际驱动探测或桌面会话中的问题。
+        if (action in setOf("add-kde", "plasma", "stop-kde", "add-chrome")) {
+            val windows = FusionWindowRegistry.active(this, withDesktop = true)
+            if (action == "stop-kde") {
+                val desktop = checkNotNull(windows[FusionWindowRegistry.DESKTOP_SLOT])
+                check(desktop.id == space.id() && (desktop.uid == -1L || desktop.uid == user.uid()))
+                KdeDesktopActivity.stop(this, space.id())
+                return
+            }
+            check(windows.isEmpty()) { "请先结束独立包中的图形会话" }
+            if (action == "add-chrome") {
+                // 固定原版 google-chrome-stable 158.0.8127.107-1 arm64，安装不启动浏览器，
+                // 不写入首启资料、授权或默认浏览器选择。
+                val target = copyPayload(space, "chrome158.deb" to
+                    "5219b93ae567c8ccc4e80626d1c5f959147222caee961b8efa6bd2f60f1b9fa5")
+                UbuntuPackages.transact(this, space, progress) {
+                    refresh()
+                    installLocal(target)
+                    run(listOf("/usr/bin/test", "-x", "/usr/bin/google-chrome-stable"))
+                }
+                return
+            }
+            if (action == "add-kde") KdeInstallation.install(this, space, progress)
+            check(KdeInstallation.ready(space))
+            val session = DesktopSessions.installed(space).first { it.standardPlasma }
+            Log.i(tag, "KDE ready ${space.id()} ${session.id}")
+            if (action == "plasma") runOnUiThread {
+                val status = android.widget.TextView(this)
+                KdeDesktopActivity.open(this, space, status, session)
+                if (status.text.isNotEmpty()) Log.e(tag, "FAIL plasma ${status.text}")
+            }
+            return
+        }
         if (action == "caps") {
             val directory = Files.createTempDirectory(space.guestPath("/tmp").toPath(), "ng-capcheck-")
             val probe = directory.resolve("probe")
@@ -104,10 +146,30 @@ class ProductivityTrialActivity : Activity() {
             Log.i(tag, "PASS guest_libc " + checks.joinToString { it.feature() })
             return
         }
+        // 直接走普通应用的图形启动链。使用随调试包携带的 Linux 测试程序，
+        // 等待真实 GPU 栅栏并逐字核对回读数据，不能只看系统上报的 GPU 名称。
+        if (action == "vktransfer") {
+            check(FusionWindowRegistry.active(this).isEmpty())
+            val probe = space.guestPath("/tmp/ng-vulkan-transfer")
+            val data = assets.open("ng-vulkan-transfer").use { it.readBytes() }
+            if (!probe.exists()) {
+                Files.write(probe.toPath(), data, java.nio.file.StandardOpenOption.CREATE_NEW)
+                check(probe.setReadable(true, false) && probe.setExecutable(true, false))
+            }
+            check(Files.isRegularFile(probe.toPath(), LinkOption.NOFOLLOW_LINKS) &&
+                probe.length() == data.size.toLong() && probe.readBytes().contentEquals(data))
+            runOnUiThread {
+                startActivity(Intent(this, FusionActivity::class.java)
+                    .putExtra("space", number).putExtra("accountUid", user.uid())
+                    .putExtra("args", arrayOf("/tmp/ng-vulkan-transfer"))
+                    .putExtra("title", "Vulkan 传输验证").addFlags(Intent.FLAG_ACTIVITY_NEW_TASK))
+            }
+            return
+        }
         val small = action in setOf("bench800", "benchfree", "benchoff", "hudcheck")
         val offline = action in setOf("benchoff", "offhd", "offuhd")
         val uhd = action == "bench4k" || action == "offuhd"
-        if (small || offline || action in setOf("benchmark", "bench4k", "nativebench", "shortbench", "reuse", "loopbench")) {
+        if (small || offline || action in setOf("benchmark", "bench4k", "nativebench", "shortbench", "fullbench", "reuse", "loopbench")) {
             check(FusionWindowRegistry.active(this).isEmpty())
             // 对齐同一套场景，分别检查全尺寸、窗口缩放和上下文销毁产生的内存。
             // 短运行只用于定位，绝不将其总分作为默认套件的得分。
@@ -123,6 +185,7 @@ class ProductivityTrialActivity : Activity() {
             if (offline) args += "--off-screen"
             when (action) {
                 "hudcheck" -> args += listOf("-b", "build:use-vbo=true:duration=30")
+                "fullbench" -> args += listOf("--fullscreen", "-b", "build:use-vbo=true:duration=25")
                 "reuse" -> args += "--reuse-context"
                 "shortbench" -> args += listOf("-b", "conditionals:vertex-steps=5:fragment-steps=0",
                     "-b", "function:fragment-steps=5:fragment-complexity=low")
@@ -130,7 +193,7 @@ class ProductivityTrialActivity : Activity() {
             }
             runOnUiThread {
                 startActivity(Intent(this, FusionActivity::class.java)
-                    .putExtra("space", number).putExtra("accountUid", user.uid()).putExtra("graphicsOverride", "g2")
+                    .putExtra("space", number).putExtra("accountUid", user.uid())
                     .putExtra("qaBenchmarkOutput", small || offline || action == "benchmark" || uhd)
                     .putExtra("qaBenchmark800", small)
                     .putExtra("qaBenchmark4k", uhd)
@@ -143,6 +206,7 @@ class ProductivityTrialActivity : Activity() {
         val gui = action.removePrefix("launch")
         // 只允许启动本轮普通用户从 Flutter 模板编译的固定产物，不能作为 deb 安装。
         val exec = if (action == "launchflutter") "/home/ngdev/ng_demo/build/linux/arm64/release/bundle/ng_demo"
+            else if (action == "launchchrome") "/usr/bin/google-chrome-stable"
             else applications[gui]
         val archive = gui == "vscode" || gui == "idea" || gui == "navicat"
         if (exec != null) {

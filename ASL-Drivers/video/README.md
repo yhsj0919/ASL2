@@ -1,12 +1,68 @@
 # NG 视频解码独立验收组件
 
-只在 `dev.asl.ng.acceptance` 打包 Android ARM64 媒体库和客体 VA 库。选用带设备查询接口的 G2 后，NG 在支持的 Wayland 浏览器启动时声明视频需求，ASL2 主融合窗口申请视频桥。其他诊断可用 `qa-video-<发行版>-<编号>` 标记。正式包未启用。
+NG 在支持的 Wayland 浏览器启动时声明视频需求，ASL2 主融合窗口申请视频桥。独立验收入口和本地 H.264 探针仅供 `dev.asl.ng.acceptance` 使用。AGP 按构建变体打包诊断资源，验收时需核对最终 APK。
 
 ## 组件归属
 
 - 宿主和客体使用[同一份协议源码](../../ASL-Runtime-NG/archive/ASL2/dependencies/media-codec)。在 Windows 用 [build-bridge.ps1](build-bridge.ps1) 编译 Android 服务，将监听地址适配到会话文件套接字，保留同 UID 校验。服务与 VA 驱动都必须支持 VDEC_CONTROL。当前每个宿主进程允许一个活动监听器，未验收多窗口并发。
 - 客体保留原 `libva.so.2` 与 `libva-wayland.so.2`。在 Ubuntu ARM64 用 [build-va.sh](build-va.sh) 重建 libva 2.24.1 的 DRM 适配库与 VA 驱动。新增 [0004](0004-retain-verified-carrier.patch) 让显示重建时仍能核对原设备号，始终要求实际字符设备。该补丁叠加在归档 0002 和 0003 上。上游支持从已验证的设备描述符重建后可移除。
 - NG 只提供会话路径映射和私有加载器搜索目录。驱动在验收会话内临时展开，套接字使用 `/run/ng-display/va.sock`，不写入发行版的系统库目录。主窗口命令结束时停止服务并清理临时文件。当前没有浏览器专用后端。
+
+## 验证带 KGSL 或 kbase 的 Android 设备
+
+早期 VA 显示适配器只比对 `/dev/mali0`。Android 的 KGSL 同样可以提供真实字符设备，但设备号不同。现在由 NG 在有视频租约时根据当前驱动传出 `ASL_VA_RENDER_DEVICE`，适配器只接受已支持的设备，逐次核对 FD 的设备号。首次核对时检查节点类型，重建时按节点分别复用已经验过的设备号。原生 DRM 的识别次序保持不变。此逻辑不授予新权限。
+
+Windows 在仓库根目录执行以下命令。工具依赖现有的 ARM64 离线构建仓库、Python 3.14、Clang、LLD、bsdtar 和 patch。第一条只在临时目录重建显示适配器，核对后再复制到 `ASL-Drivers/video/assets/ng-video/libva-drm.so.2`。第二条生成独立包验收资源，同时带上浏览器原片时多占约 14 MB。
+
+```powershell
+python ASL-Drivers/video/tests/stage-avc.py --va ASL-Drivers/.stage/video/libva-drm.so.2
+python ASL-Drivers/video/tests/stage-avc.py --chrome
+& ./ASL-Drivers/video/build-bridge.ps1
+```
+
+构建带 Turnip 验收资源的独立调试包。只有先前已由 `ProductivityTrialActivity` 创建、归属标记与私有记录一致、当前普通用户是 `ngdev` 的临时 Ubuntu 可用。先关闭该包的图形窗口，每轮单独采集 `NGVideoQA`、`DroidDeckVenc`、`NGFusion` 与 `NGGuest` 日志。
+
+```powershell
+adb -s $serial shell am start -n dev.asl.ng.acceptance/dev.asl.ng.VideoTrialActivity --es test bridge
+```
+
+| test | 适用场景 | 验收依据 |
+| --- | --- | --- |
+| `bridge` | 普通 Linux 进程直连本会话的 `libng-devices.so.1` 客户端 | 检查真实 Android 解码器、返回帧、时间戳和 DMA-BUF 像素，不代表客体设备节点已通过 |
+| `v4l2` | 独立包临时空间已设置 `cache/qa-scoped-ubuntu-<空间号>` 时，通过 NG 受监督进程和 `/dev/video-ng-dec` 打开 | 同上，并检查节点可见性。若采用固定缓冲，首尾帧另核对 V4L2 和 EXPBUF 两种映射。该标记只用于这一轮，其他模式要求它不存在 |
+| `chrome` | 已安装原版 Chrome，播放同一段本地静音自动播放的 MP4 | 页面展示总帧数、丢帧。硬解还要核对浏览器解码器与宿主 MediaCodec 实际出帧日志，GPU 合成和沙箱状态单独记录 |
+| `fixed` | 同一客户端先导出固定 EXPBUF | 禁止切到逐帧借用，回读结果必须与借用路径一致 |
+| `pressure` | 保留 13 帧并第二次经过队列 | 已借帧的文件和像素不变，允许饱和时按需分配暂存，归还后恢复借用 |
+| `retire` | 首帧未归还就关闭队列 | 停止生产者后销毁残余帧，检查 retired、held |
+
+前两项使用同一段 1280×720、30 fps 原片的 450 个访问单元。只有 `decoding video/avc 1280x720 with` 的实际设备名匹配 `hardwareCandidates` 里的硬件解码器、宿主提交和交付均为 450、客体收到 450 帧且时间戳、同步、像素变化、排空和退出都正常时，才记作硬件解码通过。仅列出解码器或仅打开网页不计。自动协商遵循 FFmpeg 客户端的行为，只有不支持逐帧借出时才转用固定缓冲。固定缓冲及 `byte buffer` 结果均不计为端到端零拷贝。
+
+## 高通 AVC 输出和固定缓冲
+
+手机上的字节缓冲路径曾把解码结果交给匿名映射，之后写回客体缓冲，原计数遗漏了这次写入。[视频桥](build-bridge.ps1)现在单独记录字节输出和 gralloc 写入量。没有输出统计的运行不能判定为零拷贝。请先重建桥再生成独立包，用 `verify-apk.py --inputs` 检查 APK 中的视频库加载段和新计数标记。
+
+1. [解码输出](nv12-output.inc)保留原来已验证的图形路径。KGSL 设备上的 8 位 AVC 可协商可读、可采样的 YUV Surface，核对实际解码组件和每帧的时间戳、裁剪、分配范围与使用权限。P010 和其他编码仍走原来路径。未能配置 Surface 时保留字节输出。已提交的参考帧不能迁移到另一个解码器，无法证明安全读取时本次解码报错，下一次配置走原有回退。
+2. [布局核验](qcom-nv12.h)只接受 [QCOM 非压缩 VENUS 格式](https://android.googlesource.com/platform/hardware/qcom/sdm845/display/%2B/android-10.0.0_r40/gralloc/gralloc_priv.h) `0x7fa30c04` 的单平面原始映射。按[公开的对齐规则](https://android.googlesource.com/platform/hardware/qcom/msm8994/%2B/4d667ba/kernel-headers/media/msm_media_info.h)核验行跨度和 UV 起点。允许 AVC 末端宏块补齐。用只读锁得到的地址核对本进程零偏移共享映射、完整覆盖、文件设备号及 inode，核对可导出的读栅栏。缓存按 AHB 编号索引，每次重新检查句柄中的文件。元数据 FD、压缩布局、受保护内容均不可借出。首次锁定用于核验身份，不搬运像素。
+3. 只有逐帧协商成功且未绑定固定目标的 M2M 队列才借用原图。生产者完成后才交付，收到 QBUF 且原 DMA-BUF 的读者已完成时才回收。队列饱和允许回退，关闭时先停生产者。固定 VA 或 EXPBUF 需要保留原文件，直接从已验证的图写入该目标，保留缓存同步及写入栅栏。若仅能通过公开接口取得三个 YUV 平面，核对各平面边界后按行写入，不推测文件身份。
+4. 独立包可临时放置 `cache/qa-va-trace-ubuntu-<空间号>`，跟踪首次 export、submit、ready 和 reuse-request。诊断结束删除该标记，正式会话不会开启逐帧日志。Chrome 158 在首次提交前就已导出并保留 22 个 VA 目标。桥内换 FD 无法更新已交给客户端的文件。Android [MediaCodec 输出接口](https://developer.android.com/ndk/reference/group/media#amediacodec_releaseoutputbuffer)也没有为每个输出令牌指定这些既有文件的参数。继续区分解码交付、图形合成和上屏三段。
+
+[多尺寸探针](tests/nv12-sizes.cpp)以 NDK 交叉编译，只在独立包身份运行。生成固定 YUV 的单帧 AVC，再由解码器输出，用生产代码核实身份，在首、中、尾取样。测试同时拒绝压缩、受保护、错误跨度及越界布局，检查带填充的 I420、NV21 和 NV12 写回。该测试不随 APK 分发，也不用于报告浏览器帧率。[小米 14 复测数据](../turnip/README.md#高通视频桥复测)另列。
+
+### 固定目标验收
+
+VA 的 [ensure_backing](../../ASL-Runtime-NG/archive/ASL2/dependencies/media-codec/va/va_driver.c) 在首次导出时通过 [asl_nv12_allocate](../../ASL-Runtime-NG/archive/ASL2/dependencies/media-codec/va/decode_client.c) 请求分配文件。Chrome 提前导入并缓存这些文件。解码时传给桥的目标编号只在接收输出时匹配令牌。[MediaCodec 的 QueueRequest](https://developer.android.com/reference/android/media/MediaCodec#getQueueRequest(int)) 对应输入槽，[OutputFrame](https://developer.android.com/reference/android/media/MediaCodec.OutputFrame#getHardwareBuffer()) 只能取得产生的图形缓冲。[setOutputSurface](https://developer.android.com/reference/android/media/MediaCodec#setOutputSurface(android.view.Surface)) 切换接收队列，生产者仍从 [BufferQueue](https://source.android.com/docs/core/graphics/arch-bq-gralloc) 申请空闲缓冲。仅改 VA 对齐、重排 FD 或按经验预测槽号都无法保证已导出的文件收到正确帧。
+
+按 [Turnip 构建说明](../turnip/README.md)准备独立包依赖后，在仓库根目录单独启用[逐帧文件核对](tests/fixed-targets.inc)。它只记录聚合计数，保留原有同步和释放流程。
+
+```powershell
+& ./ASL-Drivers/video/build-bridge.ps1 -AuditTargets
+& ./ASL2/gradlew.bat -p ASL2 --offline "-PngApplicationId=dev.asl.ng.acceptance" "-PngTurnip=true" "-PngVideoAudit=true" :app:assembleDebug
+python ASL-Drivers/turnip/verify-apk.py --inputs --video-audit ASL2/app/build/outputs/apk/debug/app-debug.apk
+```
+
+仅在已登记的临时 Ubuntu 空间运行 `VideoTrialActivity --es test aligned`。独立包通过[内置生成器](../../ASL2/app/src/acceptance/kotlin/dev/asl/ng/AvcControl.kt)在手机上生成 1080p30 控制样片，输出实际编码器名、两个 AVC 解码器的可查询厂商参数和 `control page=/tmp/…`。在同一空间的 KDE 和融合模式各播放一次该页面和原有 `file:///tmp/ng-avc.html`。换页后读取 `DroidDeckVenc` 的 `NG targets`。仅当 `verified=frames` 才能用整段数据判定。分别检查布局相同的帧数、同一文件的帧数和源目标的多对多关系。若将来支持逐帧指定目标，还应验证解码前的槽位绑定、读者释放后才复用、影像回读和写入计数，不能仅凭文件相同宣布通过。
+
+测试后去掉 `-PngVideoAudit=true` 和 `--video-audit` 重建并核验普通独立包。构建脚本将跟踪库单独输出到暂存目录，普通构建的校验脚本会拒绝误打包的跟踪库。[小米 14 实测](../turnip/README.md#固定目标直写对照)记录了两种模式的文件关系。
 
 ## 玄戒 H.264 复测
 

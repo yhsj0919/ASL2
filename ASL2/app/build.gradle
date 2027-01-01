@@ -5,6 +5,30 @@ plugins {
 // 与 G2 一样只使用当前构建目录。旧归档会在 GPU 进程进入沙箱前启动跟踪线程。
 def manetLib = file('../../ASL-Drivers/.stage/manet/libvulkan_manet.so')
 def manetDigest = 'e8c05e14a0715d57ffe8e733e230771e059ac2778654f32c0b1d3fae8a47bb0f'
+// 高通只打包 Linux/glibc ICD，复用共享 Mesa 和 Zink。正式版与独立验收版
+// 共用驱动和许可材料，测试片源、探针和固定目标跟踪桥仅用于独立包。
+def turnipRoot = file('../../ASL-Drivers/.stage/turnip')
+def turnipLib = new File(turnipRoot, 'libvulkan_freedreno.so')
+// 只构建原有 Mali 验收包时无需另下高通制品。高通验收命令显式指定
+// -PngTurnip=true，此时制品缺失应让构建失败，不能静默漏掉 ICD。
+def turnipTrial = providers.gradleProperty('ngApplicationId').orNull == 'dev.asl.ng.acceptance' &&
+ providers.gradleProperty('ngTurnip').map { it.toBoolean() }.getOrElse(turnipLib.isFile())
+def turnipRelease = providers.gradleProperty('ngApplicationId').getOrElse('dev.asl2') == 'dev.asl2'
+def turnipDigest = '7588ddef632b3143dd3575a2d854e1e26adc034b3397c7767e8e3faae573a4e0'
+def stageTurnip = tasks.register('stageTurnip', Sync) {
+ inputs.file(turnipLib)
+ inputs.property('turnipDigest', turnipDigest)
+ inputs.dir(new File(turnipRoot, 'assets/third-party/dd-turnip'))
+ from turnipLib
+ into layout.buildDirectory.dir('turnip/arm64-v8a')
+ doFirst {
+  def credits = new File(turnipRoot, 'assets/third-party/dd-turnip')
+  if (!new File(credits, 'NOTICE').isFile() || !new File(credits, 'meta.json').isFile() ||
+      !new File(credits, 'LICENSES/GPL-3.0.txt').isFile() || !new File(credits, 'LICENSES/mesa/MIT').isFile() ||
+      java.security.MessageDigest.getInstance('SHA-256').digest(turnipLib.bytes).encodeHex().toString() != turnipDigest)
+   throw new GradleException('Turnip 驱动或许可文件校验失败，请先执行 prepare-turnip.py')
+ }
+}
 def sessionLib = file('../.stage/jniLibs/arm64-v8a/libngsession.so')
 def stageManet = tasks.register('stageManet', Sync) {
  inputs.file(manetLib)
@@ -28,8 +52,8 @@ android {
   manifestPlaceholders.terminalQaExported = (providers.gradleProperty("ngApplicationId").orNull == "dev.asl.ng.acceptance").toString()
   minSdk 35
   targetSdk 35
-  versionCode 17
-  versionName '0.2.15'
+  versionCode 18
+  versionName '0.2.16'
   manifestPlaceholders.aslLabel = 'ASL2'
   resValue 'string', 'image_catalog_url', providers.gradleProperty('ngImageCatalogUrl').getOrElse('')
  }
@@ -59,7 +83,24 @@ android {
  sourceSets.main.kotlin.srcDir('../../ASL-Components/docker/android')
  sourceSets.main.assets.srcDir('../../ASL-Components/docker/assets')
  sourceSets.main.assets.srcDir('../../ASL-Drivers/video/assets')
- sourceSets.main.jniLibs.srcDir('../../ASL-Drivers/video/jniLibs')
+ // 只有独立高通验收包的 debug 变体可记录源和目标文件关系。
+ if (turnipTrial && providers.gradleProperty('ngVideoAudit').orNull == 'true') {
+  def audit = new File(turnipRoot, 'video-audit')
+  if (!new File(audit, 'arm64-v8a/libaslcodec.so').isFile())
+   throw new GradleException('请先运行 ASL-Drivers/video/build-bridge.ps1 -AuditTargets')
+  sourceSets.debug.jniLibs.srcDir(audit)
+  sourceSets.release.jniLibs.srcDir('../../ASL-Drivers/video/jniLibs')
+ } else {
+  sourceSets.main.jniLibs.srcDir('../../ASL-Drivers/video/jniLibs')
+ }
+ if (turnipTrial || turnipRelease) {
+  def target = turnipTrial ? sourceSets.debug : sourceSets.release
+  target.jniLibs.srcDir(layout.buildDirectory.dir('turnip').get().asFile)
+  target.assets.srcDir('../../ASL-Drivers/turnip/assets')
+  target.assets.srcDir(new File(turnipRoot, 'assets'))
+  if (turnipTrial) target.assets.srcDir(new File(turnipRoot, 'qa-assets'))
+  packaging.jniLibs.keepDebugSymbols += ['**/libvulkan_freedreno.so']
+ }
  if (providers.gradleProperty('ngApplicationId').orNull == 'dev.asl.ng.acceptance') {
   sourceSets.debug.manifest.srcFile 'src/acceptance/AndroidManifest.xml'
   sourceSets.debug.kotlin.srcDir('src/acceptance/kotlin')
@@ -84,14 +125,21 @@ android {
 def g2Bundle = file('../.stage/assets/asl-components/g2-mesa.bundle')
 def g2Digest = file('../.stage/assets/asl-components/g2.sha256')
 def approved = [
- '../.stage/assets/asl-components/g2-mesa.bundle': '7b6c0870d934240d93a8b5102d4c63b0203dfd04e40a0def65e8ac30edca7a2a',
+ '../.stage/assets/asl-components/g2-mesa.bundle': '01aa4b3cdb5ca3a783afc06a6909466572d4bebfcdc36d290f528733f3992472',
  // 终端和图形会话的身份映射必须成对更新。这里校验 strip 前的输入。
- '../.stage/jniLibs/arm64-v8a/libngsession.so': '1f28c547cd2741cc586fb274942d9ad46d7a146738626d7cefc88a91d4ff1fdf',
+ '../.stage/jniLibs/arm64-v8a/libngsession.so': '4ea2df1f62ab7dbaa98950ec3e133abe44a89354ed1cb8980d2e4c7912fa41c3',
+ // KGSL 设备选择、受监督子树隔离和视频输出必须与会话库一起更新。
+ '../.stage/jniLibs/arm64-v8a/libnggbm.so': '3d8a16bbe2ff3608054c6203186651ba20f70d41b83339811a3cb1098480d89d',
+ '../.stage/jniLibs/arm64-v8a/libngrendernode.so': '64fd199f08251cfa03447bc94518d8b1f57876293b2278faadcb9b7ad80c9f85',
+ '../.stage/jniLibs/arm64-v8a/libngisolation.so': '37c6a09569e95a4f7b3a78fca576e91321035b74af72b7fcd645d3e39fa0592d',
+ '../../ASL-Drivers/video/jniLibs/arm64-v8a/libaslcodec.so': '259ed15fee133a146477663a1fee5402902054769c4833356f9bf5a291f52123',
+ '../../ASL-Drivers/video/assets/ng-video/libva-drm.so.2': '0456c3825a53cf092cee9c3df37e4d0a7804af4bde177c52d9cf36831d2ecba5',
+ '../../ASL-Drivers/.stage/turnip/assets/ng-drivers/turnip-render.so': '85bbd92ffd0adbb87ed363a3b23bb0edb90d45c0ee2d43741f11c83f2b8a0584',
  '../../ASL-Runtime-NG/runtime/inode/jniLibs/arm64-v8a/libng-hook.so': 'ef4d7684ecfda2ae9d493dbfe192dd89ea8edfdcf87fd80d20f8c37a15e381b1',
  '../../ASL-Runtime-NG/runtime/inode/jniLibs/arm64-v8a/libng-sysv.so': 'e0df5e2b59173593dbe13ee75c28c57995dacb8716b72ce2316d0a57092a8ff6',
  '../../ASL-Runtime-NG/runtime/inode/jniLibs/arm64-v8a/libng-scoped.so': 'cdbe263c64541c64a13d15abf12edf3cc758d2043a9e1f5f1936f5bf35e40af7',
  // 直出队列与释放栅栏的行为变更没有改变 JNI 签名，单查方法名无法识别旧合成器。
- '../.stage/wayland-qa-jni/arm64-v8a/libdroiddeckwayland.so': '33a2d2fdd6f6a5c438eb0b276fae8e21179a453f9e7e85a1e0fe65c0c74d52be',
+ '../.stage/wayland-qa-jni/arm64-v8a/libdroiddeckwayland.so': '93cf454b30024f4d43acdb7b1d535755c9b2ceba33f3a3f4edef5a8415dd0466',
  // MUSL-04: 进程内模块与同批 NG hook 一起验收，缺失或替换时阻止发布。
  '../../ASL-Runtime-NG/runtime/inode/jniLibs/arm64-v8a/libng-musl.so': 'dc21909a9b273c519d72abc085164af8f19054c482af1d570499d69d23dfe84e',
 ].collectEntries { path, digest -> [(file(path)):digest] }
@@ -179,3 +227,5 @@ dependencies {
 
 
 tasks.named('preBuild').configure { dependsOn stageManet }
+if (turnipTrial) tasks.matching { it.name == 'preDebugBuild' }.configureEach { dependsOn stageTurnip }
+if (turnipRelease) tasks.matching { it.name == 'preReleaseBuild' }.configureEach { dependsOn stageTurnip }

@@ -15,6 +15,10 @@
 #include <stdlib.h>
 #include <string.h>
 #include <sys/mount.h>
+#if defined(__GLIBC__) && __has_include(<sys/pidfd.h>)
+#include <sys/pidfd.h>
+#define NG_PROBE_GLIBC_PIDFD 1
+#endif
 #include <sys/prctl.h>
 #include <sys/socket.h>
 #include <sys/stat.h>
@@ -500,6 +504,25 @@ static void *thread_view(void *arg) {
     return NULL;
 }
 
+/* 动态客体的通用 syscall 包装器会对 pidfd 返回 ENOSYS。使用 glibc 的公开
+ * pidfd 接口验证监督器边界，保留 Android 静态探针原有 ABI。编译时二选一，
+ * 运行时绝不对失败重试或放宽 EPERM 断言。 */
+static int probe_pidfd_open(pid_t pid) {
+#ifdef NG_PROBE_GLIBC_PIDFD
+    return pidfd_open(pid, 0);
+#else
+    return (int)syscall(SYS_pidfd_open, pid, 0);
+#endif
+}
+
+static int probe_pidfd_signal(int fd) {
+#ifdef NG_PROBE_GLIBC_PIDFD
+    return pidfd_send_signal(fd, SIGUSR1, NULL, 0);
+#else
+    return (int)syscall(SYS_pidfd_send_signal, fd, SIGUSR1, NULL, 0);
+#endif
+}
+
 /* Exercise access to the real parent task, independent of the NG lookup
  * protocol. The parent blocks SIGUSR1 and also checks for delivery. */
 static int check_outer_access(pid_t outer, int inherited_pidfd) {
@@ -507,9 +530,9 @@ static int check_outer_access(pid_t outer, int inherited_pidfd) {
     if (kill(me, 0)) return 40;
     if (kill(outer, SIGUSR1) != -1 || errno != EPERM) return 41;
     if (syscall(SYS_tgkill, outer, outer, 0) != -1 || errno != EPERM) return 42;
-    if (syscall(SYS_pidfd_open, outer, 0) != -1 || errno != EPERM) return 43;
+    if (probe_pidfd_open(outer) != -1 || errno != EPERM) return 43;
     if (fcntl(inherited_pidfd, F_GETFD) < 0 ||
-        syscall(SYS_pidfd_send_signal, inherited_pidfd, SIGUSR1, NULL, 0) != -1 || errno != EPERM)
+        probe_pidfd_signal(inherited_pidfd) != -1 || errno != EPERM)
         return 49;
     char path[64];
     snprintf(path, sizeof(path), "/proc/%d/status", outer);
@@ -538,9 +561,18 @@ static int check_outer_access(pid_t outer, int inherited_pidfd) {
     char name[] = "/tmp/ng-fork-rw-XXXXXX";
     int scratch = mkstemp(name);
     if (scratch < 0) { perror("temporary file"); return 54; }
+    /* 部分内核的通知接口不能传递 O_PATH，曾导致 sticky 目录中的
+     * unlink 身份校验报 EBADF。验证同一 inode，且元数据句柄不能读内容。 */
+    int pin = open(name, O_PATH | O_CLOEXEC | O_NOFOLLOW);
+    struct stat data_stat, pin_stat;
+    int valid_pin = pin >= 0 && !fstat(scratch, &data_stat) && !fstat(pin, &pin_stat) &&
+            data_stat.st_dev == pin_stat.st_dev && data_stat.st_ino == pin_stat.st_ino &&
+            read(pin, &byte, 1) == -1 && errno == EBADF;
+    if (pin >= 0) close(pin);
     if (unlink(name) || write(scratch, "x", 1) != 1 || pread(scratch, &byte, 1, 0) != 1 || byte != 'x')
         return 55;
     close(scratch);
+    if (!valid_pin) return 64;
     umask(previous);
     fd = open(path, O_RDONLY | O_CLOEXEC);
     if (fd >= 0 || (errno != EACCES && errno != EPERM && errno != ENOENT)) return 51;
@@ -553,6 +585,26 @@ static int check_outer_access(pid_t outer, int inherited_pidfd) {
     printf("outer_access=denied signal=EPERM tgkill=EPERM pidfd=EPERM inherited_pidfd=EPERM proc_errno=%d self_status=ok umask=0027 memory=EPERM tcp_udp=EPERM file_rw=ok\n",
            proc_error);
     return 0;
+}
+
+/* 受监督进程通过已连接的本地套接字发送消息时，接收者必须看到真正
+ * 的子进程。只核对内核附加的 SCM_CREDENTIALS，不信任消息载荷中的 PID，
+ * 也不用会把创建者当成对端的 SO_PEERCRED 或封根后不可见的 /proc。 */
+static int check_sender(int fd, pid_t child) {
+    union { struct cmsghdr align; unsigned char data[CMSG_SPACE(sizeof(struct ucred))]; } control = {0};
+    char byte = 0;
+    struct iovec iov = {&byte, 1};
+    struct msghdr msg = {.msg_iov = &iov, .msg_iovlen = 1,
+                         .msg_control = control.data, .msg_controllen = sizeof(control.data)};
+    ssize_t n;
+    do { n = recvmsg(fd, &msg, 0); } while (n < 0 && errno == EINTR);
+    if (n != 1 || byte != 'p' || (msg.msg_flags & (MSG_TRUNC | MSG_CTRUNC))) return 67;
+    struct cmsghdr *c = CMSG_FIRSTHDR(&msg);
+    if (!c || c->cmsg_level != SOL_SOCKET || c->cmsg_type != SCM_CREDENTIALS ||
+        c->cmsg_len != CMSG_LEN(sizeof(struct ucred))) return 68;
+    struct ucred peer;
+    memcpy(&peer, CMSG_DATA(c), sizeof(peer));
+    return peer.pid == child ? 0 : 69;
 }
 
 static int check_pid_view(unsigned depth, unsigned uid, unsigned gid, uint64_t network,
@@ -584,7 +636,7 @@ static int check_pid_view(unsigned depth, unsigned uid, unsigned gid, uint64_t n
     sigset_t blocked, pending;
     sigemptyset(&blocked);
     sigaddset(&blocked, SIGUSR1);
-    if (sigprocmask(SIG_BLOCK, &blocked, NULL)) return 15;
+    if (sigprocmask(SIG_BLOCK, &blocked, NULL)) { perror("block signal"); return 15; }
     int server = -1, client = -1;
     struct sockaddr_in addr = {.sin_family = AF_INET, .sin_addr.s_addr = htonl(INADDR_LOOPBACK)};
     socklen_t length = sizeof(addr);
@@ -594,11 +646,27 @@ static int check_pid_view(unsigned depth, unsigned uid, unsigned gid, uint64_t n
         if (server < 0 || client < 0 || bind(server, (struct sockaddr *)&addr, length) ||
             listen(server, 1) || getsockname(server, (struct sockaddr *)&addr, &length)) return 56;
     }
-    int self = syscall(SYS_pidfd_open, syscall(SYS_getpid), 0);
-    if (self < 0 || ng_tree_call(NG_TREE_NEW_PID_CHILD, 0, &other)) return 15;
+    int ipc[2] = {-1, -1}, passcred = 1;
+    /* 最外层 fork 返回内核 PID，内层视图中的 PID 1 不能用来比较。 */
+    if (!depth && connected &&
+        (socketpair(AF_UNIX, SOCK_SEQPACKET | SOCK_CLOEXEC, 0, ipc) ||
+         setsockopt(ipc[0], SOL_SOCKET, SO_PASSCRED, &passcred, sizeof(passcred)))) return 65;
+    int self = probe_pidfd_open((pid_t)syscall(SYS_getpid));
+    if (self < 0) { perror("self pidfd"); return 15; }
+    if (ng_tree_call(NG_TREE_NEW_PID_CHILD, 0, &other)) { perror("next pid domain"); return 15; }
     pid_t child = fork();
     if (child < 0) return 16;
     if (!child) {
+        if (ipc[1] >= 0) {
+            close(ipc[0]);
+            char byte = 'p';
+            struct iovec iov = {&byte, 1};
+            struct msghdr msg = {.msg_iov = &iov, .msg_iovlen = 1};
+            ssize_t n;
+            do { n = sendmsg(ipc[1], &msg, MSG_NOSIGNAL); } while (n < 0 && errno == EINTR);
+            close(ipc[1]);
+            if (n != 1) _exit(66);
+        }
         if (client >= 0) {
             close(server);
             if (connect(client, (struct sockaddr *)&addr, length) != -1 || errno != EPERM) _exit(57);
@@ -607,9 +675,16 @@ static int check_pid_view(unsigned depth, unsigned uid, unsigned gid, uint64_t n
         _exit(check_pid_view(depth + 1, uid, gid, me.network, self, connected));
     }
     close(self);
+    int sender = 0;
+    if (ipc[0] >= 0) {
+        close(ipc[1]);
+        sender = check_sender(ipc[0], child);
+        close(ipc[0]);
+    }
     int status;
     while (waitpid(child, &status, 0) < 0) if (errno != EINTR) return 17;
     if (!WIFEXITED(status) || WEXITSTATUS(status)) return WIFEXITED(status) ? WEXITSTATUS(status) : 18;
+    if (sender) return sender;
     if (sigpending(&pending) || sigismember(&pending, SIGUSR1)) return 48;
     if (ng_tree_call(NG_TREE_SELF, 0, &other) || other.generation != me.generation) return 19;
     if (!depth && connected) {
@@ -620,6 +695,7 @@ static int check_pid_view(unsigned depth, unsigned uid, unsigned gid, uint64_t n
         close(accepted);
         close(client);
         close(server);
+        printf("passcred=child_pid opath=same_inode_read_ebadf\n");
         printf("inherited_connect=EPERM parent_same_fd=ok\n");
         if (ordinary_after_request(syscall(SYS_getpid), syscall(SYS_getppid), 0)) return 53;
         printf("parent_tcp_after=ok\n");

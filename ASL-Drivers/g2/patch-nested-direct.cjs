@@ -18,6 +18,34 @@ function patch(file, before, after) {
 patch('compositor.c', '            hud_frame_shown(t);',
       '            hud_frame_shown(t_scene);');
 
+// gralloc 会为满足 GPU 布局把逻辑图像扩成整行、整块，例如
+// 1200x2670 的嵌套桌面可能导入为 1216x2672。只有 display_buffers_match
+// 已核过设备号、inode、格式和布局的显示租约，才可剔除分配尾部的填充。
+// 主屏使用 vkp_map_draw 的源矩形，副屏使用 adopt 保留的 wl_buffer 尺寸。
+// 任意 viewport 裁剪、偏移、多平面和未匹配的缓冲都不走这条例外。
+patch('compositor.c', 'static int desktop_alpha_candidate(const struct draw_list *dl, int w, int h) {',
+    `static struct surface *surface_for_image(const struct vkp_image *img);
+static int ng_full_buffer_draw(const struct vkp_draw *d) {
+    if (!d->img || !vkp_image_is_dmabuf(d->img) || d->sx != 0 || d->sy != 0) return 0;
+    const int iw = vkp_image_width(d->img), ih = vkp_image_height(d->img);
+    struct surface *s = surface_for_image(d->img);
+    const struct dmabuf_buffer *b = s ? s->dmabuf_buf : NULL;
+    if (!b || b->img != d->img || b->width <= 0 || b->height <= 0 ||
+        d->sw != b->width || d->sh != b->height) return 0;
+    if (iw == b->width && ih == b->height) return 1;
+    if (iw < b->width || ih < b->height || b->n_planes != 1 || b->offset[0] ||
+        (b->modifier != MOD_LINEAR && b->modifier != MOD_INVALID)) return 0;
+    AHardwareBuffer *ahb = ahb_swapchain_display_buffer(b);
+    if (!ahb) return 0;
+    AHardwareBuffer_Desc desc;
+    AHardwareBuffer_describe(ahb, &desc);
+    return desc.width == (uint32_t)iw && desc.height == (uint32_t)ih && desc.layers == 1 &&
+           (desc.format == AHARDWAREBUFFER_FORMAT_R8G8B8A8_UNORM || desc.format == 5u) &&
+           desc.stride >= desc.width && (uint64_t)desc.stride * 4 == b->stride[0];
+}
+
+static int desktop_alpha_candidate(const struct draw_list *dl, int w, int h) {`);
+
 patch('compositor.c', `    if (!asl2_desktop_direct || dl->n != 2 || !black_fill_below(dl, 1)) return -1;
     const struct vkp_draw *base = &dl->d[0], *top = &dl->d[1];
     if (base->dx || base->dy || base->dw != w || base->dh != h ||
@@ -41,8 +69,7 @@ patch('compositor.c', `    if (!asl2_desktop_direct || dl->n != 2 || !black_fill
                            top->dx <= w - top->dw && top->dy <= h - top->dh;
     if ((top->blend && top->blend != VKP_BLEND_ALPHA) ||
         (!over_black && (top->dx || top->dy || top->dw != w || top->dh != h)) ||
-        !vkp_image_is_dmabuf(top->img) || top->sx != 0 || top->sy != 0 ||
-        top->sw != vkp_image_width(top->img) || top->sh != vkp_image_height(top->img))
+        !ng_full_buffer_draw(top))
         return -1;
     return dl->n - 1;`);
 patch('compositor.c', '    if (li < 0 && g_zero_copy && !pass_on && !hdr_route && !bfi && !cardboard &&',

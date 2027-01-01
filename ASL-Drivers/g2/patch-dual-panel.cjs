@@ -387,9 +387,8 @@ static int ng_panel_candidate(const struct draw_list *dl, int w, int h) {
     if (idx >= 0 || !asl2_desktop_direct || dl->n != 2) return idx;
     const struct vkp_draw *base = &dl->d[0], *d = &dl->d[1];
     if (base->dx || base->dy || base->dw != w || base->dh != h ||
-        !black_fill_below(dl, 1) || d->blend || !vkp_image_is_dmabuf(d->img) ||
-        d->sx != 0 || d->sy != 0 || d->sw != vkp_image_width(d->img) ||
-        d->sh != vkp_image_height(d->img) || d->dx < 0 || d->dy < 0 ||
+        !black_fill_below(dl, 1) || d->blend || !ng_full_buffer_draw(d) ||
+        d->dx < 0 || d->dy < 0 ||
         d->dw <= 0 || d->dh <= 0 || d->dx > w - d->dw || d->dy > h - d->dh) return -1;
     return 1;
 }
