@@ -60,10 +60,13 @@
         <activity android:name=".WaylandQaActivity" android:exported="${terminalQaExported}"
             android:process=":wayland_qa" />
         <service android:name=".FusionAdjacentService" android:exported="false" android:process=":fusion_adjacent" />
+        <activity android:name=".DesktopPanel" android:exported="false" android:process=":kde_desktop"
+            android:taskAffinity="${applicationId}.kde_panel" android:launchMode="singleTask" android:excludeFromRecents="true"
+            android:resizeableActivity="true" android:configChanges="orientation|screenSize|smallestScreenSize|screenLayout|keyboardHidden|keyboard|navigation|touchscreen|density|colorMode|uiMode" />
         <activity android:name=".KdeDesktopActivity" android:exported="false" android:process=":kde_desktop"
             android:taskAffinity="${applicationId}.kde_desktop" android:launchMode="singleTask"
             android:resizeableActivity="true"
-            android:configChanges="orientation|screenSize|smallestScreenSize|screenLayout|keyboardHidden|uiMode" />
+            android:configChanges="orientation|screenSize|smallestScreenSize|screenLayout|keyboardHidden|keyboard|navigation|touchscreen|density|colorMode|uiMode" />
         <activity android:name=".FusionActivity" android:exported="false" android:process=":fusion"
             android:taskAffinity="${applicationId}.fusion.first" android:launchMode="singleTask"
             android:resizeableActivity="true"

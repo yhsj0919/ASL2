@@ -362,6 +362,21 @@ open class FusionActivity : WaylandActivity() {
             val edge = if (pixels == 800) minOf(bounds.width() / 4, bounds.height() / 3) * 4
                 else minOf(bounds.width() / 16, bounds.height() / 9) * 16
             FusionDisplay(pixels, edge.coerceAtLeast(1), 96)
+        } else if (this is KdeDesktopActivity && nestedOutput()) {
+            // 热插拔后外屏尺寸可能已经改变，不能把上一块屏的比例继续乘到新输出上。
+            fun currentOutput() = if ((display?.displayId ?: 0) != 0)
+                ExternalDesktop.geometry(this) else FusionDisplay.read(this)
+            displaySettings = currentOutput()
+            val outputView = displaySettings.newSurface(this) {
+                currentOutput().also { displaySettings = it }
+            }
+            // SurfaceView 首次布局可能先发布面板原生尺寸，KWin 会据此创建交换链。
+            // 在 attach 之前先提交期望尺寸，后续旋转和换屏仍由 onSizeChanged 处理。
+            if ((display?.displayId ?: 0) != 0) {
+                val bounds = windowManager.currentWindowMetrics.bounds
+                displaySettings.sizeOutput(outputView, bounds.width(), bounds.height())
+            }
+            return outputView
         } else FusionDisplay.read(this)
         return if (intent.getBooleanExtra("x11", false)) super.createRenderSurface() else displaySettings.newSurface(this)
     }
@@ -380,6 +395,7 @@ open class FusionActivity : WaylandActivity() {
         val environment = if (this is KdeDesktopActivity) mutableMapOf<String, String>().apply {
             if (desktopX11) put("NG_X11_DESKTOP", "1")
             if (nestedOutput()) put("NG_NESTED_OUTPUT", "1")
+            panelScale?.let { put("ASL_KDE_SECOND_SCALE", it) }
             put("ASL_KDE_SCALE", (sessionDpi() / 96.0).coerceIn(0.5, 5.0).toString())
             x11Input?.let { put("ASL_KDE_INPUT", it.socketName) }
             nestedXim?.let { put("ASL_IBUS_SOCKET", it.socketName) }
@@ -601,6 +617,24 @@ open class FusionActivity : WaylandActivity() {
     }
 
     private val gestures = android.util.SparseArray<FusionTouch>()
+    internal val desktopButtons = FusionMouse.Buttons()
+    internal val mainOutputWidth get() = if (::surface.isInitialized) surface.width else 0
+
+    internal fun dragFromPanel(x: Float, y: Float): Boolean {
+        if (!::surface.isInitialized || surface.width == 0 || surface.height == 0 || desktopButtons.mask == 0) return false
+        Compositor.nativeSendPointer(1, (1920 * (surface.width + x) / surface.width).toInt().coerceIn(0, 1919),
+            (1080 * y / surface.height).toInt().coerceIn(0, 1079))
+        return true
+    }
+
+    // 跨显示器焦点变更会先回调原窗口失焦，待两侧焦点稳定后再决定是否结束抓取。
+    internal fun releaseMouseOutsideDesktop() {
+        if (this !is KdeDesktopActivity || desktopButtons.mask == 0) return
+        window.decorView.postDelayed({
+            if (!hasWindowFocus() && second?.hasWindowFocus() != true)
+                FusionMouse(desktopButtons) { t, a, b -> Compositor.nativeSendSceneInput(t, a, b) }.release()
+        }, 100)
+    }
     // Android 把鼠标悬停、滚轮和部分按键分给不同回调。桌面及左右两侧的
     // Wayland/X11 窗口均在实际输出视图接收，沿用各自的坐标变换和焦点检查。
     private fun View.bindPointer(id: Long, adjacent: Boolean = false, enabled: () -> Boolean = { true }) {
@@ -626,6 +660,10 @@ open class FusionActivity : WaylandActivity() {
         if (id != 0L && id != (if (adjacent) adjacentHost else x11Window)) return true
         fun pointer(px: Float, py: Float, kind: Int) {
             if (view.width == 0 || view.height == 0) return
+            // 部分 Android 输入源在按住时继续向原窗口发送越界 MOVE，而非切换
+            // 到另一台显示器。钳位前先将跨过接缝的物理坐标交给另一屏。
+            if (kind == 1 && px >= view.width && this is KdeDesktopActivity && desktopButtons.mask != 0 &&
+                !adjacent && id == 0L && second?.dragFromMain(px - view.width, py) == true) return
             val x = (px * 1920 / view.width).toInt().coerceIn(0, 1919)
             val y = (py * 1080 / view.height).toInt().coerceIn(0, 1079)
             if (adjacent) sendAdjacent(FusionAdjacentService.POINTER, kind, 0,
@@ -641,7 +679,9 @@ open class FusionActivity : WaylandActivity() {
                     adjacentTarget(id).apply { putInt("second", second) })
                 else if (type == 0) Compositor.nativeSetCursorComposite(first != 0)
                 else Compositor.nativeSendSceneInput(type, first, second)
-            }, { x, y -> checkEditableTap(adjacent, x, y) }).also {
+            }, { x, y -> checkEditableTap(adjacent, x, y) },
+                if (this is KdeDesktopActivity && !adjacent && id == 0L) desktopButtons else FusionMouse.Buttons(),
+                if (this is KdeDesktopActivity && !adjacent && id == 0L) ({ second?.panelWidth ?: 0 }) else null).also {
                 gestures.put(key, it)
                 view.addOnAttachStateChangeListener(object : View.OnAttachStateChangeListener {
                     override fun onViewAttachedToWindow(v: View) = Unit
@@ -1216,6 +1256,14 @@ open class FusionActivity : WaylandActivity() {
                     else Fusion(space, SpaceInitialization.driverPolicy, selectedGraphics(space))
                     val token = if (this is KdeDesktopActivity && intent.getBooleanExtra("plasma", true)) {
                         KdeDesktopActivity.prepareSessionTools(this, space, dir)
+                        if (dualOutput) {
+                            hotplug = dev.asl.ng.runtime.GuestOutput.Hotplug(runtime, dir, sessionDpi(),
+                                intent.getLongExtra("accountUid", -1)) {
+                                val parked = dev.asl.ng.runtime.GuestOutput.Mode.PARKED
+                                Compositor.nativeHostInput(2L, 94, parked.width(), parked.height(), parked.dpi())
+                            }
+                            hotplug?.configure(panelMode)
+                        }
                         KdeBrowser.prepare(this, dir, runtime)
                     } else null
                     runtime.start(command, dir, acceptance, x11 || desktopX11, inputSocket, sessionDpi(),
@@ -1241,6 +1289,10 @@ open class FusionActivity : WaylandActivity() {
                     Log.e("NGGuest", "${javaClass.simpleName} $failureKind", error)
                     if (!stopped) runOnUiThread { toast(error.message, Toast.LENGTH_LONG) }
                 } finally {
+                    if (this is KdeDesktopActivity) {
+                        hotplug?.close()
+                        hotplug = null
+                    }
                     process = null
                     pulseServer = null
                     openTarget?.close()
@@ -1260,7 +1312,10 @@ open class FusionActivity : WaylandActivity() {
     private fun readGuestOutput(child: GuestExecution.Command, browser: KdeBrowser?) {
         try {
             child.output().bufferedReader().useLines { lines ->
-                lines.forEach { if (browser?.consume(it) != true && acceptance) Log.i("NGFusion", it) }
+                lines.forEach {
+                    if ((this as? KdeDesktopActivity)?.hotplug?.consume(it) != true &&
+                        browser?.consume(it) != true && acceptance) Log.i("NGFusion", it)
+                }
             }
         } catch (error: IOException) {
             if (!stopped) {
@@ -1415,7 +1470,9 @@ open class FusionActivity : WaylandActivity() {
         super.onWindowFocusChanged(focused)
         if (!focused) {
             // 切出应用后 Android 可能不再投递本轮抬起事件，不能把拖动留给客体。
-            for (index in 0 until gestures.size()) gestures.valueAt(index).cancel()
+            val sharedSeat = this is KdeDesktopActivity && second != null
+            for (index in 0 until gestures.size()) gestures.valueAt(index).cancel(releaseMouse = !sharedSeat)
+            if (sharedSeat) releaseMouseOutsideDesktop()
             pendingBack = null
             tapSerial++
             editableHit = false

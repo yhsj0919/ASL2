@@ -59,7 +59,9 @@ internal fun TouchModeSetting() {
 internal class FusionTouch(private val view: View,
     private val pointerAt: (Float, Float, Int) -> Unit,
     private val scene: (Int, Int, Int) -> Unit,
-    private val keyboard: (Float, Float) -> Unit
+    private val keyboard: (Float, Float) -> Unit,
+    private val buttons: FusionMouse.Buttons = FusionMouse.Buttons(),
+    private val adjacentWidth: (() -> Int)? = null
 ) {
     private val width get() = view.width
     private val height get() = view.height
@@ -88,11 +90,13 @@ internal class FusionTouch(private val view: View,
         scene(3, 272, 1)
     }
 
-    private val mouse = FusionMouse(scene)
+    private val mouse = FusionMouse(buttons, scene)
+    private val seam = FusionMouse.Seam()
 
-    fun cancel() {
+    fun cancel(releaseMouse: Boolean = true) {
+        seam.reset()
         finishGesture()
-        mouse.release()
+        if (releaseMouse) mouse.release()
     }
 
     fun mouse(event: MotionEvent): Boolean {
@@ -105,7 +109,18 @@ internal class FusionTouch(private val view: View,
         if (action == MotionEvent.ACTION_DOWN) finishGesture()
         // Android 已绘制外接鼠标光标。离开手动触摸板模式时关闭客体的第二个光标。
         scene(0, 0, 0)
-        pointer(event, 1)
+        if (adjacentWidth != null && buttons.mask != 0 &&
+            (action == MotionEvent.ACTION_MOVE || action == MotionEvent.ACTION_UP)) {
+            val other = adjacentWidth()
+            for (i in 0 until event.historySize)
+                seam.move(event.getHistoricalX(i), event.getHistoricalAxisValue(MotionEvent.AXIS_RELATIVE_X, i),
+                    width, kotlin.math.abs(other), other > 0)
+            val x = seam.move(event.x, event.getAxisValue(MotionEvent.AXIS_RELATIVE_X), width, kotlin.math.abs(other), other > 0)
+            pointerAt(x, event.y, 1)
+        } else {
+            if (action == MotionEvent.ACTION_DOWN) seam.reset()
+            pointer(event, 1)
+        }
         when (action) {
             MotionEvent.ACTION_HOVER_ENTER, MotionEvent.ACTION_HOVER_MOVE -> Unit
             MotionEvent.ACTION_SCROLL -> mouse.wheel(event.getAxisValue(MotionEvent.AXIS_VSCROLL),

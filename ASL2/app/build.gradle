@@ -19,8 +19,8 @@ android {
   manifestPlaceholders.terminalQaExported = (providers.gradleProperty("ngApplicationId").orNull == "dev.asl.ng.acceptance").toString()
   minSdk 35
   targetSdk 35
-  versionCode 15
-  versionName '0.2.13'
+  versionCode 16
+  versionName '0.2.14'
   manifestPlaceholders.aslLabel = 'ASL2'
   resValue 'string', 'image_catalog_url', providers.gradleProperty('ngImageCatalogUrl').getOrElse('')
  }
@@ -80,7 +80,7 @@ def approved = [
  '../../ASL-Runtime-NG/runtime/inode/jniLibs/arm64-v8a/libng-sysv.so': 'e0df5e2b59173593dbe13ee75c28c57995dacb8716b72ce2316d0a57092a8ff6',
  '../../ASL-Runtime-NG/runtime/inode/jniLibs/arm64-v8a/libng-scoped.so': 'cdbe263c64541c64a13d15abf12edf3cc758d2043a9e1f5f1936f5bf35e40af7',
  // 直出队列与释放栅栏的行为变更没有改变 JNI 签名，单查方法名无法识别旧合成器。
- '../.stage/wayland-qa-jni/arm64-v8a/libdroiddeckwayland.so': '3cd46d9555bc295557b4c8ae7efb0828972257f3d9adf4ad82be02df220d6ccd',
+ '../.stage/wayland-qa-jni/arm64-v8a/libdroiddeckwayland.so': '33a2d2fdd6f6a5c438eb0b276fae8e21179a453f9e7e85a1e0fe65c0c74d52be',
  // MUSL-04: 进程内模块与同批 NG hook 一起验收，缺失或替换时阻止发布。
  '../../ASL-Runtime-NG/runtime/inode/jniLibs/arm64-v8a/libng-musl.so': 'dc21909a9b273c519d72abc085164af8f19054c482af1d570499d69d23dfe84e',
 ].collectEntries { path, digest -> [(file(path)):digest] }

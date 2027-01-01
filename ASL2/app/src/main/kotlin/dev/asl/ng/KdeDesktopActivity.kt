@@ -9,6 +9,8 @@ import android.os.SystemClock
 import android.widget.TextView
 import android.widget.Toast
 import dev.asl.ng.runtime.GuestSessionBus
+import dev.asl.ng.runtime.GuestOutput
+import com.droiddeck.launcher.wayland.WaylandCompositor as Native
 import dev.asl.ng.runtime.LinuxSpace
 import java.io.File
 import java.io.IOException
@@ -16,6 +18,134 @@ import java.nio.file.Files
 import java.nio.file.attribute.PosixFilePermissions
 
 class KdeDesktopActivity : FusionActivity() {
+    internal var second: DesktopPanel? = null
+    @Volatile internal var hotplug: GuestOutput.Hotplug? = null
+    // Android 可能先销毁副屏 Activity，再通知移除。单独记录实际选中的显示编号。
+    @Volatile private var connectedPanel = -1
+    @Volatile internal var panelMode: GuestOutput.Mode? = null
+        private set
+    private fun detachPanel() {
+        connectedPanel = -1
+        panelMode = null
+        // 短暂切后台也会销毁 Surface，不能据此清理待接管的 DMA-BUF。
+        if (dualOutput) Native.nativeHostInput(2L, 92, 0, 0, 0)
+        hotplug?.configure(null)
+    }
+    internal fun configurePanel(id: Int, mode: GuestOutput.Mode) {
+        if (!dualOutput || id != connectedPanel) return
+        Native.nativeHostInput(2L, 92, 1, 0, 0)
+        Native.nativeHostInput(2L, 93, mode.width(), mode.height(), mode.dpi())
+        Native.nativeHostInput(2L, 91, mode.milliHz(), 0, 0)
+        // 先交付几何和比例，随后让 KWin 恢复副屏，避免按上一台显示器的布局迁移窗口。
+        panelMode = mode
+        hotplug?.configure(mode)
+        android.util.Log.i("NGWayland", "secondary id=$id mode=${mode.environment()}")
+    }
+    // Android 恢复旧任务时 Surface 可能先于 onNewIntent 到达。wl_output 必须在
+    // 合成器启动前注册，否则两个 KWin 窗口会共用内屏时序并退回图层复制。
+    // KWin 输出数量在启动时确定。仅在用户选择双屏时才预留可热插的第二输出。
+    internal val dualOutput get() = panelScale != null
+    private var pendingPanel = false
+    internal var panelScale: String? = null
+    private var outputsPrepared = false
+    internal fun prepareOutputs(reuse: Boolean) {
+        if (outputsPrepared) return
+        outputsPrepared = true
+        if (!reuse) {
+            android.system.Os.unsetenv("NG_KDE_PANEL")
+            android.system.Os.unsetenv("NG_PANEL_PARKED")
+        }
+        if (!intent.getBooleanExtra("plasma", true) || !ExternalDesktop.dual(this) ||
+            display?.displayId != android.view.Display.DEFAULT_DISPLAY) {
+            if (reuse) Native.nativeHostInput(2L, 95, 0, 0, 0)
+            return
+        }
+        val panel = ExternalDesktop.target(this, Intent(this, DesktopPanel::class.java))
+        connectedPanel = panel?.displayId ?: -1
+        panelMode = panel?.let { ExternalDesktop.panelMode(this, it) }
+        val mode = panelMode ?: GuestOutput.Mode.PARKED
+        panelScale = (mode.dpi() / 96.0).toString()
+        if (reuse) {
+            Native.nativeHostInput(2L, 95, mode.width(), mode.height(), if (panel == null) -mode.dpi() else mode.dpi())
+            Native.nativeHostInput(2L, 91, mode.milliHz(), 0, 0)
+        } else {
+            if (panel == null) android.system.Os.setenv("NG_PANEL_PARKED", "1", true)
+            android.system.Os.setenv("NG_KDE_PANEL", mode.environment(), true)
+        }
+        android.util.Log.i("NGWayland", "prepare secondary id=$connectedPanel ${mode.environment()}")
+        window.decorView.post { attachSecond() }
+    }
+    private fun attachSecond() {
+        if (!dualOutput || second != null || pendingPanel || isFinishing || isDestroyed) return
+        val request = Intent(this, DesktopPanel::class.java).addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+        val panel = ExternalDesktop.target(this, request)
+        android.util.Log.i("NGWayland", "dual panel=${panel?.displayId}")
+        if (panel == null) return
+        try {
+            DesktopPanel.owner = java.lang.ref.WeakReference(this)
+            pendingPanel = true
+            startActivity(request,
+                android.app.ActivityOptions.makeBasic().setLaunchDisplayId(panel.displayId).toBundle())
+            connectedPanel = panel.displayId
+            configurePanel(panel.displayId, ExternalDesktop.panelMode(this, panel))
+            window.decorView.postDelayed({ pendingPanel = false }, 1000)
+        } catch (error: RuntimeException) {
+            if (error !is SecurityException && error !is IllegalArgumentException) throw error
+            detachPanel()
+            pendingPanel = false
+            Toast.makeText(this, "副屏已断开", Toast.LENGTH_SHORT).show()
+        }
+    }
+    // 保留同一个 singleTask 和合成器进程，插拔只移动显示任务，不结束客体进程。
+    private var outputId = 0
+    private val outputs = object : android.hardware.display.DisplayManager.DisplayListener {
+        override fun onDisplayAdded(id: Int) {
+            if (dualOutput) { attachSecond(); return }
+            if (!ExternalDesktop.enabled(this@KdeDesktopActivity) || isFinishing || isDestroyed) return
+            val screen = ExternalDesktop.target(this@KdeDesktopActivity, intent) ?: return
+            if (screen.displayId == id && outputId == 0) {
+                ExternalDesktop.launch(this@KdeDesktopActivity, Intent(intent), screen)
+            }
+        }
+        override fun onDisplayRemoved(id: Int) {
+            if (connectedPanel == id) {
+                pendingPanel = false
+                detachPanel()
+            }
+            if (second?.panelId == id) { second?.finishAndRemoveTask(); second = null }
+            // 换屏时 Android 可能先添加新编号再移除旧编号，此时不会再有一次 added。
+            if (dualOutput && connectedPanel < 0) window.decorView.post { attachSecond() }
+            if (id != outputId) return
+            outputId = 0
+            if (!isFinishing) moveTaskToBack(true)
+        }
+        override fun onDisplayChanged(id: Int) {
+            if (dualOutput && second == null && !pendingPanel && id != 0) attachSecond()
+            second?.takeIf { it.panelId == id }?.updateMode()
+            if (id != outputId || display?.displayId != id) return
+            ExternalDesktop.applyRate(this@KdeDesktopActivity)
+            // 刷新率改变不一定重建 Surface，不能一直沿用启动时的节拍。
+            if (running && nestedOutput()) display?.let {
+                com.droiddeck.launcher.wayland.WaylandCompositor.nativeSetOutputRefreshRate(it.refreshRate)
+            }
+        }
+    }
+
+    override fun onResume() {
+        super.onResume()
+        outputId = display?.displayId ?: 0
+        ExternalDesktop.applyRate(this)
+    }
+    override fun onNewIntent(request: Intent) {
+        super.onNewIntent(request)
+        window.decorView.post { attachSecond() }
+    }
+
+    override fun onConfigurationChanged(configuration: android.content.res.Configuration) {
+        super.onConfigurationChanged(configuration)
+        outputId = display?.displayId ?: 0
+        ExternalDesktop.applyRate(this)
+    }
     private var disconnectUntil = 0L
     private var backHint: Toast? = null
     private val stopDesktop = object : BroadcastReceiver() {
@@ -29,6 +159,8 @@ class KdeDesktopActivity : FusionActivity() {
     override fun onCreate(savedInstanceState: android.os.Bundle?) {
         super.onCreate(savedInstanceState)
         registerReceiver(stopDesktop, IntentFilter(STOP_DESKTOP), Context.RECEIVER_NOT_EXPORTED)
+        ExternalDesktop.manager(this).registerDisplayListener(outputs, null)
+        window.decorView.post { attachSecond() }
         volumeControlStream = android.media.AudioManager.STREAM_MUSIC
     }
 
@@ -82,7 +214,7 @@ class KdeDesktopActivity : FusionActivity() {
             # startplasma-wayland 已选定会话类型。不要让整个菜单进程树强制使用
             # Wayland 插件，使用私有 Qt 的 X11 应用及其辅助进程需自行选择后端。
             export KDE_FULL_SESSION=true KDE_SESSION_VERSION=6
-            if [ "$(id -u)" != 0 ] && [ -x /run/ng-display/bin/xdg-settings ]; then
+            if [ "$(id -u)" != 0 ] && [ -d /run/ng-display/bin ]; then
                 export PATH="/run/ng-display/bin:${'$'}PATH"
             fi
             # KIO thumbnail workers use Qt offscreen. The nested X server has no GLX.
@@ -157,7 +289,7 @@ class KdeDesktopActivity : FusionActivity() {
 
         private fun launch(activity: Activity, id: LinuxSpace.Id, title: String, command: Array<String>,
                            sessionId: String?, uid: Long = -1) {
-            activity.startActivity(Intent(activity, KdeDesktopActivity::class.java)
+            ExternalDesktop.launch(activity, Intent(activity, KdeDesktopActivity::class.java)
                 .putExtra("distribution", id.distribution()).putExtra("space", id.number())
                 .putExtra("title", title).putExtra("desktopId", sessionId)
                 .putExtra("desktopX11", sessionId?.startsWith("x11:") == true)
@@ -260,6 +392,9 @@ class KdeDesktopActivity : FusionActivity() {
     }
 
     override fun onDestroy() {
+        second?.finishAndRemoveTask()
+        second = null
+        ExternalDesktop.manager(this).unregisterDisplayListener(outputs)
         unregisterReceiver(stopDesktop)
         super.onDestroy()
     }

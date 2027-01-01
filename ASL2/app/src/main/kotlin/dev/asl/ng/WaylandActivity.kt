@@ -90,11 +90,19 @@ abstract class WaylandActivity : ComponentActivity(), SurfaceHolder.Callback, Ch
 
     override fun surfaceChanged(holder: SurfaceHolder, format: Int, width: Int, height: Int) {
         desktopPacer?.onActivity()
+        if (nestedOutput() && packageName == "dev.asl.ng.acceptance")
+            Log.i("NGWayland", "screen=${display?.displayId} output=${width}x$height dpi=${sessionDpi()} hz=${display?.refreshRate}")
         WaylandCompositor.nativeResizeOutput(width, height)
-        if (running) return
+        if (running) {
+            if (nestedOutput()) display?.let { WaylandCompositor.nativeSetOutputRefreshRate(it.refreshRate) }
+            return
+        }
         WaylandCompositor.nativeSetSessionDpi(sessionDpi())
         WaylandCompositor.nativeSetOutputRefreshRate(display!!.refreshRate)
         WaylandCompositor.nativeSetZeroCopy(true)
+        // 安卓可能缓存已结束桌面的进程。新会话需要重新协商输出，普通
+        // Surface 重建仍沿用原会话，不能把正在运行的两个输出重新编号。
+        if (this is KdeDesktopActivity) prepareOutputs(started)
         if (!started) {
             // 每个合成器进程独占一个显示类型。只在启动线程前设置，重连沿用原状态。
             WaylandCompositor.nativeSetDesktopDirect(nestedOutput())

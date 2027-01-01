@@ -33,12 +33,14 @@ internal class FusionDisplay(private val edge: Int, private val nativeEdge: Int,
         else view.holder.setFixedSize(shorter + 2 * margin, target + 2 * margin)
     }
 
-    fun newSurface(context: Context, margin: Int = 0): SurfaceView {
+    fun newSurface(context: Context, margin: Int = 0, output: (() -> FusionDisplay)? = null): SurfaceView {
         val inset = viewPixels(margin)
-        val surface = if (edge == nativeEdge) SurfaceView(context) else object : SurfaceView(context) {
+        val surface = if (edge == nativeEdge && output == null) SurfaceView(context) else object : SurfaceView(context) {
             override fun onSizeChanged(w: Int, h: Int, oldw: Int, oldh: Int) {
                 // 单独换算内容，避免分屏或降分辨率时把取整误差带回客体。
-                sizeOutput(this, w - 2 * inset, h - 2 * inset, margin)
+                val profile = output?.invoke() ?: this@FusionDisplay
+                if (profile.edge == profile.nativeEdge) holder.setSizeFromLayout()
+                else profile.sizeOutput(this, w - 2 * inset, h - 2 * inset, margin)
                 super.onSizeChanged(w, h, oldw, oldh)
             }
         }
@@ -146,11 +148,11 @@ internal class FusionDisplay(private val edge: Int, private val nativeEdge: Int,
 
         private fun file(context: Context, name: String) = AtomicFile(File(context.filesDir, name))
 
-        private fun readValue(context: Context, name: String): Int = try {
+        internal fun readValue(context: Context, name: String): Int = try {
             file(context, name).readFully().toString(Charsets.US_ASCII).toIntOrNull() ?: 0
         } catch (_: IOException) { 0 }
 
-        private fun writeValue(context: Context, name: String, value: Int) {
+        internal fun writeValue(context: Context, name: String, value: Int) {
             val file = file(context, name)
             val stream = file.startWrite()
             try {
@@ -162,7 +164,7 @@ internal class FusionDisplay(private val edge: Int, private val nativeEdge: Int,
             }
         }
 
-        private fun save(context: Context, notify: Boolean = true, change: () -> Unit) {
+        internal fun save(context: Context, notify: Boolean = true, change: () -> Unit) {
             try {
                 change()
                 if (notify) Toast.makeText(context, "重新打开融合应用后生效", Toast.LENGTH_SHORT).show()

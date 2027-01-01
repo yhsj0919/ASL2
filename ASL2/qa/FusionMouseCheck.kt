@@ -37,5 +37,25 @@ fun main() {
     mouse.wheel(1f, -0.5f)
     check(messages == listOf(Triple(3, 274, 1), Triple(3, 275, 1), Triple(3, 276, 1),
         Triple(3, 274, 0), Triple(3, 275, 0), Triple(3, 276, 0), Triple(11, -120, -60)))
+    // 两侧窗口的 MOVE 快照不能重复按下，另一侧的 UP 也必须送达。
+    messages.clear()
+    val buttons = FusionMouse.Buttons()
+    val primary = FusionMouse(buttons) { t, a, b -> messages.add(Triple(t,a,b)) }
+    val panel = FusionMouse(buttons) { t, a, b -> messages.add(Triple(t,a,b)) }
+    primary.buttons(MotionEvent.ACTION_DOWN, left)
+    panel.buttons(MotionEvent.ACTION_MOVE, left)
+    panel.buttons(MotionEvent.ACTION_UP, 0)
+    panel.buttons(MotionEvent.ACTION_DOWN, 0)
+    primary.buttons(MotionEvent.ACTION_MOVE, 0)
+    primary.buttons(MotionEvent.ACTION_UP, 0)
+    check(messages == List(2) { listOf(Triple(3, 272, 1), Triple(3, 272, 0)) }.flatten())
+    val seam = FusionMouse.Seam()
+    check(seam.move(3407f, 5f, 3408, 1920, true) == 3407f)
+    check(seam.move(3407f, 10f, 3408, 1920, true) == 3417f)
+    check(seam.move(3407f, 0f, 3408, 1920, true) == 3417f)
+    check(seam.move(4500f, 0f, 3408, 1920, true) == 4500f)
+    check(seam.move(0f, -2f, 1920, 3408, false) == 0f)
+    check(seam.move(0f, -5f, 1920, 3408, false) == -5f)
+    check(seam.move(0f, -5f, 1920, 0, false) == 0f)
     println("FusionMouse PASS")
 }

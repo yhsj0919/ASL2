@@ -10,6 +10,13 @@ if (!(Test-Path "$cpp/CMakeLists.txt")) {
     Copy-Item "$src/app","$src/tools" -Destination $work -Recurse
 }
 $root="$cpp/CMakeLists.txt"
+# 双屏补丁会改写前序补丁的锚点。重复构建从归档重新生成这两个派生文件。
+foreach ($file in 'compositor.c','sc_layer.c','ahb_swapchain.c','display_buffers.c') {
+    $relative="waylandcomp/src/$file"
+    if ((Get-Content "$cpp/$relative" -TotalCount 1) -eq '/* NG_DUAL_PANEL */') {
+        Copy-Item "$src/app/src/main/cpp/$relative" "$cpp/$relative" -ErrorAction Stop
+    }
+}
 $s=Get-Content -Raw $root
 $cut=$s.IndexOf('add_subdirectory(thirdparty/dxbc)')
 if($cut -ge 0){Set-Content -Encoding ascii $root ($s.Substring(0,$cut)+'add_subdirectory(waylandcomp)')}
@@ -17,6 +24,10 @@ foreach ($patch in 'patch-release-fence.cjs','patch-present-trace.cjs','patch-di
     node "$PSScriptRoot/$patch" $cpp
     if($LASTEXITCODE){exit $LASTEXITCODE}
 }
+node "$PSScriptRoot/patch-dual-panel.cjs" $cpp
+if($LASTEXITCODE){exit $LASTEXITCODE}
+node "$PSScriptRoot/patch-panel-input.cjs" $cpp
+if($LASTEXITCODE){exit $LASTEXITCODE}
 $cm="$Sdk/cmake/3.22.1/bin"
 $nd="$Sdk/ndk/30.0.16248370"
 & "$cm/cmake.exe" -S $cpp -B "$work/obj" -G Ninja "-DCMAKE_MAKE_PROGRAM=$cm/ninja.exe" "-DCMAKE_TOOLCHAIN_FILE=$nd/build/cmake/android.toolchain.cmake" -DANDROID_ABI=arm64-v8a -DANDROID_PLATFORM=android-26 -DANDROID_STL=c++_shared -DCMAKE_BUILD_TYPE=Release

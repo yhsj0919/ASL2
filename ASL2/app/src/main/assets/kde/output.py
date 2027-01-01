@@ -14,9 +14,16 @@ except FileNotFoundError:
         ]}]},
     ]
 changed = not path.exists()
+second = os.environ.get("ASL_KDE_SECOND_SCALE")
 for group in config:
     if group["name"] == "outputs":
+        if second and not any(o.get("connectorName") == "WL-1" for o in group["data"]):
+            group["data"].append({"connectorName": "WL-1"})
+            changed = True
         for output in group["data"]:
+            if second and output.get("connectorName") == "WL-1":
+                changed |= output.get("scale") != float(second)
+                output["scale"] = float(second)
             if output.get("connectorName") == "WL-0":
                 changed |= output.get("scale") != scale
                 output["scale"] = scale
