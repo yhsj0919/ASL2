@@ -10,6 +10,35 @@
 #include "ng_gralloc_socket.h"
 #pragma GCC diagnostic pop
 
+// 双屏 EGL/GBM 合成没有 vkQueuePresentKHR，PanVK 无法按每帧提交数扩展预算。
+// G2 默认只允许两笔 GPU 提交，实测两屏同时绘制时提交线程近半时间等待队列。
+// 给两路合计四笔，仍由原驱动等待完成，显示队列和释放栅栏保持原义。
+// 在客体加载器初始化时限制作用域。KDE 快捷键能从合成器直接启动终端，
+// 所以不能把队列参数直接导出给整个桌面。只清理由 NG 添加且未变更的值。
+__attribute__((constructor)) static void ng_gbm_output_budget(void) {
+    const char *parent = getenv("NG_GBM_DUAL_PARENT");
+    if (!parent) return;
+    const char *depth = getenv("PANVK_KBASE_MAX_INFLIGHT");
+    if (!strcmp(parent, "applied")) {
+        if (depth && !strcmp(depth, "4")) unsetenv("PANVK_KBASE_MAX_INFLIGHT");
+        unsetenv("NG_GBM_DUAL_PARENT");
+        return;
+    }
+    char pid[24];
+    snprintf(pid, sizeof(pid), "%d", (int)getpid());
+    if (!strcmp(parent, pid)) return; // wrapper 本身不绘制，保留标记供重启。
+    snprintf(pid, sizeof(pid), "%d", (int)getppid());
+    const char *icd = getenv("VK_DRIVER_FILES");
+    if (!icd) icd = getenv("VK_ICD_FILENAMES");
+    const char *gl = getenv("GALLIUM_DRIVER");
+    const char *sw = getenv("LIBGL_ALWAYS_SOFTWARE");
+    if (!depth && !strcmp(parent, pid) && gl && !strcmp(gl, "zink") &&
+        icd && !strcmp(icd, "/opt/ng-graphics/g2.json") && (!sw || !strcmp(sw, "0")) &&
+        !setenv("NG_GBM_DUAL_PARENT", "applied", 1) &&
+        !setenv("PANVK_KBASE_MAX_INFLIGHT", "4", 0)) return;
+    unsetenv("NG_GBM_DUAL_PARENT");
+}
+
 // 仅引用 GBM 的公开 ABI，不向客体加载 Android 的 libgbm 或 libc。
 struct gbm_device;
 struct gbm_bo;

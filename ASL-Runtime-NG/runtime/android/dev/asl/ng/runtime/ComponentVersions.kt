@@ -38,7 +38,11 @@ object ComponentVersions {
             props.getProperty(name)?.takeIf { it.matches(Regex(pattern)) }
                 ?: throw IOException("驱动设备清单字段无效 $name")
         val renderDevice = field("renderDevice", "/dev/(?:dri/)?[a-zA-Z0-9_-]+")
-        val dmaHeap = props.getProperty("dmaHeap")?.let { field("dmaHeap", "/dev/dma_heap/[a-zA-Z0-9_-]+") }
+        private fun heap(key: String) = props.getProperty(key)?.let {
+            field(key, "/dev/dma_heap/[a-zA-Z0-9_-]+")
+        }
+        val dmaHeap = heap("dmaHeap")
+        val manetDmaHeap = heap("manetDmaHeap")
         val vulkanIcd = field("vulkanIcd", "[A-Za-z0-9_-]+[.]json")
         val gallium = field("gallium", "[A-Za-z0-9_-]+")
         val videoEnvironment = props.getProperty("videoEnvironment")?.let {

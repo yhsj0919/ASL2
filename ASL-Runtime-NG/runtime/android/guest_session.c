@@ -142,6 +142,7 @@ static int restore_guest_environment(void) {
     unsetenv("NG_SESSION_DISPLAY");
     unsetenv("NG_SESSION_CHILD_AUDIT");
     unsetenv("NG_SESSION_DRIVER");
+    unsetenv("NG_SESSION_ICD");
     unsetenv("NG_SESSION_RENDER_NODE");
     unsetenv("NG_SESSION_DMA_HEAP");
     unsetenv("NG_SESSION_CODEC");

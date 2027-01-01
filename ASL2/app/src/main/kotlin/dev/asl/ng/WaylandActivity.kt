@@ -146,6 +146,8 @@ abstract class WaylandActivity : ComponentActivity(), SurfaceHolder.Callback, Ch
         if (owner === this) {
             WaylandCompositor.frameListener = null
             owner = null
+            // 合成器可跨会话复用，上一套扩展桌面的偏好不能留给单屏。
+            if (this is KdeDesktopActivity) WaylandCompositor.nativeSetLayerFrameRate(0f)
             WaylandCompositor.nativeSetSurface(null)
         }
     }

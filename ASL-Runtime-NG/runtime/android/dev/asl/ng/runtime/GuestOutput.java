@@ -31,6 +31,12 @@ public final class GuestOutput {
     private static int aligned(double pixels, double scale) {
         return Math.max(1, (int)Math.round(Math.round(pixels / scale) * scale));
     }
+    // 宿主可以复用 Wayland 目录。双屏切回单屏时不能让旧入口继续请求第二个
+    // 输出、向过期的热插拔通道发消息，或给单屏合成器套用双屏提交预算。
+    public static void prepareSingle(File session) throws java.io.IOException {
+        java.nio.file.Files.deleteIfExists(session.toPath().resolve("bin/kwin_wayland_wrapper"));
+    }
+
     // Plasma 通过 PATH 找 wrapper。只在本次显示会话请求两个嵌套窗口，保留原来的
     // socket、XWayland 和会话恢复参数，不替换发行版可执行文件。
     private static void prepareDual(File session, String prefix) throws java.io.IOException {
@@ -39,6 +45,8 @@ public final class GuestOutput {
         java.nio.file.Files.writeString(entry, """
                 #!/bin/sh
                 printf '%s%s %s\\n' 'SESSION_PREFIX' "$XDG_RUNTIME_DIR" "$DBUS_SESSION_BUS_ADDRESS" >&2
+                # exec 保留 PID。由 NG 的 GBM 层识别本次双输出合成器，含 wrapper 重启的实例。
+                export NG_GBM_DUAL_PARENT=$$
                 exec /usr/bin/kwin_wayland_wrapper --output-count 2 "$@"
                 """.replace("SESSION_PREFIX", prefix));
         java.nio.file.Files.setPosixFilePermissions(entry,
@@ -142,16 +150,40 @@ public final class GuestOutput {
     }
     private GuestOutput() {}
 
+    // 扩展桌面有两条独立直出层。只有副屏提交刷新率偏好时，Android 可能连内屏也
+    // 选到副屏的档位。保存内屏接入前的实际快档，重连时也只在当前模式仍能无缝
+    // 切回该档时复用。各屏可用档位独立，副屏频率不参与计算。这个请求不能当作
+    // wl_output 的实测频率，最终节拍始终由 Android 的实际回调决定。
+    public static float primaryLayerRate(float active, float previous, float... alternatives) {
+        if (!Float.isFinite(active) || active <= 0) return 0;
+        if (!Float.isFinite(previous) || previous <= active) return active;
+        for (float hz : alternatives) {
+            if (Math.abs(hz - previous) < 0.01f) return hz;
+        }
+        return active;
+    }
+
     public static int preferredMode(Display display, int hz) {
         if (display.getDisplayId() == Display.DEFAULT_DISPLAY || hz <= 0) return 0;
         Display.Mode current = display.getMode();
+        // 只有一个可用档位时，指定它不会改变外屏，却会在窗口树上额外产生
+        // Exact 请求。虚拟显示与内屏共用 Android 的呈现时钟时，这可能把
+        // 内屏一起锁到外屏档位。保留副屏直出层自身的时序和正常多档选择。
+        boolean selectable = false;
+        int preferred = 0;
+        float best = 0.6f;
         for (Display.Mode mode : display.getSupportedModes()) {
-            // 接纳 59.94 等分数刷新率，实际频率仍以 Display 回调为准。
-            if (current.getPhysicalWidth() == mode.getPhysicalWidth() &&
-                    current.getPhysicalHeight() == mode.getPhysicalHeight() &&
-                    Math.abs(mode.getRefreshRate() - hz) < 0.6f) return mode.getModeId();
+            if (current.getPhysicalWidth() != mode.getPhysicalWidth() ||
+                    current.getPhysicalHeight() != mode.getPhysicalHeight()) continue;
+            if (Math.abs(mode.getRefreshRate() - current.getRefreshRate()) > 0.01f) selectable = true;
+            // 接纳 59.94 等分数刷新率，优先离请求最近的档位。
+            float delta = Math.abs(mode.getRefreshRate() - hz);
+            if (delta < best) {
+                best = delta;
+                preferred = mode.getModeId();
+            }
         }
-        return 0;
+        return selectable ? preferred : 0;
     }
 
     public static int renderEdge(int requested, int nativeEdge) {

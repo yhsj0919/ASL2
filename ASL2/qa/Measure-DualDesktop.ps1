@@ -2,6 +2,9 @@
 # SF 第二列为呈现时间戳，第三列只反映画面准备。虚拟屏无物理扫描证据。
 # -SmallBuffers 保存 64 KiB 以内的 inode。-BaselinePath 接受前一次保存的完整 JSON，
 # 对比前后仍可见和新出现的缓冲，不推断 inode 重用或两次采样之间的临时分配。
+# 可选 -FramePath frames.csv 另存逐帧配对。采样结束后用 python ASL2/qa/analyze-dual-desktop.py frames.csv 分析。
+# -MainHz 120 -PanelHz 60 按各自目标的 1.5 个周期统计长间隔。显式 -LongMs 优先。
+# 目标只用于分析，不会设置或推断安卓当前显示模式。采样时另行核对系统刷新率。
 param(
     [ValidateRange(0, 3600)][int]$Seconds = 5,
     [string]$Serial,
@@ -9,9 +12,15 @@ param(
     [switch]$SmallBuffers,
     [string]$BaselinePath,
     [Alias('Role')][ValidateSet('DesktopPanel', 'KdeDesktopActivity', 'Both')][string]$RequestedRole = 'Both',
-    [ValidateRange(1, 1000)][double]$LongMs = 25
+    [ValidateRange(1, 1000)][double]$LongMs = 25,
+    [string]$FramePath,
+    [ValidateRange(1, 240)][double]$MainHz,
+    [ValidateRange(1, 240)][double]$PanelHz
 )
 $ErrorActionPreference = 'Stop'
+if ($FramePath -and !$Seconds) { throw 'Frame export needs -Seconds greater than zero' }
+$targets = @{ KdeDesktopActivity=$MainHz; DesktopPanel=$PanelHz }
+$fixedLong = $PSBoundParameters.ContainsKey('LongMs')
 $target = if ($Serial) { @('-s', $Serial) } else { @() }
 function Read-DesktopShell([string]$command) {
     $lines = & adb @target shell -T $command
@@ -132,7 +141,7 @@ done
     }
     $memory
 }
-function Get-FrameIntervals($timestamps, $readyByPresent) {
+function Get-FrameIntervals($timestamps, $readyByPresent, [double]$targetHz, [double]$thresholdMs) {
     # 环形记录跨轮询会重叠。采集完再排序，避免统计开销延长单轮 adb 间隔。
     # intervalHz 覆盖首尾呈现之间的区间，sfHz 则保留采样窗口内的空闲时段。
     $times = [long[]]@($timestamps)
@@ -142,9 +151,15 @@ function Get-FrameIntervals($timestamps, $readyByPresent) {
     $slow = 0
     $paired = 0
     $readySlow = 0
+    $missed = 0
+    $thresholdNs = [math]::Round($thresholdMs * 1e6)
     for ($i = 0; $i -lt $count; $i++) {
         $intervals[$i] = $times[$i+1] - $times[$i]
-        if ($intervals[$i] -gt ($LongMs * 1e6)) {
+        # 与 desktop_present.py 保持同一估算口径，停绘、系统降频也会计入空档。
+        if ($targetHz) {
+            $missed += [math]::Max(0.0, [math]::Round($intervals[$i] * $targetHz / 1e9) - 1)
+        }
+        if ($intervals[$i] -gt $thresholdNs) {
             $slow++
             # 同一行配对，不能将去重后的第二列与第三列按数组下标对齐。
             # 分辨长间隔发生在缓冲就绪之前，还是就绪之后的显示排队阶段。
@@ -152,7 +167,7 @@ function Get-FrameIntervals($timestamps, $readyByPresent) {
             $b = $readyByPresent[$times[$i+1]]
             if ($a -and $b -and $b -gt $a) {
                 $paired++
-                if ($b - $a -gt ($LongMs * 1e6)) { $readySlow++ }
+                if ($b - $a -gt $thresholdNs) { $readySlow++ }
             }
         }
     }
@@ -161,7 +176,7 @@ function Get-FrameIntervals($timestamps, $readyByPresent) {
         intervalHz = [math]::Round($count * 1e9 / ($times[-1] - $times[0]), 2)
         p95Ms = [math]::Round($intervals[[math]::Ceiling($count * .95) - 1] / 1e6, 3)
         maxMs = [math]::Round($intervals[-1] / 1e6, 3)
-        longMs = $LongMs
+        estimatedMissed = if ($targetHz) { [long]$missed }
         longCount = $slow
         longPaired = $paired
         longAlsoReady = $readySlow
@@ -172,6 +187,23 @@ function Get-PanelCounters([int]$processId) {
     $lines = Read-DesktopShell "logcat -d --pid=$processId -v time DroidDeckWayland:I '*:S' | grep 'NG panel .*direct=' | tail -1"
     if ($lines -match '^(\d+-\d+ [\d:.]+) .*NG panel (\d+x\d+) direct=(\d+) fallback=(\d+)') {
         return [ordered]@{ time=$Matches[1]; output=$Matches[2]; direct=[long]$Matches[3]; fallback=[long]$Matches[4] }
+    }
+}
+function Get-DesktopFrameRows($frames, $samples) {
+    # 等最后一次 PID 校验通过再排序和输出，以免 CSV 写入扰动轮询。保留缺失 ready 的行，
+    # 否则两侧间隔拼接后会被误判为一次长帧。valid 沿用同轮的呈现统计有效性判断。
+    foreach ($role in $frames.Keys) {
+        $frame = $frames[$role]
+        $sample = $samples[$frame.layer]
+        $times = [long[]]@($sample[1])
+        [array]::Sort($times)
+        foreach ($time in $times) {
+            [pscustomobject]@{
+                role=$role; layer=$frame.layer; presentNs=$time
+                readyNs=$sample.readyByPresent[$time]; valid=$frame.valid
+                targetHz=$frame.targetHz; longMs=$frame.longMs; invalidReason=$frame.invalidReason
+            }
+        }
     }
 }
 
@@ -188,6 +220,9 @@ $result = [ordered]@{ pid=$procs; memory=Get-DesktopMemory $procs $baseline; las
 if ($Seconds) {
     $layers = Get-DesktopLayers
     if (!$layers.Count) { throw 'Independent desktop has no visible direct layer' }
+    if ($MainHz -and $PanelHz -and $RequestedRole -eq 'Both' -and $layers.Count -ne 2) {
+        throw 'Both desktop layers required to measure two targets'
+    }
     $power = Get-InnerPower
     $command = @()
     $samples = @{}
@@ -238,18 +273,34 @@ if ($Seconds) {
         if ($after[$role] -ne $layer) { throw 'Layer changed during sample' }
         $presented = $samples[$layer][1].Count
         $ready = $samples[$layer][2].Count
-        $valid = $presented -ge 2 -and $longest -lt 0.8 -and ($role -ne 'KdeDesktopActivity' -or $power -eq 'On')
+        $hz = $targets[$role]
+        $thresholdMs = if ($hz -and !$fixedLong) { 1500.0 / $hz } else { $LongMs }
+        # SF 的历史环只有约 128 行。沿用 120 Hz 时的 0.8 秒限制，更高目标按比例缩短。
+        $pollLimit = if ($hz -gt 120) { 96.0 / $hz } else { 0.8 }
+        $reason = if ($longest -ge $pollLimit) { 'poll-timeout' }
+                  elseif ($role -eq 'KdeDesktopActivity' -and $power -ne 'On') { 'inner-power' }
+                  elseif ($presented -lt 2) { 'insufficient-frames' }
+        $valid = !$reason
         $result.frames[$role] = [ordered]@{
             layer = $layer
+            valid = $valid
+            invalidReason = $reason
+            targetHz = if ($hz) { $hz }
+            longMs = $thresholdMs
             presented = $presented
             sfHz = if ($valid) { [math]::Round($presented / $now, 1) }
             ready = $ready
-            readyHz = if ($ready -ge 2 -and $longest -lt 0.8) { [math]::Round($ready / $now, 1) }
+            readyHz = if ($ready -ge 2 -and $longest -lt $pollLimit) { [math]::Round($ready / $now, 1) }
         }
-        if ($valid) { $result.frames[$role] += Get-FrameIntervals $samples[$layer][1] $samples[$layer].readyByPresent }
+        if ($valid) { $result.frames[$role] += Get-FrameIntervals $samples[$layer][1] $samples[$layer].readyByPresent $hz $thresholdMs }
     }
     $result.lastPanelLog = Get-PanelCounters $procs.host
 }
 $final = Get-DesktopProcesses
 foreach ($role in $procs.Keys) { if ($procs[$role] -ne $final[$role]) { throw 'Desktop process changed during sample' } }
+if ($FramePath) {
+    $csvOptions = @{}
+    if ($PSVersionTable.PSVersion.Major -lt 6) { $csvOptions.NoTypeInformation = $true }
+    Get-DesktopFrameRows $result.frames $samples | Export-Csv -LiteralPath $FramePath -Encoding UTF8 @csvOptions
+}
 if ($Json) { $result | ConvertTo-Json -Depth 5 -Compress } else { $result | ConvertTo-Json -Depth 5 }

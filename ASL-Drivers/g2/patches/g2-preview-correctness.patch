@@ -1,0 +1,206 @@
+diff --git a/src/panfrost/vulkan/panvk_host_copy.c b/src/panfrost/vulkan/panvk_host_copy.c
+--- a/src/panfrost/vulkan/panvk_host_copy.c
++++ b/src/panfrost/vulkan/panvk_host_copy.c
+@@ -408,8 +408,8 @@
+    assert(dst_plane_idx < PANVK_MAX_PLANES);
+    struct panvk_image_plane *src_plane = &src->planes[src_plane_idx];
+    struct panvk_image_plane *dst_plane = &dst->planes[dst_plane_idx];
+-   const struct pan_image_layout *src_plane_layout = &dst_plane->plane.layout;
+-   const struct pan_image_layout *dst_plane_layout = &src_plane->plane.layout;
++   const struct pan_image_layout *src_plane_layout = &src_plane->plane.layout;
++   const struct pan_image_layout *dst_plane_layout = &dst_plane->plane.layout;
+    const struct pan_image_slice_layout *src_slice_layout =
+       &src_plane_layout->slices[src_subres.mipLevel];
+    const struct pan_image_slice_layout *dst_slice_layout =
+diff --git a/src/panfrost/vulkan/panvk_mempool.c b/src/panfrost/vulkan/panvk_mempool.c
+--- a/src/panfrost/vulkan/panvk_mempool.c
++++ b/src/panfrost/vulkan/panvk_mempool.c
+@@ -9,6 +9,10 @@
+ #include "panvk_priv_bo.h"
+ 
+ #include "kmod/pan_kmod.h"
++
++#include "util/u_debug.h"
++
++DEBUG_GET_ONCE_BOOL_OPTION(panvk_pool_flush_used, "PANVK_POOL_FLUSH_USED", true)
+ 
+ void
+ panvk_bo_pool_cleanup(struct panvk_bo_pool *bo_pool)
+@@ -156,6 +160,8 @@
+       offset = 0;
+    }
+ 
++   pool->maps_dirty = true;
++
+    if (bo != NULL && pool->transient_bo == bo) {
+       pool->transient_offset = offset + info.size;
+       if (!pool->props.owns_bos)
+@@ -222,9 +228,26 @@
+       panvk_pool_alloc_backing(pool, pool->base.slab_size);
+ }
+ 
++static void
++panvk_pool_flush_all_maps(struct panvk_pool *pool)
++{
++   list_for_each_entry(struct panvk_priv_bo, bo, &pool->bos, node)
++      panvk_priv_bo_flush(bo, 0, bo->bo->size);
++
++   list_for_each_entry(struct panvk_priv_bo, bo, &pool->big_bos, node)
++      panvk_priv_bo_flush(bo, 0, bo->bo->size);
++}
++
+ void
+ panvk_pool_reset(struct panvk_pool *pool)
+ {
++   /* Dirty lines left by an abandoned recording would be written back over
++    * whatever the BO holds next time, past what that recording flushes. */
++   if (pool->maps_dirty &&
++       (pool->props.create_flags & PAN_KMOD_BO_FLAG_WB_MMAP))
++      panvk_pool_flush_all_maps(pool);
++   pool->maps_dirty = false;
++
+    if (pool->bo_pool) {
+       simple_mtx_lock(&pool->bo_pool->lock);
+       list_splicetail(&pool->bos, &pool->bo_pool->free_bos);
+@@ -281,20 +304,19 @@
+    if (!(pool->props.create_flags & PAN_KMOD_BO_FLAG_WB_MMAP))
+       return;
+ 
+-   /* Allocations only ever grow transient_offset in the transient BO, so
+-    * nothing past it was written. Cleaning the whole 64K slab line by line
+-    * was most of the fixed cost of a small command buffer (~20 us each on
+-    * the Tab S11).
+-    */
+-   list_for_each_entry(struct panvk_priv_bo, bo, &pool->bos, node)
+-      panvk_priv_bo_flush(bo, 0,
+-                          bo == pool->transient_bo ? pool->transient_offset
+-                                                   : bo->bo->size);
+-
+-   list_for_each_entry(struct panvk_priv_bo, bo, &pool->big_bos, node)
+-      panvk_priv_bo_flush(bo, 0,
+-                          bo == pool->transient_bo ? pool->transient_offset
+-                                                   : bo->bo->size);
++   /* Keep the existing ASL transient range fast path for both lists.
++    * Only a reset without a flush can leave dirty lines outside that range. */
++   if (debug_get_option_panvk_pool_flush_used()) {
++      list_for_each_entry(struct panvk_priv_bo, bo, &pool->bos, node)
++         panvk_priv_bo_flush(bo, 0, bo == pool->transient_bo ?
++                             pool->transient_offset : bo->bo->size);
++      list_for_each_entry(struct panvk_priv_bo, bo, &pool->big_bos, node)
++         panvk_priv_bo_flush(bo, 0, bo == pool->transient_bo ?
++                             pool->transient_offset : bo->bo->size);
++   } else {
++      panvk_pool_flush_all_maps(pool);
++   }
++   pool->maps_dirty = false;
+ }
+ 
+ void
+diff --git a/src/panfrost/vulkan/panvk_mempool.h b/src/panfrost/vulkan/panvk_mempool.h
+--- a/src/panfrost/vulkan/panvk_mempool.h
++++ b/src/panfrost/vulkan/panvk_mempool.h
+@@ -87,6 +87,11 @@
+ 
+    /* Within the topmost transient BO, how much has been used? */
+    unsigned transient_offset;
++
++   /* Allocated from since the last panvk_pool_flush_maps(). That flush only
++    * cleans the used part of the transient BO, so a pool reset with this set
++    * (recording abandoned) cleans all BOs before they are reused. */
++   bool maps_dirty;
+ };
+ 
+ static inline struct panvk_pool *
+diff --git a/src/panfrost/vulkan/panvk_vX_blend.c b/src/panfrost/vulkan/panvk_vX_blend.c
+--- a/src/panfrost/vulkan/panvk_vX_blend.c
++++ b/src/panfrost/vulkan/panvk_vX_blend.c
+@@ -116,6 +116,26 @@
+    return VK_SUCCESS;
+ }
+ 
++/* pan_blend_reads_dest() knows the equation only. */
++static bool
++reads_dest(const struct pan_blend_state *state, unsigned rt_idx)
++{
++   const struct pan_blend_rt_state *rt = &state->rts[rt_idx];
++
++   if (pan_blend_reads_dest(rt->equation))
++      return true;
++
++   /* nir_color_logicop() writes the source to these formats. */
++   if (!state->logicop_enable || !rt->equation.color_mask ||
++       util_format_is_float(rt->format) || util_format_is_srgb(rt->format))
++      return false;
++
++   return state->logicop_func != PIPE_LOGICOP_CLEAR &&
++          state->logicop_func != PIPE_LOGICOP_COPY &&
++          state->logicop_func != PIPE_LOGICOP_COPY_INVERTED &&
++          state->logicop_func != PIPE_LOGICOP_SET;
++}
++
+ static void
+ emit_blend_desc(const struct pan_blend_state *state, uint8_t rt_idx,
+                 const struct pan_shader_info *fs_info, uint8_t loc,
+@@ -132,7 +152,7 @@
+       }
+ 
+       cfg.srgb = util_format_is_srgb(rt->format);
+-      cfg.load_destination = pan_blend_reads_dest(rt->equation);
++      cfg.load_destination = reads_dest(state, rt_idx);
+       cfg.round_to_fb_precision = true;
+       cfg.blend_constant = constant;
+ 
+@@ -304,6 +324,9 @@
+    memset(loc_rt, MESA_VK_ATTACHMENT_UNUSED, sizeof(loc_rt));
+    memset(rt_loc, MESA_VK_ATTACHMENT_UNUSED, sizeof(rt_loc));
+ 
++#if PAN_ARCH == 15
++   const bool prev_dest_read = blend_info->any_dest_read;
++#endif
+    memset(blend_info, 0, sizeof(*blend_info));
+    for (uint8_t i = 0; i < bs.rt_count; i++) {
+       struct pan_blend_rt_state *rt = &bs.rts[i];
+@@ -334,8 +357,11 @@
+       /* Disable blending for LOGICOP_NOOP unless the format is float/srgb */
+       bool is_float = util_format_is_float(rt->format);
+       if (bs.logicop_enable && bs.logicop_func == PIPE_LOGICOP_NOOP &&
+-          !(is_float || util_format_is_srgb(rt->format)))
+-         continue;
++          !(is_float || util_format_is_srgb(rt->format))) {
++         /* What is there stays: this draw must not kill it. */
++         blend_info->any_dest_read = true;
++         continue;
++      }
+ 
+       rt->nr_samples = color_attachment_samples[i];
+       rt->equation.blend_enable = cb->attachments[i].blend_enable;
+@@ -360,7 +386,16 @@
+        */
+       pan_blend_optimize_equation(&rt->equation, rt->format, bs.constants);
+ 
+-      blend_info->any_dest_read |= pan_blend_reads_dest(rt->equation);
++#if PAN_ARCH == 15
++      if (rt->nr_samples == 1 && !rt->equation.blend_enable &&
++          rt->equation.color_mask != 0xf &&
++          !bs.logicop_enable && !bs.alpha_to_one &&
++          util_format_colormask_full(util_format_description(rt->format),
++                                     rt->equation.color_mask))
++         rt->equation.color_mask = 0xf;
++#endif
++
++      blend_info->any_dest_read |= reads_dest(&bs, i);
+ 
+       if (blend_needs_shader(&bs, i, &ff_blend_constant)) {
+          nir_alu_type src0_type = fs_info->bifrost.blend[loc].type;
+@@ -376,6 +411,11 @@
+          blend_info->needs_shader = true;
+       }
+    }
++
++#if PAN_ARCH == 15
++   if (prev_dest_read != blend_info->any_dest_read)
++      cmdbuf->state.gfx.fs.g2_dcd_unknown = true;
++#endif
+ 
+    /* Set the blend constant to zero if it's not used by any of the blend ops. */
+    if (ff_blend_constant == ~0)

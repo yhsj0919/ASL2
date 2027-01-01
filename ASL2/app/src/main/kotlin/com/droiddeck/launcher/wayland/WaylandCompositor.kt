@@ -16,6 +16,8 @@ object WaylandCompositor {
         private set
     @JvmStatic external fun nativeSetSessionDpi(dpi: Int)
     @JvmStatic external fun nativeSetOutputRefreshRate(hz: Float)
+    // 只影响主直出层的 SurfaceControl 刷新偏好，0 撤回偏好。
+    @JvmStatic external fun nativeSetLayerFrameRate(hz: Float)
     @JvmStatic external fun nativeSetRenderOnCommit(enabled: Boolean)
     @JvmStatic external fun nativeSetZeroCopy(enabled: Boolean)
     @JvmStatic external fun nativeSetDesktopDirect(enabled: Boolean)

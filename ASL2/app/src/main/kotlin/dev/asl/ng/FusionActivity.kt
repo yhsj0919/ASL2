@@ -1263,6 +1263,8 @@ open class FusionActivity : WaylandActivity() {
                                 Compositor.nativeHostInput(2L, 94, parked.width(), parked.height(), parked.dpi())
                             }
                             hotplug?.configure(panelMode)
+                        } else {
+                            dev.asl.ng.runtime.GuestOutput.prepareSingle(dir)
                         }
                         KdeBrowser.prepare(this, dir, runtime)
                     } else null

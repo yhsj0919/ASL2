@@ -1,15 +1,36 @@
-"""Build an optional G2 variant that creates workers only for actual jobs.
+"""Create Mesa workers only for actual jobs.
 
-Apply to a disposable 079c7bf ASL source tree before running Ninja.
-The default G2 package and the archived upstream source remain untouched.
+Use --trace-only on Manet, which has a different kbase implementation.
+Apply to a disposable source tree before running Ninja.
 """
+import argparse
 from pathlib import Path
-import sys
 
-root = Path(sys.argv[1])
+cli = argparse.ArgumentParser(description=__doc__)
+cli.add_argument("root", type=Path)
+cli.add_argument("--trace-only", action="store_true")
+args = cli.parse_args()
+root = args.root
 trace = root / "src/util/perf/u_trace.c"
 csf = root / "src/panfrost/lib/kmod/kbase_kmod.c"
 u = trace.read_text()
+
+# A disabled Mesa trace queue used to leave traceq0 alive during GPU device
+# discovery. Clients that must enter a sandbox single-threaded then abort.
+# Perfetto can attach later, so leave its activation hook unchanged.
+old = "#else\n   queue_init(utctx);\n#endif"
+new = """#else
+   /* NG: no queue for disabled tracing. */
+   if (p_atomic_read_relaxed(&utctx->enabled_traces) & U_TRACE_TYPE_REQUIRE_QUEUING)
+      queue_init(utctx);
+#endif"""
+if args.trace_only:
+    if u.count(old) == 1 and new not in u:
+        trace.write_text(u.replace(old, new))
+    elif u.count(new) != 1 or old in u:
+        raise RuntimeError("unexpected trace context")
+    raise SystemExit(0)
+
 c = csf.read_text()
 marker = "/* NG: start CSF before publishing work, v3. */"
 if "/* NG: start CSF" in c or "/* NG: no queue for disabled tracing. */" in u:
@@ -20,15 +41,8 @@ if "/* NG: start CSF" in c or "/* NG: no queue for disabled tracing. */" in u:
     if (any(c.count(key) != 1 for key in checks) or c.count("c->preparing--;") != 2
             or u.count("/* NG: no queue for disabled tracing. */") != 1):
         raise RuntimeError("incomplete G2 worker update, use a fresh source tree")
-    sys.exit(0)
+    raise SystemExit(0)
 
-# Perfetto can enable tracing later. Keep its activation hook unchanged.
-old = "#else\n   queue_init(utctx);\n#endif"
-new = """#else
-   /* NG: no queue for disabled tracing. */
-   if (p_atomic_read_relaxed(&utctx->enabled_traces) & U_TRACE_TYPE_REQUIRE_QUEUING)
-      queue_init(utctx);
-#endif"""
 if u.count(old) != 1:
     raise RuntimeError("unexpected trace context")
 u = u.replace(old, new)

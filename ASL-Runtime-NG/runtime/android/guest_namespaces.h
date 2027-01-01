@@ -120,13 +120,16 @@ static int allow_path(int rules, const char *path, uint64_t rights) {
     return status;
 }
 
-static int allow_driver_device(int rules, const char *path, uint64_t access) {
-    if (!path || strncmp(path, "/dev/", 5) || strstr(path, "..")) { errno = EINVAL; return -1; }
+/* An APK-supplied ICD can sit outside the leased Mesa tree. Bind only
+ * the selected regular file, never its siblings or the containing directory. */
+static int allow_driver_file(int rules, const char *path, uint64_t access, mode_t type) {
+    if (!path || path[0] != '/' || strstr(path, "..") ||
+        (type == S_IFCHR && strncmp(path, "/dev/", 5))) { errno = EINVAL; return -1; }
     int fd = open(path, O_PATH | O_CLOEXEC | O_NOFOLLOW);
     if (fd < 0) return -1;
     struct stat st;
     int rc = fstat(fd, &st);
-    if (!rc && !S_ISCHR(st.st_mode)) { errno = ENODEV; rc = -1; }
+    if (!rc && (st.st_mode & S_IFMT) != type) { errno = ENODEV; rc = -1; }
     if (!rc) {
         struct landlock_path_beneath_attr rule = { .parent_fd = fd, .allowed_access = access };
         rc = syscall(SYS_landlock_add_rule, rules, LANDLOCK_RULE_PATH_BENEATH, &rule, 0);
@@ -143,6 +146,7 @@ static int allow_display_session(int rules, uint64_t read, uint64_t runtime) {
     const char *display = getenv("NG_SESSION_DISPLAY");
     if (!display) return 0;
     const char *driver = getenv("NG_SESSION_DRIVER");
+    const char *icd = getenv("NG_SESSION_ICD");
     const char *codec = getenv("NG_SESSION_CODEC");
     const char *pixbuf = getenv("NG_SESSION_PIXBUF");
     uint64_t libraries = runtime | LANDLOCK_ACCESS_FS_READ_DIR;
@@ -152,8 +156,9 @@ static int allow_display_session(int rules, uint64_t read, uint64_t runtime) {
         allow_path(rules, driver, libraries)) return -1;
     const char *render = getenv("NG_SESSION_RENDER_NODE");
     const char *heap = getenv("NG_SESSION_DMA_HEAP");
-    if (render && allow_driver_device(rules, render, read | LANDLOCK_ACCESS_FS_WRITE_FILE)) return -1;
-    if (heap && allow_driver_device(rules, heap, read)) return -1;
+    if (icd && allow_driver_file(rules, icd, read, S_IFREG)) return -1;
+    if (render && allow_driver_file(rules, render, read | LANDLOCK_ACCESS_FS_WRITE_FILE, S_IFCHR)) return -1;
+    if (heap && allow_driver_file(rules, heap, read, S_IFCHR)) return -1;
     if (codec && allow_path(rules, codec, libraries)) return -1;
     return pixbuf ? allow_path(rules, pixbuf, libraries) : 0;
 }

@@ -2,13 +2,22 @@ plugins {
  id 'com.android.application' version '9.5.3'
  id 'org.jetbrains.kotlin.plugin.compose' version '2.5.0'
 }
-def manetLib = file('../../ASL-Runtime-NG/archive/ASL/app/src/main/assets/runtime/gpu/libvulkan_manet.so')
+// 与 G2 一样只使用当前构建目录。旧归档会在 GPU 进程进入沙箱前启动跟踪线程。
+def manetLib = file('../../ASL-Drivers/.stage/manet/libvulkan_manet.so')
+def manetDigest = 'e8c05e14a0715d57ffe8e733e230771e059ac2778654f32c0b1d3fae8a47bb0f'
+def sessionLib = file('../.stage/jniLibs/arm64-v8a/libngsession.so')
 def stageManet = tasks.register('stageManet', Sync) {
+ inputs.file(manetLib)
+ inputs.property('manetDigest', manetDigest)
+ inputs.file(sessionLib)
  from manetLib
  into layout.buildDirectory.dir('manet/arm64-v8a')
  doFirst {
-  if (!manetLib.exists() || java.security.MessageDigest.getInstance('SHA-256').digest(manetLib.bytes).encodeHex().toString() != '9637f4304a42be32203ed84f2166990873d84ecd3326a68414bc9f979f2f2535')
+  if (!manetLib.isFile() ||
+      java.security.MessageDigest.getInstance('SHA-256').digest(manetLib.bytes).encodeHex().toString() != manetDigest)
    throw new GradleException("Manet 驱动缺失或校验失败")
+  if (!sessionLib.getText('ISO-8859-1').contains('NG_SESSION_ICD'))
+   throw new GradleException("NG 会话库缺少独立 ICD 接口，请先执行 ASL2/stage.py")
  }
 }
 android {
@@ -72,6 +81,8 @@ android {
 }
 // Promote an exact set of device-tested artifacts together. Independent debug
 // packages can test candidates, but a release must never bundle a candidate.
+def g2Bundle = file('../.stage/assets/asl-components/g2-mesa.bundle')
+def g2Digest = file('../.stage/assets/asl-components/g2.sha256')
 def approved = [
  '../.stage/assets/asl-components/g2-mesa.bundle': '7b6c0870d934240d93a8b5102d4c63b0203dfd04e40a0def65e8ac30edca7a2a',
  // 终端和图形会话的身份映射必须成对更新。这里校验 strip 前的输入。
@@ -89,16 +100,24 @@ def fusionCompositor = file('../.stage/wayland-qa-jni/arm64-v8a/libdroiddeckwayl
 def guestRenderNode = file('../.stage/jniLibs/arm64-v8a/libngrendernode.so')
 def guestGbm = file('../.stage/jniLibs/arm64-v8a/libnggbm.so')
 def verifyCompositor = tasks.register('verifyFusionCompositor') {
- inputs.files(fusionCompositor, guestRenderNode, guestGbm)
+ inputs.files(fusionCompositor, guestRenderNode, guestGbm, g2Bundle, g2Digest)
  doLast {
-  if (!guestGbm.isFile() || !guestGbm.getText('ISO-8859-1').contains('gbm_bo_create_with_modifiers2')) {
+  // 存量空间按清单摘要复用驱动。只换 bundle 会令旧空间继续使用前一版驱动，
+  // 即使 APK 更新成功也会使对照测试失真，因此独立包也要校验这一对输入。
+  def digest = java.security.MessageDigest.getInstance('SHA-256')
+  g2Bundle.withInputStream { stream -> stream.eachByte(65536) { bytes, n -> digest.update(bytes, 0, n) } }
+  if (digest.digest().encodeHex().toString() != g2Digest.getText('US-ASCII').trim())
+   throw new GradleException('G2 组件和清单不一致，请运行 ASL2/stage_components.py')
+  def gbmBinary = guestGbm.isFile() ? guestGbm.getText('ISO-8859-1') : ''
+  if (!gbmBinary.contains('gbm_bo_create_with_modifiers2') || !gbmBinary.contains('NG_GBM_DUAL_PARENT')) {
    throw new GradleException('缺少 NG GBM 接口，请先执行 ASL2/stage.py')
   }
   if (!guestRenderNode.isFile() || !guestRenderNode.getText('ISO-8859-1').contains('NG_WAYLAND_RENDER_DEVICE')) {
    throw new GradleException('缺少 NG 渲染节点接口，请先执行 ASL2/stage.py')
   }
   def binary = fusionCompositor.isFile() ? fusionCompositor.getText('ISO-8859-1') : ''
-  for (def method in ['nativeHostFlags', 'nativeDialogBackground', 'nativeHudFrameTimes', 'nativeSetDesktopDirect']) {
+  for (def method in ['nativeHostFlags', 'nativeDialogBackground', 'nativeHudFrameTimes', 'nativeSetDesktopDirect',
+                      'nativeSetLayerFrameRate']) {
    if (!binary.contains('Java_com_droiddeck_launcher_wayland_WaylandCompositor_' + method)) {
     throw new GradleException('缺少合成器接口 ' + method + '，请先执行 ASL-Drivers/g2/build-wayland-qa.ps1')
    }

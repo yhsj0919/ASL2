@@ -779,11 +779,13 @@ public final class Fusion {
                 }
             }
         }
+        File packagedIcd = null;
         if (manet) {
-            File library = new File(space.context().getApplicationInfo().nativeLibraryDir, "libvulkan_manet.so");
-            if (!library.isFile()) throw new IOException("Manet 驱动未安装");
-            String targetLib = GUEST_GRAPHICS + "/lib/libvulkan_manet.so";
-            binds += "|" + library + ":" + targetLib;
+            packagedIcd = new File(space.context().getApplicationInfo().nativeLibraryDir, "libvulkan_manet.so");
+            if (!Files.isRegularFile(packagedIcd.toPath(), java.nio.file.LinkOption.NOFOLLOW_LINKS))
+                throw new IOException("Manet 驱动未安装");
+            String targetLib = GUEST_GRAPHICS + "/lib/" + packagedIcd.getName();
+            binds += "|" + packagedIcd + ":" + targetLib;
             var icd = new org.json.JSONObject().put("api_version", "1.4.363").put("library_path", targetLib);
             if (resources.manifest == null) {
                 resources.manifest = Files.createTempFile(session.toPath(), "manet-", ".json");
@@ -977,8 +979,14 @@ public final class Fusion {
                     env.put("NG_SESSION_CHILD_AUDIT", "1");
             }
             env.put("NG_SESSION_DRIVER", driver.getCanonicalPath());
+            // 独立打包的 ICD 不在图形组件目录内。只读映射与会话授权必须使用同一个
+            // 宿主文件，否则桌面能加载，受监督客户端却会在 vkCreateInstance 时回退。
+            if (packagedIcd != null) env.put("NG_SESSION_ICD", packagedIcd.getCanonicalPath());
             env.put("NG_SESSION_RENDER_NODE", profile.getRenderDevice());
-            if (profile.getDmaHeap() != null) env.put("NG_SESSION_DMA_HEAP", profile.getDmaHeap());
+            // 不同 ICD 的默认分配器不同。错误的堆会使 BO 只能在进程内使用，
+            // 直到第一次跨进程导出才报 EPERM。权限路径仅取自 APK 内的驱动清单。
+            String heap = manet ? profile.getManetDmaHeap() : profile.getDmaHeap();
+            if (heap != null) env.put("NG_SESSION_DMA_HEAP", heap);
             if (sessionLibraries != null) env.put("NG_SESSION_CODEC", sessionLibraries.getPath());
             if (gtk != null) env.put("NG_SESSION_PIXBUF", new File(gtk).getCanonicalPath());
         } else if (trace && new File(space.context().getCacheDir(), "qa-tree-" + suffix).isFile()) {

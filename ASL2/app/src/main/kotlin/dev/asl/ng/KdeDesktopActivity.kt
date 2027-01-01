@@ -24,15 +24,24 @@ class KdeDesktopActivity : FusionActivity() {
     @Volatile private var connectedPanel = -1
     @Volatile internal var panelMode: GuestOutput.Mode? = null
         private set
+    private var primaryRate = 0f
+    private fun requestMainRate(panel: GuestOutput.Mode?) {
+        val main = display?.takeIf { it.displayId == android.view.Display.DEFAULT_DISPLAY }?.mode
+        primaryRate = if (panel == null || main == null) 0f else
+            GuestOutput.primaryLayerRate(main.refreshRate, primaryRate, *main.alternativeRefreshRates)
+        Native.nativeSetLayerFrameRate(primaryRate)
+    }
     private fun detachPanel() {
         connectedPanel = -1
         panelMode = null
+        requestMainRate(null)
         // 短暂切后台也会销毁 Surface，不能据此清理待接管的 DMA-BUF。
         if (dualOutput) Native.nativeHostInput(2L, 92, 0, 0, 0)
         hotplug?.configure(null)
     }
     internal fun configurePanel(id: Int, mode: GuestOutput.Mode) {
         if (!dualOutput || id != connectedPanel) return
+        requestMainRate(mode)
         Native.nativeHostInput(2L, 92, 1, 0, 0)
         Native.nativeHostInput(2L, 93, mode.width(), mode.height(), mode.dpi())
         Native.nativeHostInput(2L, 91, mode.milliHz(), 0, 0)
@@ -49,7 +58,11 @@ class KdeDesktopActivity : FusionActivity() {
     internal var panelScale: String? = null
     private var outputsPrepared = false
     internal fun prepareOutputs(reuse: Boolean) {
-        if (outputsPrepared) return
+        if (outputsPrepared) {
+            // Surface 重连时输出已存在，但旧图层的刷新偏好已在断开时撤销。
+            requestMainRate(panelMode)
+            return
+        }
         outputsPrepared = true
         if (!reuse) {
             android.system.Os.unsetenv("NG_KDE_PANEL")
@@ -63,6 +76,7 @@ class KdeDesktopActivity : FusionActivity() {
         val panel = ExternalDesktop.target(this, Intent(this, DesktopPanel::class.java))
         connectedPanel = panel?.displayId ?: -1
         panelMode = panel?.let { ExternalDesktop.panelMode(this, it) }
+        requestMainRate(panelMode)
         val mode = panelMode ?: GuestOutput.Mode.PARKED
         panelScale = (mode.dpi() / 96.0).toString()
         if (reuse) {
@@ -124,6 +138,7 @@ class KdeDesktopActivity : FusionActivity() {
             second?.takeIf { it.panelId == id }?.updateMode()
             if (id != outputId || display?.displayId != id) return
             ExternalDesktop.applyRate(this@KdeDesktopActivity)
+            if (running && panelMode != null) requestMainRate(panelMode)
             // 刷新率改变不一定重建 Surface，不能一直沿用启动时的节拍。
             if (running && nestedOutput()) display?.let {
                 com.droiddeck.launcher.wayland.WaylandCompositor.nativeSetOutputRefreshRate(it.refreshRate)
