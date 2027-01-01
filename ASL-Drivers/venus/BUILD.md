@@ -1,6 +1,6 @@
 # Venus 独立驱动
 
-独立验收包可在空间的图形渲染设置选择 Venus，重新启动应用或桌面生效。两个空间可同时使用不同驱动。每包只保留一份 Venus 26.3.2，版本随包更新。现有空间默认设置不变，自动模式仍优先选择设备直连驱动。
+从 0.2.17 起，正式版和独立验收包均可在空间的图形渲染设置选择 Venus，重新启动应用或桌面生效。两个空间可同时使用不同驱动。每包只保留一份 Venus 26.3.2，版本随包更新。现有空间默认设置不变，自动模式仍优先选择设备直连驱动。
 
 NG 在启动时校验 Android Vulkan 特性、宿主组件和驱动清单。每个选择 Venus 的图形进程树独占一个 vtest 服务和监听地址。使用已有的授权显示目录，客体只接收目录别名，不改发行版的全局配置。程序自带的 Vulkan 驱动或软件渲染不会额外启动 Venus。正常退出及启动失败都由图形租约关闭服务。
 
@@ -12,7 +12,7 @@ NG 在启动时校验 Android Vulkan 特性、宿主组件和驱动清单。每�
 | --- | --- |
 | Android ARM64 | `ASL-Runtime-NG/archive/ASL2/app/src/main/jniLibs/arm64-v8a/` 内的 libvirgl_test_server、libvirgl_render_server、libvirglrenderer、libepoxy。vtest 需支持 `RESOURCE_IMPORT_DMABUF`。 |
 | Linux ARM64 Mesa 26.3.2 | 同一归档的 `assets/runtime/gpu/venus/libvulkan_virtio.so`。支持 vtest、libudev 和真实同步文件。在旧版 Chrome 融合验收中使用过。 |
-| 共享 Mesa | 用 [构建脚本](../g2/build-scoped-gallium.sh) 在 ARM64 Linux 构建 Gallium。用 [重组工具](../g2/repack-icd.py) 替换基线包中的 Gallium，保留 G2 ICD 和其他依赖。仅验收变体读取候选包和配套摘要。 |
+| 共享 Mesa | 用 [构建脚本](../g2/build-scoped-gallium.sh) 在 ARM64 Linux 构建 Gallium。用 [重组工具](../g2/repack-icd.py) 替换基线包中的 Gallium，保留 G2 ICD 和其他依赖。正式版和独立验收包均使用这份共享组件和配套摘要。 |
 
 当前 ICD 依赖 glibc 2.38 及以上版本。清单中的 Vulkan 1.4.363 是实例接口版本，硬件实际支持的版本以应用枚举结果为准。
 
@@ -31,7 +31,7 @@ python ASL-Drivers/venus/prepare-venus.py --verify-apk ASL2/app/build/outputs/ap
 python ASL-Drivers/turnip/verify-apk.py --inputs ASL2/app/build/outputs/apk/debug/app-debug.apk
 ```
 
-[sha256sums.txt](sha256sums.txt) 锁定一份客体 ICD、四份 Android 宿主库、驱动清单、共享组件和摘要。APK 核验按完整文件比较，缺件、重名、额外版本、重新 strip 或换成同版本的其他构建都会失败。上面的 Turnip 开关用于同时带入共享的 Vulkan 回读探针。正式构建不读取此验收目录。
+[sha256sums.txt](sha256sums.txt) 锁定一份客体 ICD、四份 Android 宿主库、驱动清单、共享组件和摘要。APK 核验按完整文件比较，缺件、重名、额外版本、重新 strip 或换成同版本的其他构建都会失败。上面的 Turnip 开关用于同时带入共享的 Vulkan 回读探针。正式构建使用相同的已验收驱动输入，不打包探针。执行 `ASL2/qa/verify-release.py` 会独立核对两个 APK 中的 Venus、共享 Mesa 和其他组件。
 
 ## 玄戒问题记录
 

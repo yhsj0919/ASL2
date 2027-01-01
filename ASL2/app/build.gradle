@@ -8,16 +8,17 @@ def manetDigest = 'e8c05e14a0715d57ffe8e733e230771e059ac2778654f32c0b1d3fae8a47b
 // 高通只打包 Linux/glibc ICD，复用共享 Mesa 和 Zink。正式版与独立验收版
 // 共用驱动和许可材料，测试片源、探针和固定目标跟踪桥仅用于独立包。
 def turnipRoot = file('../../ASL-Drivers/.stage/turnip')
-// 先在独立包验证。宿主和单份 glibc ICD 必须成套进入 APK，避免在设备上
+// 正式版和独立包共用验收过的制品。宿主和单份 glibc ICD 必须成套进入 APK，避免在设备上
 // 解包可执行服务，或把同名的旧版 vtest 误配给支持 DMA-BUF 导入的客体。
 def venusTrial = providers.gradleProperty('ngApplicationId').orNull == 'dev.asl.ng.acceptance' &&
- providers.gradleProperty('ngVenus').map { it.toBoolean() }.getOrElse(false)
+ providers.gradleProperty('ngVenus').map { it.toBoolean() }.getOrElse(true)
+def venusRelease = providers.gradleProperty('ngApplicationId').getOrElse('dev.asl2') == 'dev.asl2'
 def venusRoot = file('../../ASL-Drivers/.stage/venus')
 def venusHashes = file('../../ASL-Drivers/venus/sha256sums.txt')
 def venusBase = layout.buildDirectory.dir('venus/base-assets')
-if (venusTrial) {
- // 两套 Mesa 的路径相同，不能让增量资产合并决定采用哪一版。只在验收变体
- // 排除基线的这两个文件，独立驱动和版本摘要由下方受校验的目录同时提供。
+if (venusTrial || venusRelease) {
+ // 独立包和正式版都必须使用与 Venus 一同验证的 Zink。去掉原输入中的同名
+ // 组件，阻止增量构建混入另一套共享 Mesa 或只更新索引。
  def stageVenusBase = tasks.register('stageVenusBase', Sync) {
   from('../.stage/assets') {
    exclude 'asl-components/g2-mesa.bundle', 'asl-components/g2.sha256'
@@ -42,7 +43,8 @@ if (venusTrial) {
    }
   }
  }
- tasks.matching { it.name == 'preDebugBuild' }.configureEach { dependsOn verifyVenus, stageVenusBase }
+ def buildTask = venusRelease ? 'preReleaseBuild' : 'preDebugBuild'
+ tasks.matching { it.name == buildTask }.configureEach { dependsOn verifyVenus, stageVenusBase }
 }
 def turnipLib = new File(turnipRoot, 'libvulkan_freedreno.so')
 // 只构建原有 Mali 验收包时无需另下高通制品。高通验收命令显式指定
@@ -88,8 +90,8 @@ android {
   manifestPlaceholders.terminalQaExported = (providers.gradleProperty("ngApplicationId").orNull == "dev.asl.ng.acceptance").toString()
   minSdk 35
   targetSdk 35
-  versionCode 18
-  versionName '0.2.16'
+  versionCode 19
+  versionName '0.2.17'
   manifestPlaceholders.aslLabel = 'ASL2'
   resValue 'string', 'image_catalog_url', providers.gradleProperty('ngImageCatalogUrl').getOrElse('')
  }
@@ -115,10 +117,17 @@ android {
  sourceSets.main.jniLibs.srcDir(layout.buildDirectory.dir('manet').get().asFile)
  sourceSets.main.java.srcDir('../../ASL-Drivers/audio/android')
  sourceSets.main.java.srcDir('../../ASL-Drivers/venus/android')
- if (venusTrial) {
-  sourceSets.debug.jniLibs.srcDir(new File(venusRoot, 'jniLibs'))
-  sourceSets.debug.assets.srcDir(new File(venusRoot, 'assets'))
+ if (venusTrial || venusRelease) {
+  def target = venusRelease ? sourceSets.release : sourceSets.debug
+  def other = venusRelease ? sourceSets.debug : sourceSets.release
+  target.jniLibs.srcDir(new File(venusRoot, 'jniLibs'))
+  target.assets.srcDir(new File(venusRoot, 'assets'))
+  target.assets.srcDir('../../ASL-Drivers/venus/assets')
+  target.assets.srcDir(venusBase.get().asFile)
+  other.assets.srcDir('../.stage/assets')
   packaging.jniLibs.keepDebugSymbols += ['**/libvirgl*.so', '**/libepoxy.so', '**/libvulkan_virtio*.so']
+ } else {
+  sourceSets.main.assets.srcDir('../.stage/assets')
  }
  sourceSets.main.assets.srcDir('../../ASL-Drivers/g2/assets')
  sourceSets.main.kotlin.srcDir('../../ASL-Drivers/video/android')
@@ -151,12 +160,6 @@ android {
   sourceSets.debug.jniLibs.srcDir('../../ASL-Drivers/npu/jniLibs')
   sourceSets.main.assets.srcDir('../../ASL-Runtime-NG/runtime/inode/qa-assets')
  }
- if (venusTrial) {
-  sourceSets.debug.assets.srcDir(venusBase.get().asFile)
-  sourceSets.release.assets.srcDir('../.stage/assets')
- } else {
-  sourceSets.main.assets.srcDir('../.stage/assets')
- }
  sourceSets.main.jniLibs.srcDir('../../ASL-Runtime-NG/runtime/inode/jniLibs')
  sourceSets.main.assets.srcDir('../../ASL-Runtime-NG/runtime/input/assets')
  sourceSets.main.assets.srcDir('../fusion-appearance/assets')
@@ -169,10 +172,11 @@ android {
 }
 // Promote an exact set of device-tested artifacts together. Independent debug
 // packages can test candidates, but a release must never bundle a candidate.
-def g2Bundle = file('../.stage/assets/asl-components/g2-mesa.bundle')
-def g2Digest = file('../.stage/assets/asl-components/g2.sha256')
+def mesaAssets = (venusRelease || venusTrial) ? new File(venusRoot, 'assets') : file('../.stage/assets')
+def g2Bundle = new File(mesaAssets, 'asl-components/g2-mesa.bundle')
+def g2Digest = new File(mesaAssets, 'asl-components/g2.sha256')
 def approved = [
- '../.stage/assets/asl-components/g2-mesa.bundle': '01aa4b3cdb5ca3a783afc06a6909466572d4bebfcdc36d290f528733f3992472',
+ '../../ASL-Drivers/.stage/venus/assets/asl-components/g2-mesa.bundle': '26279fa9348de4d0b0b0ebd047332b589f1d8ea89772634805615ff84ff2e45e',
  // 终端和图形会话的身份映射必须成对更新。这里校验 strip 前的输入。
  '../.stage/jniLibs/arm64-v8a/libngsession.so': '4ea2df1f62ab7dbaa98950ec3e133abe44a89354ed1cb8980d2e4c7912fa41c3',
  // KGSL 设备选择、受监督子树隔离和视频输出必须与会话库一起更新。
